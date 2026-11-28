@@ -31,6 +31,9 @@
           "cy": { "type": "number" },
           "compass_heading_deg": { "type": ["number", "null"] },
           "num_points": { "type": ["integer", "null"], "minimum": 0 },
+          "chunk_id": { "type": "integer", "minimum": 0 },
+          "exposure_time_ns": { "type": "integer", "minimum": 0 },
+          "iso": { "type": "integer", "minimum": 0 },
           "transform_matrix": {
             "type": "array",
             "minItems": 4,
@@ -44,6 +47,55 @@
           }
         },
         "required": ["file_path", "timestamp_ns", "fl_x", "fl_y", "cx", "cy", "transform_matrix"],
+        "additionalProperties": false
+      }
+    },
+    "tracking_loss_events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "lost_timestamp_ns": { "type": "integer", "minimum": 0 },
+          "recovered_timestamp_ns": { "type": "integer", "minimum": 0 },
+          "lost_frame_idx": { "type": "integer", "minimum": 0 },
+          "recovered_frame_idx": { "type": "integer", "minimum": 0 },
+          "lost_cam_pos": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "recovered_cam_pos": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "realigned": { "type": "boolean" },
+          "alignment_transform": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 16,
+            "maxItems": 16
+          }
+        },
+        "required": ["lost_timestamp_ns", "recovered_timestamp_ns"],
+        "additionalProperties": false
+      }
+    },
+    "tracking_chunks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "chunk_id": { "type": "integer", "minimum": 0 },
+          "start_frame_idx": { "type": "integer", "minimum": 0 },
+          "end_frame_idx": { "type": "integer", "minimum": 0 },
+          "start_timestamp_ns": { "type": "integer", "minimum": 0 },
+          "end_timestamp_ns": { "type": "integer", "minimum": 0 },
+          "realigned": { "type": "boolean" }
+        },
+        "required": ["chunk_id", "start_frame_idx", "end_frame_idx"],
         "additionalProperties": false
       }
     }

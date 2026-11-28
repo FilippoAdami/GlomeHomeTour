@@ -26,6 +26,7 @@ class QualityGate(
     val maxBlackFraction: Float = 0.50f,
     val minTexture: Float = 60.0f,
     val workResolution: Int = 960,
+    val protectBoundaryAnchors: Boolean = false,
 ) {
 
     data class FrameStats(
@@ -214,7 +215,10 @@ class QualityGate(
     /**
      * Evaluate a sequence of FrameStats relative to the scene distribution.
      */
-    fun evaluate(statsList: List<FrameStats>): QualityGateResult {
+    fun evaluate(
+        statsList: List<FrameStats>,
+        protectBoundaryAnchorsOverride: Boolean? = null,
+    ): QualityGateResult {
         if (statsList.isEmpty()) {
             return QualityGateResult(emptyList(), emptyList(), emptyList(), 0, 0, 0)
         }
@@ -264,6 +268,22 @@ class QualityGate(
                 blurFlags[idx] = false
                 if (reasons[idx] == "blur") {
                     reasons[idx] = if (exposureFlags[idx]) "exposure" else if (textureFlags[idx]) "texture" else null
+                }
+            }
+        }
+
+        // Always protect boundary anchors (first frame and last frame) from rejection when enabled
+        // as the first frame is the initial scene reference and the last frame is the
+        // realignment anchor for adjacent rooms or subsequent scans.
+        val shouldProtect = protectBoundaryAnchorsOverride ?: protectBoundaryAnchors
+        if (shouldProtect && statsList.size > 1) {
+            val boundaryIndices = listOf(0, statsList.size - 1)
+            for (bIdx in boundaryIndices) {
+                if (bIdx in statsList.indices) {
+                    blurFlags[bIdx] = false
+                    exposureFlags[bIdx] = false
+                    textureFlags[bIdx] = false
+                    reasons[bIdx] = null
                 }
             }
         }

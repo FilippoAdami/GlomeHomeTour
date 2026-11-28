@@ -28,8 +28,10 @@ CLI Usage:
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import dataclasses
+import hashlib
+import importlib.metadata
 import json
 import os
 import sys
@@ -37,6 +39,7 @@ import threading
 import time
 from collections.abc import Sequence as SequenceABC
 from pathlib import Path
+from typing import Any
 
 # PyTorch caches this flag at the first attention call, before the normals pass.
 os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
@@ -55,18 +58,25 @@ bootstrap()
 
 from Utilities.pipeline_step import StepContext, is_done, update_pipeline_stats
 from Utilities.scene_io import load_scene
-from step_colmap import discover_scenes
-from colmap_diagnostics import parse_images_txt, parse_points3D_txt
+from step_colmap import _image_files, discover_scenes
+from colmap_diagnostics import parse_images_txt, parse_points3D_txt, parse_cameras_txt
 from colmap_poses_to_da3 import build_da3_poses, validate_poses
 from depth_priors import (
     ChunkTrackAligner,
     cross_view_scale_outliers,
+    DepthEstimationError,
     DepthPriorEstimator,
     GlobalDepthGraphOptimizer,
     anchor_depths_to_sparse_points,
     guided_filter_depth,
     extract_and_polish_normals,
     colorize_normals,
+)
+from local_depth_alignment import align_window_predictions
+from frame_recovery_order import (
+    dense_cloud_exclusion_reasons,
+    natural_image_key,
+    order_recovery_frames,
 )
 from initialization import SurfelCloudInitializer, filter_multiview_consistency
 from clean_depth_maps import clean_all_depth_maps
@@ -83,7 +93,7 @@ CHUNK_SIZE, OVERLAP = 6, 3
 PROCESS_RES = 756  # High-quality DA3 test-time resolution (756x420, 2.25x token density)
 
 # Surfel extraction configuration
-VOXEL_DOWNSAMPLE_M = 0.02  # 2.0 cm voxels
+VOXEL_DOWNSAMPLE_M = 0.015  # 1.5 cm voxels
 TARGET_SURFELS = MAX_SURFELS = 450_000
 
 # Boundary-floater filters (tuned hole-safe thresholds)
@@ -99,6 +109,13 @@ MAX_ALIGN_RESIDUAL_M = 0.08
 # frames here sit inside +/-4%; the ghost-planting ones run 8-28% out.
 MAX_CROSS_VIEW_SCALE_DEV = 0.08
 ALIGNMENT_FILENAME = "depth_alignment.json"
+PHASE2_MANIFEST_FILENAME = "phase2_manifest.json"
+FRAME_RECOVERY_ORDER_FILENAME = "frame_recovery_order.json"
+PHASE2_CACHE_SCHEMA = 1
+PHASE2_ALGORITHM_VERSION = 1
+DEPTH_MODEL_ID = "depth-anything/DA3-BASE"
+MAX_RECOVERY_SCAN_WORKERS = 2
+DA3_SOURCE_DIR = _backend_dir / "Utilities" / "third_party" / "depth_anything_3" / "src" / "depth_anything_3"
 
 _FLIP_YZ = np.diag([1.0, -1.0, -1.0, 1.0])
 
@@ -181,6 +198,372 @@ def _scene_manifest(workspace: Path):
     return load_scene(workspace / MANIFEST_DIRNAME, images_root=workspace)
 
 
+def _registered_image_paths(workspace: Path, pose_names: list[str]) -> list[Path]:
+    image_paths = {path.name: path for path in _image_files(workspace / "images")}
+    missing = [name for name in pose_names if name not in image_paths]
+    if missing:
+        raise FileNotFoundError(
+            f"{len(missing)} registered image file(s) are missing, e.g. {missing[:5]}"
+        )
+    return [image_paths[name] for name in pose_names]
+
+
+def _load_recovered_frame_sidecars(
+    workspace: Path,
+    recovery_manifest: Path | None,
+    *,
+    expected_intrinsics: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
+    """Load only pose and depth pairs explicitly accepted for dense fusion."""
+    if recovery_manifest is None or not recovery_manifest.is_file():
+        return []
+    report = json.loads(recovery_manifest.read_text(encoding="utf-8"))
+    if report.get("complete") is not True:
+        raise ValueError(f"Recovery manifest is incomplete: {recovery_manifest}")
+    depth_dir = (workspace / "depth").resolve()
+    recovered = []
+    names = set()
+    for row in report.get("frames", []):
+        if not (row.get("pose_valid") and row.get("depth_valid")
+                and row.get("dense_cloud_eligible")):
+            continue
+        name = Path(row["image_name"]).name
+        if name in names:
+            raise ValueError(f"Recovery manifest contains duplicate frame {name}")
+        names.add(name)
+        sidecar_path = (depth_dir / row["recovered_data"]).resolve()
+        if not sidecar_path.is_relative_to(depth_dir):
+            raise ValueError(f"Recovered sidecar path escapes depth directory: {sidecar_path}")
+        with np.load(sidecar_path, allow_pickle=False) as data:
+            stored_name = str(data["image_name"].item())
+            c2w_cv = np.asarray(data["camera_to_world_cv"], dtype=np.float64)
+            K = np.asarray(data["intrinsics"], dtype=np.float64)
+            depth = np.asarray(data["depth"], dtype=np.float32)
+            available = bool(data["confidence_available"].item())
+            confidence = (np.asarray(data["confidence"], dtype=np.float32)
+                          if available else None)
+        if stored_name != name:
+            raise ValueError(f"Recovered sidecar name mismatch: {sidecar_path}")
+        if c2w_cv.shape != (4, 4) or not np.isfinite(c2w_cv).all():
+            raise ValueError(f"Recovered frame {name} has invalid camera pose")
+        if (not np.allclose(c2w_cv[3], [0, 0, 0, 1], atol=1e-6)
+                or not np.allclose(c2w_cv[:3, :3].T @ c2w_cv[:3, :3], np.eye(3), atol=1e-3)
+                or np.linalg.det(c2w_cv[:3, :3]) <= 0):
+            raise ValueError(f"Recovered frame {name} pose is not rigid")
+        if K.shape != (3, 3) or not np.isfinite(K).all() or K[0, 0] <= 0 or K[1, 1] <= 0:
+            raise ValueError(f"Recovered frame {name} has invalid intrinsics")
+        if expected_intrinsics is not None and not np.allclose(K, expected_intrinsics, rtol=0.01, atol=1.0):
+            raise ValueError(f"Recovered frame {name} intrinsics differ from scan calibration")
+        if depth.ndim != 2 or not np.isfinite(depth).all() or np.any(depth <= 0):
+            raise ValueError(f"Recovered frame {name} has invalid depth")
+        if confidence is not None and (confidence.shape != depth.shape or not np.isfinite(confidence).all()):
+            raise ValueError(f"Recovered frame {name} has invalid confidence")
+        image_path = workspace / "images" / name
+        if not image_path.is_file():
+            raise FileNotFoundError(f"Recovered frame source image missing: {image_path}")
+        recovered.append({"name": name, "path": sidecar_path, "image_path": image_path,
+                          "camera_to_world_cv": c2w_cv, "intrinsics": K,
+                          "depth": depth, "confidence": confidence})
+    return recovered
+
+
+def _recovered_keyframe(name: str, image_path: Path, c2w_gl: np.ndarray, K: np.ndarray):
+    from package_loader import Keyframe
+
+    return Keyframe(
+        file_path=f"images/{name}",
+        fl_x=float(K[0, 0]), fl_y=float(K[1, 1]),
+        cx=float(K[0, 2]), cy=float(K[1, 2]),
+        transform_matrix=np.asarray(c2w_gl, dtype=np.float64),
+        image_loader=lambda path=image_path: Image.open(path).convert("RGB"),
+    )
+
+
+def _load_registered_pose_inputs(workspace: Path):
+    """Return scene, registered image names, COLMAP W2C poses, and intrinsics.
+
+    The image manifest may also list unregistered source frames. They stay available
+    for recovery, but only images present in the Phase-1 COLMAP model enter Phase 2.
+    Every registered model image must have metadata and an image file.
+    """
+    scene = _scene_manifest(workspace)
+    sparse_dir = workspace / "sparse" / "0"
+    image_model = sparse_dir / "images.txt"
+    if not image_model.is_file():
+        raise FileNotFoundError(f"COLMAP image model missing: {image_model}")
+    model_names = {Path(name).name for name in parse_images_txt(image_model)}
+    if not model_names:
+        raise ValueError(f"COLMAP model contains no registered images: {image_model}")
+
+    manifest_names = [Path(frame["file_path"]).name for frame in scene.frames]
+    if len(manifest_names) != len(set(manifest_names)):
+        raise ValueError("Phase-2 frame manifest contains duplicate image basenames")
+    if len({Path(name).stem for name in manifest_names}) != len(manifest_names):
+        raise ValueError("Phase-2 image basenames must have unique stems for per-frame map files")
+    manifest_set = set(manifest_names)
+    image_names = {path.name for path in _image_files(workspace / "images")}
+    missing_metadata = sorted(model_names - manifest_set)
+    if missing_metadata:
+        raise ValueError(
+            f"{len(missing_metadata)} COLMAP-registered image(s) have no frame metadata, "
+            f"e.g. {missing_metadata[:5]}"
+        )
+    pose_names = [name for name in manifest_names if name in model_names]
+    if not pose_names:
+        raise ValueError("No COLMAP-registered image has a matching Phase-2 frame record")
+    missing_images = sorted(model_names - image_names)
+    if missing_images:
+        raise FileNotFoundError(
+            f"{len(missing_images)} COLMAP-registered image file(s) are missing, e.g. {missing_images[:5]}"
+        )
+    _registered_image_paths(workspace, pose_names)
+
+    by_name = {Path(frame["file_path"]).name: np.asarray(frame["transform_matrix"])
+               for frame in scene.frames}
+    w2c, k_mats, built_names = build_da3_poses(sparse_dir, pose_names)
+    if built_names != pose_names:
+        raise RuntimeError("COLMAP pose builder changed the registered image ordering")
+    centres = np.asarray([by_name[name][:3, 3] for name in pose_names], dtype=np.float64)
+    stats = validate_poses(w2c, centres)
+    if not np.isfinite(k_mats).all() or np.any(k_mats[:, 0, 0] <= 0) or np.any(k_mats[:, 1, 1] <= 0):
+        raise ValueError("COLMAP produced non-finite or non-positive camera intrinsics")
+    return scene, pose_names, w2c, k_mats, stats, sorted(image_names - model_names)
+
+
+def _validate_depth_outputs(depth_maps: list[np.ndarray], images: _LazyImages,
+                            pose_names: list[str], *, allow_zero: bool = False) -> list[np.ndarray]:
+    if len(depth_maps) != len(pose_names):
+        raise DepthEstimationError(
+            f"DA3 returned {len(depth_maps)} depth maps for {len(pose_names)} registered images"
+        )
+    validated = []
+    for index, (name, depth) in enumerate(zip(pose_names, depth_maps)):
+        depth = np.asarray(depth, dtype=np.float32)
+        expected_shape = images[index].shape[:2]
+        if depth.shape != expected_shape:
+            raise DepthEstimationError(
+                f"DA3 returned {depth.shape} depth for {name}; expected {expected_shape}"
+            )
+        invalid_sign = np.any(depth < 0) if allow_zero else np.any(depth <= 0)
+        if not np.isfinite(depth).all() or invalid_sign:
+            raise DepthEstimationError(
+                f"Depth processing returned non-finite or invalid-sign values for {name} "
+                f"(finite={np.isfinite(depth).all()}, allows_zero={allow_zero})"
+            )
+        validated.append(depth)
+    return validated
+
+
+def _validate_normal_outputs(normal_maps: list[np.ndarray], images: _LazyImages,
+                              pose_names: list[str]) -> list[np.ndarray]:
+    if len(normal_maps) != len(pose_names):
+        raise RuntimeError(
+            f"Normal estimator returned {len(normal_maps)} maps for {len(pose_names)} registered images"
+        )
+    validated = []
+    for index, (name, normal) in enumerate(zip(pose_names, normal_maps)):
+        normal = np.asarray(normal, dtype=np.float32)
+        expected_shape = (*images[index].shape[:2], 3)
+        if normal.shape != expected_shape or not np.isfinite(normal).all():
+            raise RuntimeError(
+                f"Normal estimator returned invalid map for {name}: "
+                f"shape={normal.shape}, expected={expected_shape}, finite={np.isfinite(normal).all()}"
+            )
+        validated.append(normal)
+    return validated
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _cached_da3_revision(model_id: str = DEPTH_MODEL_ID) -> str | None:
+    """Return the exact Hugging Face snapshot selected by the cached `main` ref."""
+    return _cached_hf_revision(model_id)
+
+
+def _cached_hf_revision(model_id: str) -> str | None:
+    if "/" not in model_id:
+        return None
+    if os.environ.get("HF_HUB_CACHE"):
+        cache_root = Path(os.environ["HF_HUB_CACHE"])
+    elif os.environ.get("HF_HOME"):
+        cache_root = Path(os.environ["HF_HOME"]) / "hub"
+    else:
+        xdg = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+        cache_root = xdg / "huggingface" / "hub"
+    repo_dir = cache_root / f"models--{model_id.replace('/', '--')}"
+    try:
+        revision = (repo_dir / "refs" / "main").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return revision or None
+
+
+def _cached_stablenormal_revision() -> str:
+    # StableNormal_turbo loads only this YOSO checkpoint. The diffusion
+    # checkpoint is used by the full StableNormal pipeline, not the Turbo
+    # inference path used here. Its Python loader is hashed separately below.
+    return _cached_hf_revision("Stable-X/yoso-normal-v0-3") or "unresolved"
+
+
+def _phase2_code_identity() -> dict[str, str]:
+    source_files = [
+        Path(__file__),
+        Path(__file__).with_name("depth_priors.py"),
+        Path(__file__).with_name("clean_depth_maps.py"),
+        Path(__file__).with_name("initialization.py"),
+        Path(__file__).with_name("regularize_planes.py"),
+        Path(__file__).with_name("tsdf_fusion.py"),
+        Path(__file__).with_name("stable_normal.py"),
+        Path(__file__).with_name("local_depth_alignment.py"),
+        _backend_dir / "01_poses_refinment" / "step_colmap.py",
+        _backend_dir / "02_depth_estimation" / "colmap_poses_to_da3.py",
+    ]
+    source_hashes = {path.name: _sha256_file(path) for path in source_files if path.is_file()}
+    if DA3_SOURCE_DIR.is_dir():
+        digest = hashlib.sha256()
+        for path in sorted(DA3_SOURCE_DIR.rglob("*.py")):
+            digest.update(path.relative_to(DA3_SOURCE_DIR).as_posix().encode())
+            digest.update(_sha256_file(path).encode())
+        source_hashes["vendored_da3"] = digest.hexdigest()
+    stable_normal_repo = Path(torch.hub.get_dir()) / "Stable-X_StableNormal_main"
+    if stable_normal_repo.is_dir():
+        digest = hashlib.sha256()
+        for path in sorted(stable_normal_repo.rglob("*.py")):
+            digest.update(path.relative_to(stable_normal_repo).as_posix().encode())
+            digest.update(_sha256_file(path).encode())
+        source_hashes["stable_normal_hub"] = digest.hexdigest()
+    return source_hashes
+
+
+def _phase2_run_signature(
+    workspace: Path,
+    pose_names: list[str],
+    w2c: np.ndarray,
+    k_mats: np.ndarray,
+    settings: dict[str, Any],
+    model_revision: str | None = None,
+) -> str:
+    """Hash all inputs that can change registered-frame depth and cloud outputs."""
+    image_paths = _registered_image_paths(workspace, pose_names)
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(image_paths)))) as pool:
+        image_hashes = list(pool.map(_sha256_file, image_paths))
+    sparse_dir = workspace / "sparse" / "0"
+    sparse_hashes = {}
+    for name in ("cameras.txt", "images.txt", "points3D.txt"):
+        path = sparse_dir / name
+        if not path.is_file():
+            raise FileNotFoundError(f"Required COLMAP model text is missing: {path}")
+        sparse_hashes[name] = _sha256_file(path)
+    try:
+        da3_package_version = importlib.metadata.version("depth-anything-3")
+    except importlib.metadata.PackageNotFoundError:
+        da3_package_version = "vendored"
+    model_revision = model_revision or _cached_da3_revision()
+    payload = {
+        "cache_schema": PHASE2_CACHE_SCHEMA,
+        "algorithm_version": PHASE2_ALGORITHM_VERSION,
+        "model_id": DEPTH_MODEL_ID,
+        "model_revision": model_revision or "unresolved",
+        "normal_model_revision": (
+            _cached_stablenormal_revision()
+            if settings.get("normal_model", "stablenormal") == "stablenormal"
+            else "not-used"
+        ),
+        "model_package_version": da3_package_version,
+        "runtime_versions": {
+            "torch": str(torch.__version__),
+            "numpy": np.__version__,
+            "opencv": cv2.__version__,
+        },
+        "pipeline_code": _phase2_code_identity(),
+        "settings": settings,
+        "image_names": pose_names,
+        "image_sha256": image_hashes,
+        "sparse_sha256": sparse_hashes,
+        "w2c_sha256": hashlib.sha256(np.ascontiguousarray(w2c).tobytes()).hexdigest(),
+        "intrinsics_sha256": hashlib.sha256(np.ascontiguousarray(k_mats).tobytes()).hexdigest(),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _read_phase2_manifest(depth_dir: Path) -> dict[str, Any]:
+    try:
+        value = json.loads((depth_dir / PHASE2_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _update_phase2_manifest(depth_dir: Path, signature: str, **fields: Any) -> None:
+    depth_dir.mkdir(parents=True, exist_ok=True)
+    manifest = _read_phase2_manifest(depth_dir)
+    if (manifest.get("cache_schema") != PHASE2_CACHE_SCHEMA
+            or manifest.get("run_signature") != signature):
+        manifest = {"cache_schema": PHASE2_CACHE_SCHEMA, "run_signature": signature}
+    manifest.update(fields)
+    target = depth_dir / PHASE2_MANIFEST_FILENAME
+    temporary = target.with_suffix(".tmp")
+    temporary.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    temporary.replace(target)
+
+
+def _has_frame_maps(directory: Path, pose_names: list[str], expected_ndim: int = 2) -> bool:
+    if not directory.is_dir():
+        return False
+    for name in pose_names:
+        path = directory / f"{Path(name).stem}.npy"
+        try:
+            array = np.load(path, mmap_mode="r", allow_pickle=False)
+        except (OSError, ValueError):
+            return False
+        if array.ndim != expected_ndim or array.size == 0:
+            return False
+        if expected_ndim == 3 and array.shape[-1] != 3:
+            return False
+    return True
+
+
+def _phase2_cache_state(workspace: Path, pose_names: list[str], signature: str) -> dict[str, bool]:
+    depth_dir = workspace / "depth"
+    manifest = _read_phase2_manifest(depth_dir)
+    rejected_names = manifest.get("depth_rejected_image_names")
+    rejected_dir = workspace / "depth_rejected_frames"
+    rejected_files_current = (
+        manifest.get("local_alignment_complete") is True
+        and isinstance(rejected_names, list)
+        and all(isinstance(name, str) for name in rejected_names)
+        and len(rejected_names) == len(set(rejected_names))
+        and set(rejected_names).issubset(pose_names)
+        and {path.name for path in _image_files(rejected_dir)} == set(rejected_names)
+    ) if rejected_dir.is_dir() else False
+    same_inputs = (manifest.get("cache_schema") == PHASE2_CACHE_SCHEMA
+                   and manifest.get("run_signature") == signature
+                   and isinstance(manifest.get("model_revision"), str)
+                   and manifest.get("model_revision") not in {"", "unresolved"}
+                   and isinstance(manifest.get("normal_model_revision"), str)
+                   and manifest.get("normal_model_revision") not in {"", "unresolved"}
+                   and manifest.get("image_names") == pose_names
+                   and rejected_files_current)
+    return {
+        "raw": bool(same_inputs and manifest.get("raw_complete") is True
+                    and (depth_dir / ALIGNMENT_FILENAME).is_file()
+                    and _has_frame_maps(depth_dir / "_raw_depth_maps", pose_names)),
+        "clean": bool(same_inputs and manifest.get("clean_complete") is True
+                      and _has_frame_maps(depth_dir / "depth_maps", pose_names)),
+        "normals": bool(same_inputs and manifest.get("normal_complete") is True
+                        and _has_frame_maps(depth_dir / "normal_maps", pose_names, expected_ndim=3)),
+        "cloud": bool(same_inputs and manifest.get("cloud_complete") is True
+                      and (depth_dir / "points3D_depth.ply").is_file()),
+    }
+
+
 def _discover_scene_workspaces(workspace: Path) -> list[Path]:
     """Return ingestion scans, or one legacy scene workspace."""
     try:
@@ -194,10 +577,246 @@ def _discover_scene_workspaces(workspace: Path) -> list[Path]:
 
 def _scene_outputs(scene: Path, substep: str) -> list[Path]:
     depth_dir = scene / "depth"
-    outputs = [depth_dir / "poses_da3.npz", depth_dir / "depth_maps", depth_dir / "normal_maps"]
+    if substep == "depth":
+        return [depth_dir / "poses_da3.npz", depth_dir / "_raw_depth_maps",
+                depth_dir / ALIGNMENT_FILENAME, depth_dir / PHASE2_MANIFEST_FILENAME,
+                scene / "depth_rejected_frames"]
+    outputs = [depth_dir / "poses_da3.npz", depth_dir / "depth_maps",
+               depth_dir / PHASE2_MANIFEST_FILENAME, scene / "depth_rejected_frames"]
+    if substep == "all":
+        outputs.append(depth_dir / "normal_maps")
     if substep in ("all", "surfels", "tsdf"):
         outputs.append(depth_dir / "points3D_depth.ply")
     return outputs
+
+
+def _scan_frame_recovery_order(scene: Path, *, enable_tsdf: bool = False) -> dict:
+    """Build one scan's metadata-only recovery priority list."""
+    image_names = [path.name for path in _image_files(scene / "images")]
+    image_model = scene / "sparse" / "0" / "images.txt"
+    if not image_model.is_file():
+        raise FileNotFoundError(f"COLMAP image model missing: {image_model}")
+    registered_names = {Path(name).name for name in parse_images_txt(image_model)}
+
+    alignment_path = scene / "depth" / ALIGNMENT_FILENAME
+    if not alignment_path.is_file():
+        raise FileNotFoundError(f"Depth alignment report missing: {alignment_path}")
+    alignment = json.loads(alignment_path.read_text(encoding="utf-8"))
+    depth_rejected = alignment.get("depth_rejected", [])
+    if not isinstance(depth_rejected, list) or any(not isinstance(name, str) for name in depth_rejected):
+        raise ValueError(f"Invalid depth_rejected list in {alignment_path}")
+    if len(depth_rejected) != len(set(depth_rejected)):
+        raise ValueError(f"Duplicate depth_rejected frame in {alignment_path}")
+
+    unreliable = alignment.get("unreliable", [])
+    if not isinstance(unreliable, list) or any(not isinstance(name, str) for name in unreliable):
+        raise ValueError(f"Invalid unreliable frame list in {alignment_path}")
+    if len(unreliable) != len(set(unreliable)):
+        raise ValueError(f"Duplicate unreliable frame in {alignment_path}")
+    if not set(unreliable).issubset(registered_names):
+        raise ValueError(f"Alignment report contains unknown unreliable frames: {alignment_path}")
+
+    upward_frames = set()
+    # Match the cloud path: surfels also exclude non-upward unreliable views.
+    if not enable_tsdf and unreliable:
+        poses_path = scene / "depth" / "poses_da3.npz"
+        with np.load(poses_path, allow_pickle=True) as pose_data:
+            pose_names = [str(name) for name in pose_data["names"]]
+            w2c = np.asarray(pose_data["w2c"], dtype=np.float64)
+        if len(pose_names) != len(set(pose_names)) or set(pose_names) != registered_names:
+            raise ValueError(f"DA3 poses do not match registered COLMAP images: {poses_path}")
+        c2w_gl = np.linalg.inv(w2c) @ _FLIP_YZ
+        upward_frames = {
+            name for index, name in enumerate(pose_names)
+            if -c2w_gl[index, 1, 2] > np.sin(np.radians(2.0))
+        }
+
+    exclusion_reasons = dense_cloud_exclusion_reasons(
+        registered_names, depth_rejected, unreliable, upward_frames,
+        enable_tsdf=enable_tsdf,
+    )
+    cloud_rejected = set(exclusion_reasons)
+    ordered = order_recovery_frames(image_names, registered_names, cloud_rejected)
+    for frame in ordered:
+        if frame["status"] == "depth_rejected":
+            frame["exclusion_reason"] = exclusion_reasons[frame["image_name"]]
+    return {
+        "scan": scene.name,
+        "source_image_count": len(image_names),
+        "registered_frame_count": len(registered_names),
+        "depth_accepted_frame_count": len(registered_names) - len(cloud_rejected),
+        "depth_rejected_frame_count": len(cloud_rejected),
+        "local_alignment_rejected_frame_count": len(set(depth_rejected)),
+        "surfel_unreliable_excluded_frame_count": len(cloud_rejected - set(depth_rejected)),
+        "colmap_unregistered_frame_count": len(set(image_names) - registered_names),
+        "candidate_frame_count": len(ordered),
+        "ordered_frames": ordered,
+    }
+
+
+def _write_frame_recovery_order(
+    workspace: Path,
+    scenes: list[Path],
+    *,
+    enable_tsdf: bool = False,
+    scan_records: dict[Path, dict] | None = None,
+) -> Path:
+    """Write the ordered unregistered and dense-cloud-excluded frames."""
+    records = scan_records or {}
+    ordered_scans = [
+        records[scene] if scene in records else _scan_frame_recovery_order(
+            scene, enable_tsdf=enable_tsdf)
+        for scene in sorted(scenes, key=lambda path: natural_image_key(path.name))
+    ]
+
+    document = {
+        "schema_version": 1,
+        "policy": {
+            "sequence_order": "natural filename order within each scan",
+            "neighbor_distances": [1, 2, 3],
+            "neighbor_priority": ["depth_accepted", "depth_rejected", "colmap_unregistered"],
+            "comparison": (
+                "compare each distance in order; maximize accepted then rejected neighbor counts, "
+                "then minimize unregistered-neighbor count"
+            ),
+            "sequence_edges": "missing neighbors are ignored",
+            "tie_break": "lowest final numeric group in the filename stem, then natural filename order",
+            "dense_cloud_exclusion": (
+                "TSDF omits local depth rejections; surfels also omit non-upward unreliable frames"
+            ),
+        },
+        "scans": ordered_scans,
+    }
+    target = workspace / FRAME_RECOVERY_ORDER_FILENAME
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".tmp")
+    temporary.write_text(json.dumps(document, indent=2, sort_keys=True), encoding="utf-8")
+    temporary.replace(target)
+    return target
+
+
+def _recovery_cache_current(
+    scene: Path, model_revision: str | None, *, enable_tsdf: bool = False,
+) -> bool:
+    """Check whether excluded-frame recovery and its optional cloud rebuild are current."""
+    frame_order = _scan_frame_recovery_order(scene, enable_tsdf=enable_tsdf)
+    if not frame_order["candidate_count"]:
+        return True
+    depth_dir = scene / "depth"
+    active_path = depth_dir / "frame_recovery_active.json"
+    if not active_path.is_file():
+        return False
+    try:
+        active = json.loads(active_path.read_text(encoding="utf-8"))
+        manifest_path = (depth_dir / active["manifest"]).resolve()
+        if not manifest_path.is_relative_to(depth_dir.resolve()) or not manifest_path.is_file():
+            return False
+        report = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if report.get("complete") is not True:
+            return False
+        if active.get("input_signature") != report.get("input_signature"):
+            return False
+        from types import SimpleNamespace
+        from phase2_frame_recovery import RecoveryConfig, _recovery_signature
+
+        expected_signature = _recovery_signature(
+            scene, frame_order, scene / "images", RecoveryConfig(),
+            SimpleNamespace(_commit_hash=model_revision),
+        )
+        return (report.get("input_signature") == expected_signature
+                and report.get("cloud_assembly", {}).get("complete") is True)
+    except (OSError, KeyError, ValueError, TypeError):
+        return False
+
+
+def _attach_recovery_results_to_order(
+    workspace: Path,
+    recovery_reports: dict[Path, dict[str, Any]],
+) -> None:
+    """Keep the initial priority list and attach final recovery state by frame."""
+    path = workspace / FRAME_RECOVERY_ORDER_FILENAME
+    if not path.is_file():
+        return
+    document = json.loads(path.read_text(encoding="utf-8"))
+    by_scan = {row["scan"]: row for row in document.get("scans", [])}
+    aggregate_counts = {key: 0 for key in (
+        "candidates", "attempts", "recovered", "pose_only", "permanently_rejected",
+        "da3_inference_calls", "pose_valid", "depth_valid", "color_training_eligible",
+        "dense_cloud_eligible",
+    )}
+    total_elapsed = 0.0
+    scan_metrics = {}
+    for scene, report in recovery_reports.items():
+        scan = by_scan.get(scene.name)
+        if scan is None:
+            continue
+        scan["recovery"] = {
+            "manifest": str((scene / "depth" / "frame_recovery_active.json").relative_to(workspace)),
+            "recovered_count": report.get("recovery_status_counts", {}).get("recovered", 0),
+            "pose_only_count": report.get("recovery_status_counts", {}).get(
+                "pose_valid_depth_rejected", 0),
+            "permanently_rejected_count": report.get("recovery_status_counts", {}).get(
+                "permanently_rejected", 0),
+            "attempt_count": report.get("attempt_count", 0),
+            "metrics": report.get("metrics", {}),
+            "summary": report.get("summary_path"),
+        }
+        counts = report.get("recovery_status_counts", {})
+        metrics = report.get("metrics", {})
+        eligibility = metrics.get("frame_eligibility", {})
+        aggregate_counts["candidates"] += int(metrics.get("candidate_count", 0))
+        aggregate_counts["attempts"] += int(report.get("attempt_count", 0))
+        aggregate_counts["recovered"] += int(counts.get("recovered", 0))
+        aggregate_counts["pose_only"] += int(counts.get("pose_valid_depth_rejected", 0))
+        aggregate_counts["permanently_rejected"] += int(counts.get("permanently_rejected", 0))
+        aggregate_counts["da3_inference_calls"] += int(metrics.get("da3_inference_calls", 0))
+        for key in ("pose_valid", "depth_valid", "color_training_eligible", "dense_cloud_eligible"):
+            aggregate_counts[key] += int(eligibility.get(key, 0))
+        runtime = metrics.get("runtime", {})
+        total_elapsed += float(runtime.get("wall_elapsed_s", report.get("elapsed_s", 0.0)))
+        scan_metrics[scene.name] = {
+            "wall_elapsed_s": runtime.get("wall_elapsed_s", report.get("elapsed_s")),
+            "attempt_wall_s": runtime.get("attempt_wall_s", {}),
+            "stage_total_s": runtime.get("stage_total_s", {}),
+        }
+        states = {row["image_name"]: row for row in report.get("frames", [])}
+        for candidate in scan.get("ordered_frames", []):
+            state = states.get(candidate["image_name"])
+            if state is not None:
+                candidate["recovery_status"] = state.get("recovery_status")
+                candidate["recovery_attempts"] = state.get("attempt_count", 0)
+    candidate_count = aggregate_counts["candidates"]
+    document["recovery_summary"] = {
+        "scan_count": len(recovery_reports),
+        "counts": aggregate_counts,
+        "full_depth_recovery_rate": aggregate_counts["recovered"] / candidate_count
+        if candidate_count else None,
+        "pose_valid_rate": (aggregate_counts["recovered"] + aggregate_counts["pose_only"])
+        / candidate_count if candidate_count else None,
+        "sum_scan_wall_elapsed_s": round(total_elapsed, 6),
+        "per_scan_runtime": scan_metrics,
+    }
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(path)
+    lines = [
+        "# Phase 02 frame recovery summary",
+        "",
+        f"- Scans: {len(recovery_reports)}",
+        f"- Candidates / attempts: {candidate_count} / {aggregate_counts['attempts']}",
+        f"- Recovered with pose and depth: {aggregate_counts['recovered']}",
+        f"- Pose only: {aggregate_counts['pose_only']}",
+        f"- Permanently rejected: {aggregate_counts['permanently_rejected']}",
+        f"- DA3 recovery calls: {aggregate_counts['da3_inference_calls']}",
+        f"- Sum of scan wall times: {total_elapsed:.3f}s",
+        "",
+        "Per-scan timing and frame decisions are recorded in `frame_recovery_order.json` and each scan's recovery manifest.",
+        "",
+    ]
+    summary_path = workspace / "frame_recovery_summary.md"
+    summary_temporary = summary_path.with_suffix(".tmp")
+    summary_temporary.write_text("\n".join(lines), encoding="utf-8")
+    summary_temporary.replace(summary_path)
 
 
 def _write_scene_metric_metadata(scene: Path) -> dict | None:
@@ -236,90 +855,203 @@ def _clear_inference_cache(depth_dir: Path) -> None:
     shutil.rmtree(depth_dir / "da3_cache", ignore_errors=True)
 
 
-def run_depth_estimation_substep(
+def _publish_depth_rejected_frames(workspace: Path, names: list[str]) -> None:
+    """Atomically publish hard links for registered images whose every map failed alignment."""
+    import shutil
+    import tempfile
+
+    source_dir = workspace / "images"
+    target = workspace / "depth_rejected_frames"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    by_name = {path.name: path for path in _image_files(source_dir)}
+    missing = sorted(set(names) - by_name.keys())
+    if missing:
+        raise FileNotFoundError(f"Rejected depth frame images are missing: {missing[:5]}")
+    temporary = Path(tempfile.mkdtemp(prefix=".depth-rejected-", dir=workspace))
+    backup = target.with_name(f".{target.name}.previous")
+    try:
+        for name in sorted(set(names)):
+            source, destination = by_name[name], temporary / name
+            try:
+                os.link(source, destination)
+            except OSError:
+                shutil.copy2(source, destination)
+        shutil.rmtree(backup, ignore_errors=True)
+        if target.exists():
+            target.replace(backup)
+        try:
+            temporary.replace(target)
+        except Exception:
+            if backup.exists() and not target.exists():
+                backup.replace(target)
+            raise
+        shutil.rmtree(backup, ignore_errors=True)
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+    shutil.rmtree(depth_dir / "_raw_depth_maps", ignore_errors=True)
+
+
+def run_scan_depth_estimation(
     workspace: Path,
     ctx: StepContext,
+    estimator: DepthPriorEstimator | None,
     chunk_size: int = CHUNK_SIZE,
     overlap: int = OVERLAP,
     process_res: int = PROCESS_RES,
     enable_guided_filter: bool = False,
-    # Redundant now that every window is fitted to the same COLMAP tracks before fusion, and
-    # its fallback is actively harmful: a frame that fails its inlier gate gets the sequence's
-    # median scale/shift, which is ~identity, silently leaving the one frame that needed
-    # correcting uncorrected. That fallback is what planted the ghost surfaces.
     enable_sparse_anchor: bool = False,
     enable_global_depth_graph: bool = False,
-    normal_model: str = "stablenormal",
-    normal_res: int = 768,
-    debug_output: bool = False,
-) -> tuple[list[np.ndarray], list[str], np.ndarray, np.ndarray]:
-    """Substep 1/2: Multi-View DA3 sliding window depth estimation & guided filtering."""
-    scene = _scene_manifest(workspace)
-    names = scene.names
+    cache_signature: str | None = None,
+    force: bool = False,
+    model_revision: str | None = None,
+    normal_model_revision: str | None = None,
+    defer_window_alignment: bool = False,
+    precomputed_predictions: dict[str, Any] | None = None,
+) -> tuple[list[np.ndarray], list[str], np.ndarray, np.ndarray, dict[str, dict[str, float]]] | dict[str, Any]:
+    """Execute DA3 sliding window metric depth estimation for a single scan."""
     sparse_dir = workspace / "sparse" / "0"
     depth_dir = workspace / "depth"
     depth_dir.mkdir(parents=True, exist_ok=True)
     maps_dir = depth_dir / "depth_maps"
     maps_dir.mkdir(exist_ok=True)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    ctx.metric("device", device)
+    device = getattr(estimator, "device", "cuda" if torch.cuda.is_available() else "cpu")
+    active_device = "cpu" if precomputed_predictions is not None else str(device)
+    ctx.metric("device", active_device)
     ctx.metric("process_res", process_res)
 
-    # --- poses: COLMAP -> DA3, unconverted, but checked ---------------------
+    # --- poses: COLMAP -> DA3, unconverted and strictly checked -------------
     with ctx.timer("build_poses"):
-        by_name = {Path(f["file_path"]).name: np.array(f["transform_matrix"]) for f in scene.frames}
-        w2c, k_mats, pose_names = build_da3_poses(sparse_dir, names)
-        centres = np.array([by_name[n][:3, 3] for n in pose_names if n in by_name])
-        stats = validate_poses(w2c, centres if len(centres) == len(pose_names) else None)
-        np.savez(depth_dir / "poses_da3.npz", w2c=w2c, K=k_mats, names=np.array(pose_names))
+        scene, pose_names, w2c, k_mats, stats, unregistered_names = _load_registered_pose_inputs(workspace)
+        settings = {
+            "chunk_size": chunk_size,
+            "overlap": overlap,
+            "process_res": process_res,
+            "enable_guided_filter": enable_guided_filter,
+            "enable_sparse_anchor": enable_sparse_anchor,
+            "enable_global_depth_graph": enable_global_depth_graph,
+        }
+        model_revision = (model_revision
+                          or getattr(getattr(estimator, "da3_model", None), "_commit_hash", None)
+                          or _cached_da3_revision())
+        if cache_signature is None:
+            cache_signature = _phase2_run_signature(
+                workspace, pose_names, w2c, k_mats, settings, model_revision)
+        temporary_poses = depth_dir / "poses_da3.tmp.npz"
+        np.savez(temporary_poses, w2c=w2c, K=k_mats, names=np.array(pose_names))
+        temporary_poses.replace(depth_dir / "poses_da3.npz")
     ctx.metric("pose_validation", {k: round(v, 6) for k, v in stats.items()})
     ctx.note(f"Poses: {len(pose_names)} world-to-camera, orthonormality err "
              f"{stats['max_ortho_err']:.2e}, median camera-centre mismatch "
              f"{stats['centre_offset_median_m']:.6g} scene units against transforms.json")
+    if unregistered_names:
+        ctx.note(f"Phase 2 excludes {len(unregistered_names)} COLMAP-unregistered image(s); "
+                 "their source files remain available for post-Phase-2 recovery.")
 
-    images = _LazyImages([workspace / "images" / n for n in pose_names])
+    images = _LazyImages(_registered_image_paths(workspace, pose_names))
     vram_substeps: dict[str, dict[str, float]] = {}
 
-    # Per-window metric alignment against the COLMAP tracks, applied inside the sliding
-    # window before the windows are ensembled. Without it the windows disagree on scale and
-    # the blend of that disagreement unprojects as a duplicate surface.
-    colmap_images = parse_images_txt(sparse_dir / "images.txt")
-    points = parse_points3D_txt(sparse_dir / "points3D.txt")
-    aligner = ChunkTrackAligner(pose_names, colmap_images, points,
-                                max_residual_m=MAX_ALIGN_RESIDUAL_M) if (colmap_images and points) else None
-    if aligner is None:
+    raw_dir = depth_dir / "_raw_depth_maps"
+    cache_state = _phase2_cache_state(workspace, pose_names, cache_signature)
+    if not force and cache_state["clean"]:
+        ctx.note(f"Found current cleaned depth maps for all {len(pose_names)} registered frames.")
+        depth_maps = _validate_depth_outputs(
+            [np.load(maps_dir / f"{Path(n).stem}.npy").astype(np.float32) for n in pose_names],
+            images, pose_names, allow_zero=True,
+        )
+        return depth_maps, pose_names, w2c, k_mats, vram_substeps
+    if not force and cache_state["raw"]:
+        ctx.note(f"Found current raw depth maps for all {len(pose_names)} registered frames.")
+        depth_maps = _validate_depth_outputs(
+            [np.load(raw_dir / f"{Path(n).stem}.npy").astype(np.float32) for n in pose_names],
+            images, pose_names, allow_zero=True,
+        )
+        return depth_maps, pose_names, w2c, k_mats, vram_substeps
+
+    _update_phase2_manifest(
+        depth_dir, cache_signature, image_names=pose_names,
+        model_revision=model_revision or "unresolved",
+        normal_model_revision=normal_model_revision or _cached_stablenormal_revision(),
+        raw_complete=False, clean_complete=False, normal_complete=False,
+        cloud_complete=False, local_alignment_complete=False,
+    )
+    if estimator is None and precomputed_predictions is None:
+        raise RuntimeError(
+            "No complete current Phase-2 depth cache exists and no DA3 estimator was loaded"
+        )
+
+    if defer_window_alignment and precomputed_predictions is None:
+        colmap_images, points, aligner = {}, {}, None
+        colmap_cameras = None
+    else:
+        colmap_images = parse_images_txt(sparse_dir / "images.txt")
+        colmap_cameras = (parse_cameras_txt(sparse_dir / "cameras.txt")
+                          if (sparse_dir / "cameras.txt").exists() else None)
+        points = parse_points3D_txt(sparse_dir / "points3D.txt")
+        aligner = ChunkTrackAligner(
+            pose_names, colmap_images, points,
+            colmap_cameras=colmap_cameras,
+            max_residual_m=MAX_ALIGN_RESIDUAL_M,
+        ) if (colmap_images and points) else None
+    if aligner is None and not defer_window_alignment:
         ctx.note("No COLMAP tracks available -- sliding windows will be fused unaligned, "
                  "expect duplicated surfaces where window scales disagree")
 
-    ctx.note(f"Running DA3 on {len(images)} frames (device={device}, "
+    action = "Aligning cached DA3 windows" if precomputed_predictions is not None else "Running DA3"
+    ctx.note(f"{action} for {len(images)} frames (device={active_device}, "
              f"chunk={chunk_size}, overlap={overlap}, process_res={process_res})")
-    if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
-        torch.backends.cudnn.benchmark = True
-        if hasattr(torch, "set_float32_matmul_precision"):
-            torch.set_float32_matmul_precision("high")
 
-    estimator = DepthPriorEstimator(device=device, process_res=process_res)
-    with ctx.timer("da3_inference"):
-        depth_maps, conf_maps, uncertainties = estimator.estimate_depth_sliding_window(
-            images=images,
-            extrinsics=w2c,
-            intrinsics=k_mats,
-            chunk_size=chunk_size,
-            overlap=overlap,
-            cache_dir=depth_dir / "da3_cache",
-            process_res=process_res,
-            align_fn=aligner,
+    local_alignment_report: dict[str, Any] = {}
+
+    def _align_window_predictions(windows, chunks):
+        aligned, report = align_window_predictions(
+            windows, chunks, pose_names, w2c, k_mats,
         )
-    vram_substeps["da3_inference"] = _get_vram_info()
+        local_alignment_report.update(report)
+        return aligned
 
-    # Free neural network model weights and intermediate tensors to reclaim ~14 GB VRAM
-    del estimator
-    import gc
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if precomputed_predictions is not None:
+        vram_substeps.update(precomputed_predictions.get("vram_substeps", {}))
+        with ctx.timer("local_window_alignment"):
+            depth_maps, conf_maps, uncertainties = estimator.fuse_depth_windows(
+                precomputed_predictions["windows"],
+                precomputed_predictions["depths"],
+                precomputed_predictions["confidences"],
+                len(pose_names),
+                align_fn=aligner,
+                window_align_fn=_align_window_predictions,
+            )
+    else:
+        with ctx.timer("da3_inference"):
+            predictions = estimator.estimate_depth_sliding_window(
+                images=images,
+                extrinsics=w2c,
+                intrinsics=k_mats,
+                chunk_size=chunk_size,
+                overlap=overlap,
+                cache_dir=depth_dir / "da3_cache",
+                cache_identity=cache_signature,
+                process_res=process_res,
+                align_fn=None if defer_window_alignment else aligner,
+                window_align_fn=None if defer_window_alignment else _align_window_predictions,
+                defer_fusion=defer_window_alignment,
+            )
+        if defer_window_alignment:
+            windows, raw_depths, raw_confidences = predictions
+            vram_substeps["da3_inference"] = _get_vram_info() if active_device == "cuda" else {}
+            if "da3_inference" in ctx.timings:
+                update_pipeline_stats(
+                    workspace, "da3_depth_inference", ctx.timings["da3_inference"], len(pose_names))
+            return {
+                "windows": windows,
+                "depths": raw_depths,
+                "confidences": raw_confidences,
+                "vram_substeps": vram_substeps,
+            }
+        depth_maps, conf_maps, uncertainties = predictions
+    depth_maps = _validate_depth_outputs(depth_maps, images, pose_names, allow_zero=True)
+    if precomputed_predictions is None:
+        vram_substeps["da3_inference"] = _get_vram_info() if active_device == "cuda" else {}
 
     unreliable: list[str] = []
     align_stats: dict = {}
@@ -333,8 +1065,7 @@ def run_depth_estimation_substep(
                  f"{len(unreliable)} frame(s) unalignable and flagged for exclusion"
                  + (f": {unreliable}" if unreliable else ""))
 
-    # Second gate, on evidence the tracks do not carry: a frame can fit its own tracks and
-    # still place every surface at the wrong standoff. That is what duplicates a wall.
+    # Cross-view scale consensus gate
     with ctx.timer("cross_view_scale"):
         scale_ratios, scale_outliers = cross_view_scale_outliers(
             depth_maps, w2c, k_mats, pose_names, tol=MAX_CROSS_VIEW_SCALE_DEV)
@@ -350,7 +1081,10 @@ def run_depth_estimation_substep(
              f"{len(scale_outliers)} frame(s) out of scale with their overlaps"
              + (f": {scale_outliers}" if scale_outliers else ""))
     unreliable = sorted(set(unreliable) | set(scale_outliers))
-
+    depth_rejected = sorted(set(local_alignment_report.get("depth_rejected", [])))
+    if depth_rejected:
+        ctx.note(f"Local fixed-pose scale/shift search rejected depth for {len(depth_rejected)} "
+                 f"registered frame(s); their COLMAP poses remain valid: {depth_rejected}")
 
     (depth_dir / ALIGNMENT_FILENAME).write_text(json.dumps({
         "max_residual_m": MAX_ALIGN_RESIDUAL_M,
@@ -361,13 +1095,16 @@ def run_depth_estimation_substep(
         "scale_ratio": {n: round(v, 4) for n, v in scale_ratios.items()},
         "residual_m": {n: round(v, 4) for n, v in aligner.frame_residual_m.items()} if aligner else {},
         "predictions_kept": aligner.frame_kept if aligner is not None else {},
+        "local_window_alignment": local_alignment_report,
+        "depth_rejected": depth_rejected,
     }, indent=2), encoding="utf-8")
+    _publish_depth_rejected_frames(workspace, depth_rejected)
 
     # --- depth post-processing: RGB-guided filtering -------------------------
     if enable_guided_filter:
         with ctx.timer("guided_filter"):
             depth_maps = [guided_filter_depth(dmap, images[i]) for i, dmap in enumerate(depth_maps)]
-        vram_substeps["guided_filter"] = _get_vram_info()
+        vram_substeps["guided_filter"] = _get_vram_info() if active_device == "cuda" else {}
         ctx.note("Applied RGB-guided depth filtering for boundary edge snapping and plane smoothing")
 
     # --- surfel keyframe setup for anchor ------------------------------------
@@ -396,7 +1133,7 @@ def run_depth_estimation_substep(
                      f"(median scale={anchor_stats['median_scale']}, shift={anchor_stats['median_shift_m']}m, "
                      f"mean inlier ratio={anchor_stats.get('mean_inlier_ratio', 0)*100:.1f}%, "
                      f"mean inlier RMSE={anchor_stats.get('mean_rmse_m', 0)*100:.2f}cm)")
-        vram_substeps["sparse_anchor"] = _get_vram_info()
+        vram_substeps["sparse_anchor"] = _get_vram_info() if active_device == "cuda" else {}
 
     # --- depth post-processing: global multi-view depth graph optimization ----
     if enable_global_depth_graph and len(keyframes) > 2:
@@ -424,22 +1161,133 @@ def run_depth_estimation_substep(
             ctx.note(f"Global Depth Graph: {graph_res.num_temporal_edges} temporal, "
                      f"{graph_res.num_loop_edges} loop closure edges ({graph_res.num_constraints:,} constraints). "
                      f"RMSE {graph_res.rmse_before_m*100:.1f}cm -> {graph_res.rmse_after_m*100:.1f}cm")
-        vram_substeps["global_depth_graph"] = _get_vram_info()
+        vram_substeps["global_depth_graph"] = _get_vram_info() if active_device == "cuda" else {}
 
-    # --- surface normal extraction & polishing (Step 2.3) ---------------------
+    # A rejected map is represented by a zero sentinel so downstream color training can
+    # retain the COLMAP camera while depth loss and dense-cloud fusion skip that view.
+    rejected_set = set(depth_rejected)
+    for index, name in enumerate(pose_names):
+        if name in rejected_set:
+            depth_maps[index].fill(0.0)
+
+    # Persist intermediate raw depth maps so subsequent passes can release RAM
+    raw_dir = depth_dir / "_raw_depth_maps"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    def _save_raw(item):
+        name, dmap = item
+        np.save(raw_dir / f"{Path(name).stem}.npy", dmap.astype(np.float16))
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(_save_raw, zip(pose_names, depth_maps)))
+
+    _update_phase2_manifest(
+        depth_dir, cache_signature,
+        image_names=pose_names,
+        model_revision=model_revision or "unresolved",
+        normal_model_revision=normal_model_revision or _cached_stablenormal_revision(),
+        raw_complete=True,
+        clean_complete=False,
+        normal_complete=False,
+        cloud_complete=False,
+        local_alignment_complete=True,
+        depth_rejected_image_names=depth_rejected,
+    )
+
+    return depth_maps, pose_names, w2c, k_mats, vram_substeps
+
+
+def _run_stablenormal_loop(estimator, pose_names, images, depth_maps, save_fn):
+    with ThreadPoolExecutor(max_workers=4) as save_pool:
+        next_rgb = images[0] if len(pose_names) > 0 else None
+        for i, name in enumerate(pose_names):
+            dmap = depth_maps[i] if depth_maps is not None else None
+            cur_rgb = next_rgb
+            if i + 1 < len(pose_names):
+                future_next = save_pool.submit(lambda idx: images[idx], i + 1)
+
+            norm_map = estimator.estimate_normal(cur_rgb)
+            stem = Path(name).stem
+            save_pool.submit(save_fn, i, stem, norm_map, cur_rgb, dmap)
+
+            if i + 1 < len(pose_names):
+                next_rgb = future_next.result()
+
+
+def run_scan_normal_estimation(
+    workspace: Path,
+    ctx: StepContext,
+    normal_estimator: Any | None = None,
+    normal_model: str = "stablenormal",
+    normal_res: int = 768,
+    debug_output: bool = False,
+    depth_maps: list[np.ndarray] | None = None,
+    vram_substeps: dict[str, dict[str, float]] | None = None,
+    cache_signature: str | None = None,
+    normal_model_revision: str | None = None,
+) -> tuple[list[np.ndarray], dict[str, dict[str, float]]]:
+    """Execute surface normal inference for a single scan."""
+    if vram_substeps is None:
+        vram_substeps = {}
+
+    scene = _scene_manifest(workspace)
+    depth_dir = workspace / "depth"
+    poses_path = depth_dir / "poses_da3.npz"
+    if not poses_path.exists():
+        raise FileNotFoundError(f"Poses file {poses_path} missing. Run depth pass first.")
+    poses_data = np.load(poses_path, allow_pickle=True)
+    pose_names = [str(n) for n in poses_data["names"]]
+    if cache_signature is None:
+        cache_signature = _read_phase2_manifest(depth_dir).get("run_signature")
+    if normal_model_revision is None:
+        normal_model_revision = (
+            _cached_stablenormal_revision() if normal_model == "stablenormal" else "not-used")
+
+    images = _LazyImages(_registered_image_paths(workspace, pose_names))
     normals_dir = depth_dir / "normal_maps"
     normals_dir.mkdir(exist_ok=True)
     normal_images_dir = depth_dir / "normal_images"
     if debug_output:
         normal_images_dir.mkdir(exist_ok=True)
+
+    all_normals_cached = (
+        isinstance(cache_signature, str)
+        and _phase2_cache_state(workspace, pose_names, cache_signature)["normals"]
+    )
+    if all_normals_cached:
+        ctx.note(f"Found cached surface normal maps for all {len(pose_names)} frames; loading from disk.")
+        normal_maps = _validate_normal_outputs(
+            [np.load(normals_dir / f"{Path(n).stem}.npy").astype(np.float32) for n in pose_names],
+            images, pose_names,
+        )
+        return normal_maps, vram_substeps
+
     normal_maps: list[np.ndarray] = [None] * len(pose_names)
 
+    # Load depth maps only if needed for debug visualization or depth_gradient backend
+    if depth_maps is None and (debug_output or normal_model != "stablenormal"):
+        raw_dir = depth_dir / "_raw_depth_maps"
+        if raw_dir.is_dir():
+            depth_maps = [
+                np.load(raw_dir / f"{Path(n).stem}.npy").astype(np.float32)
+                for n in pose_names
+            ]
+        elif (depth_dir / "depth_maps").is_dir():
+            depth_maps = [
+                np.load(depth_dir / "depth_maps" / f"{Path(n).stem}.npy").astype(np.float32)
+                for n in pose_names
+            ]
+
     with ctx.timer("extract_and_polish_normals"):
-        def _save_normal_disk(idx: int, stem: str, norm_map: np.ndarray, orig_rgb: np.ndarray, dmap: np.ndarray):
+        def _save_normal_disk(idx: int, stem: str, norm_map: np.ndarray, orig_rgb: np.ndarray, dmap: np.ndarray | None):
+            norm_map = np.asarray(norm_map, dtype=np.float32)
+            expected_shape = (*orig_rgb.shape[:2], 3)
+            if norm_map.shape != expected_shape or not np.isfinite(norm_map).all():
+                raise RuntimeError(f"Normal estimator returned invalid map for {pose_names[idx]}")
             normal_maps[idx] = norm_map
             np.save(normals_dir / f"{stem}.npy", norm_map.astype(np.float16))
             if debug_output:
-                norm_rgb = colorize_normals(norm_map, valid_mask=(dmap > 0.2))
+                valid_mask = (dmap > 0.2) if dmap is not None else None
+                norm_rgb = colorize_normals(norm_map, valid_mask=valid_mask)
                 if norm_rgb.shape[:2] != orig_rgb.shape[:2]:
                     norm_rgb = cv2.resize(norm_rgb, (orig_rgb.shape[1], orig_rgb.shape[0]),
                                           interpolation=cv2.INTER_NEAREST)
@@ -448,24 +1296,17 @@ def run_depth_estimation_substep(
                 cv2.imwrite(str(normal_images_dir / f"{stem}.jpg"), comp_bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
 
         if normal_model == "stablenormal":
-            from stable_normal import StableNormalEstimator
             ctx.note(f"Running StableNormal Turbo model inference for surface normals (res={normal_res})")
-            with StableNormalEstimator(device=device, resolution=normal_res) as normal_estimator:
-                with ThreadPoolExecutor(max_workers=4) as save_pool:
-                    next_rgb = images[0] if len(pose_names) > 0 else None
-                    for i, (name, dmap) in enumerate(zip(pose_names, depth_maps)):
-                        cur_rgb = next_rgb
-                        if i + 1 < len(pose_names):
-                            future_next = save_pool.submit(lambda idx: images[idx], i + 1)
-
-                        norm_map = normal_estimator.estimate_normal(cur_rgb)
-                        stem = Path(name).stem
-                        save_pool.submit(_save_normal_disk, i, stem, norm_map, cur_rgb, dmap)
-
-                        if i + 1 < len(pose_names):
-                            next_rgb = future_next.result()
-            # Full GPU memory release is guaranteed by StableNormalEstimator.__exit__
+            if normal_estimator is None:
+                from stable_normal import StableNormalEstimator
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+                with StableNormalEstimator(device=device, resolution=normal_res) as local_est:
+                    _run_stablenormal_loop(local_est, pose_names, images, depth_maps, _save_normal_disk)
+            else:
+                _run_stablenormal_loop(normal_estimator, pose_names, images, depth_maps, _save_normal_disk)
         else:
+            if depth_maps is None:
+                raise ValueError("depth_maps required for depth_gradient normal estimation")
             with ThreadPoolExecutor(max_workers=4) as save_pool:
                 for i, (name, dmap) in enumerate(zip(pose_names, depth_maps)):
                     orig_rgb = images[i]
@@ -473,10 +1314,87 @@ def run_depth_estimation_substep(
                     stem = Path(name).stem
                     save_pool.submit(_save_normal_disk, i, stem, norm_map, orig_rgb, dmap)
 
+    normal_maps = _validate_normal_outputs(normal_maps, images, pose_names)
     vram_substeps["extract_and_polish_normals"] = _get_vram_info()
+    if isinstance(cache_signature, str):
+        _update_phase2_manifest(
+            depth_dir, cache_signature, image_names=pose_names,
+            normal_model_revision=normal_model_revision,
+            normal_complete=True,
+        )
     ctx.note(f"Estimated surface normals using {normal_model}")
+    return normal_maps, vram_substeps
 
-    # --- depth post-processing: clean flying edges, saturation bloom, grazing angles & free-space phantoms ------
+
+def run_scan_depth_cleaning(
+    workspace: Path,
+    ctx: StepContext,
+    depth_maps: list[np.ndarray] | None = None,
+    normal_maps: list[np.ndarray] | None = None,
+    debug_output: bool = False,
+    vram_substeps: dict[str, dict[str, float]] | None = None,
+    chunk_size: int = CHUNK_SIZE,
+    overlap: int = OVERLAP,
+    process_res: int = PROCESS_RES,
+    cache_signature: str | None = None,
+    device: str | None = None,
+) -> list[np.ndarray]:
+    """Execute depth map cleaning, filtering, and final disk persistence for a single scan."""
+    import shutil
+
+    if vram_substeps is None:
+        vram_substeps = {}
+
+    scene = _scene_manifest(workspace)
+    depth_dir = workspace / "depth"
+    maps_dir = depth_dir / "depth_maps"
+    maps_dir.mkdir(exist_ok=True)
+    normals_dir = depth_dir / "normal_maps"
+
+    poses_path = depth_dir / "poses_da3.npz"
+    if not poses_path.exists():
+        raise FileNotFoundError(f"Poses file {poses_path} missing. Run depth pass first.")
+    poses_data = np.load(poses_path, allow_pickle=True)
+    pose_names = [str(n) for n in poses_data["names"]]
+    w2c = poses_data["w2c"]
+    if cache_signature is None:
+        cache_signature = _read_phase2_manifest(depth_dir).get("run_signature")
+    images = _LazyImages(_registered_image_paths(workspace, pose_names))
+    if isinstance(cache_signature, str) and _phase2_cache_state(
+            workspace, pose_names, cache_signature)["clean"]:
+        ctx.note(f"Using current cleaned depth maps for all {len(pose_names)} registered frames.")
+        return _validate_depth_outputs(
+            [np.load(maps_dir / f"{Path(n).stem}.npy").astype(np.float32) for n in pose_names],
+            images, pose_names, allow_zero=True,
+        )
+    c2w_gl = np.stack([np.linalg.inv(p.astype(np.float64)) @ _FLIP_YZ for p in w2c])
+
+    raw_dir = depth_dir / "_raw_depth_maps"
+
+    if depth_maps is None:
+        if _has_frame_maps(raw_dir, pose_names):
+            depth_maps = [
+                np.load(raw_dir / f"{Path(n).stem}.npy").astype(np.float32)
+                for n in pose_names
+            ]
+        elif not isinstance(cache_signature, str) and _has_frame_maps(maps_dir, pose_names):
+            depth_maps = [
+                np.load(maps_dir / f"{Path(n).stem}.npy").astype(np.float32)
+                for n in pose_names
+            ]
+        else:
+            raise FileNotFoundError(
+                f"No complete current raw depth maps found for {len(pose_names)} registered frames in {depth_dir}"
+            )
+
+    if normal_maps is None:
+        normal_maps = [
+            np.load(normals_dir / f"{Path(n).stem}.npy").astype(np.float32)
+            if (normals_dir / f"{Path(n).stem}.npy").is_file() else None
+            for n in pose_names
+        ]
+
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     with ctx.timer("clean_depth_maps"):
         cleaned_maps, clean_stats = clean_all_depth_maps(
             depth_maps=depth_maps,
@@ -498,15 +1416,16 @@ def run_depth_estimation_substep(
             min_consensus_views=0,
             device=device,
         )
-        depth_maps = cleaned_maps
+        depth_maps = _validate_depth_outputs(
+            cleaned_maps, images, pose_names, allow_zero=True)
         ctx.note(
-            f"Cleaned & aligned depth maps on GPU: cleared {int(clean_stats['saturation']):,} bloom, "
+            f"Cleaned & aligned depth maps on {device}: cleared {int(clean_stats['saturation']):,} bloom, "
             f"{int(clean_stats['ceiling']):,} ceiling, {int(clean_stats['gradient']):,} edge-gradient, "
             f"{int(clean_stats['discontinuity']):,} discontinuity ramps, {int(clean_stats['grazing']):,} grazing, "
             f"{int(clean_stats['freespace']):,} free-space phantoms, {int(clean_stats['uncorroborated']):,} uncorroborated floaters, "
             f"and aligned {int(clean_stats['aligned_pixels']):,} multi-view pixels (mean adj: {clean_stats['mean_adjustment_m']*100:.2f} cm)"
         )
-    vram_substeps["clean_depth_maps"] = _get_vram_info()
+    vram_substeps["clean_depth_maps"] = _get_vram_info() if device == "cuda" else {}
 
     with ctx.timer("write_depth_maps"):
         def _save_dmap(item):
@@ -515,7 +1434,19 @@ def run_depth_estimation_substep(
 
         with ThreadPoolExecutor(max_workers=8) as executor:
             list(executor.map(_save_dmap, zip(pose_names, depth_maps)))
-    vram_substeps["write_depth_maps"] = _get_vram_info()
+    vram_substeps["write_depth_maps"] = _get_vram_info() if active_device == "cuda" else {}
+
+    # Drop temporary raw depth maps after cleaning succeeded
+    shutil.rmtree(raw_dir, ignore_errors=True)
+    if isinstance(cache_signature, str):
+        _update_phase2_manifest(
+            depth_dir, cache_signature,
+            image_names=pose_names,
+            raw_complete=False,
+            clean_complete=True,
+            normal_complete=_phase2_cache_state(workspace, pose_names, cache_signature)["normals"],
+            cloud_complete=False,
+        )
 
     finite = np.concatenate([d[np.isfinite(d)].ravel()[::97] for d in depth_maps])
     depth_p05, depth_p95 = float(np.percentile(finite, 5)), float(np.percentile(finite, 95))
@@ -543,9 +1474,8 @@ def run_depth_estimation_substep(
 
             with ThreadPoolExecutor(max_workers=8) as executor:
                 list(executor.map(_save_depth_image, range(len(pose_names))))
-        vram_substeps["write_depth_images"] = _get_vram_info()
+        vram_substeps["write_depth_images"] = _get_vram_info() if active_device == "cuda" else {}
 
-    # --- record machine-readable substep metrics to pipeline_stats.json -------
     n_frames = len(pose_names)
     ctx.metric("frames_processed", n_frames)
     if "build_poses" in ctx.timings:
@@ -558,7 +1488,7 @@ def run_depth_estimation_substep(
         update_pipeline_stats(workspace, "surface_normal_polishing", ctx.timings["extract_and_polish_normals"], n_frames)
 
     if debug_output:
-        # Human-readable inspection report is opt-in for deployment runs.
+        normal_images_dir = depth_dir / "normal_images"
         summary_md = [
             "# Multi-View Depth & Surface Normal Estimation Summary (Step 2)",
             "",
@@ -596,7 +1526,81 @@ def run_depth_estimation_substep(
         summary_md_path = depth_dir / "depth_inference_summary.md"
         summary_md_path.write_text("\n".join(summary_md), encoding="utf-8")
 
-    return depth_maps, pose_names, w2c, k_mats
+    return depth_maps
+
+
+def run_depth_estimation_substep(
+    workspace: Path,
+    ctx: StepContext,
+    chunk_size: int = CHUNK_SIZE,
+    overlap: int = OVERLAP,
+    process_res: int = PROCESS_RES,
+    enable_guided_filter: bool = False,
+    enable_sparse_anchor: bool = False,
+    enable_global_depth_graph: bool = False,
+    normal_model: str = "stablenormal",
+    normal_res: int = 768,
+    debug_output: bool = False,
+    estimator: DepthPriorEstimator | None = None,
+    normal_estimator: Any | None = None,
+) -> tuple[list[np.ndarray], list[str], np.ndarray, np.ndarray]:
+    """Substep 1/2: Multi-View DA3 sliding window depth estimation & guided filtering."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    own_estimator = estimator is None
+    if own_estimator:
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+            torch.backends.cudnn.benchmark = True
+            if hasattr(torch, "set_float32_matmul_precision"):
+                torch.set_float32_matmul_precision("high")
+        estimator = DepthPriorEstimator(device=device, process_res=process_res)
+
+    try:
+        depth_maps, pose_names, w2c, k_mats, vram_substeps = run_scan_depth_estimation(
+            workspace=workspace,
+            ctx=ctx,
+            estimator=estimator,
+            chunk_size=chunk_size,
+            overlap=overlap,
+            process_res=process_res,
+            enable_guided_filter=enable_guided_filter,
+            enable_sparse_anchor=enable_sparse_anchor,
+            enable_global_depth_graph=enable_global_depth_graph,
+        )
+    finally:
+        if own_estimator:
+            del estimator
+            import gc
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    normal_maps, vram_norm = run_scan_normal_estimation(
+        workspace=workspace,
+        ctx=ctx,
+        normal_estimator=normal_estimator,
+        normal_model=normal_model,
+        normal_res=normal_res,
+        debug_output=debug_output,
+        depth_maps=depth_maps,
+        vram_substeps=vram_substeps,
+    )
+    vram_substeps.update(vram_norm)
+
+    cleaned_maps = run_scan_depth_cleaning(
+        workspace=workspace,
+        ctx=ctx,
+        depth_maps=depth_maps,
+        normal_maps=normal_maps,
+        debug_output=debug_output,
+        vram_substeps=vram_substeps,
+        chunk_size=chunk_size,
+        overlap=overlap,
+        process_res=process_res,
+    )
+
+    return cleaned_maps, pose_names, w2c, k_mats
+
 
 
 def run_tsdf_substep(
@@ -606,6 +1610,9 @@ def run_tsdf_substep(
     min_weight: float = 2.0,
     max_surfels: int = 500_000,
     debug_output: bool = False,
+    device: str | None = None,
+    recovery_manifest: Path | None = None,
+    cloud_output_path: Path | None = None,
 ) -> None:
     """Substep 4d: Volumetric TSDF Fusion & Multi-Scale Zero-Crossing Surfel Extraction."""
     scene = _scene_manifest(workspace)
@@ -621,13 +1628,38 @@ def run_tsdf_substep(
     pose_names = [str(n) for n in poses_data["names"]]
     w2c = poses_data["w2c"]
 
+    align_path = depth_dir / ALIGNMENT_FILENAME
+    if align_path.is_file():
+        depth_rejected = set(json.loads(align_path.read_text()).get("depth_rejected", []))
+        keep = [i for i, name in enumerate(pose_names) if name not in depth_rejected]
+        pose_names = [pose_names[i] for i in keep]
+        w2c = w2c[keep]
+    if not pose_names:
+        raise RuntimeError("No depth-accepted frames are available for TSDF fusion")
+
     c2w_gl = np.stack([np.linalg.inv(p.astype(np.float64)) @ _FLIP_YZ for p in w2c])
     kf_by_name = {Path(k.file_path).name: k for k in scene.keyframes()}
     keyframes = [dataclasses.replace(kf_by_name[n], transform_matrix=c2w_gl[i])
                  for i, n in enumerate(pose_names)]
 
-    images = _LazyImages([workspace / "images" / n for n in pose_names])
     depth_maps = [np.load(maps_dir / f"{Path(n).stem}.npy").astype(np.float32) for n in pose_names]
+    expected_K = np.asarray([[scene.intrinsics.fl_x, 0, scene.intrinsics.cx],
+                             [0, scene.intrinsics.fl_y, scene.intrinsics.cy],
+                             [0, 0, 1]], dtype=np.float64)
+    recovered = _load_recovered_frame_sidecars(
+        workspace, recovery_manifest, expected_intrinsics=expected_K)
+    recovered_names = {row["name"] for row in recovered}
+    if recovered_names & set(pose_names):
+        raise ValueError("Recovered frames duplicate registered TSDF keyframes")
+    for row in recovered:
+        keyframes.append(_recovered_keyframe(
+            row["name"], row["image_path"],
+            row["camera_to_world_cv"] @ _FLIP_YZ, row["intrinsics"],
+        ))
+        depth_maps.append(row["depth"])
+        pose_names.append(row["name"])
+    image_paths = {path.name: path for path in _image_files(workspace / "images")}
+    images = _LazyImages([image_paths[name] for name in pose_names])
 
     points = parse_points3D_txt(sparse_dir / "points3D.txt")
     sparse_xyz = np.array([p["xyz"] for p in points.values()]) if points else None
@@ -644,12 +1676,12 @@ def run_tsdf_substep(
         bbox_min = np.min(cam_pos, axis=0) - 2.5
         bbox_max = np.max(cam_pos, axis=0) + 2.5
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     ctx.note(f"Initializing TSDF Volume (voxel_size={voxel_size*100:.1f}cm, device={device}, "
              f"bbox=[{bbox_min[0]:.2f}, {bbox_min[1]:.2f}, {bbox_min[2]:.2f}] -> "
              f"[{bbox_max[0]:.2f}, {bbox_max[1]:.2f}, {bbox_max[2]:.2f}])...")
 
-    if torch.cuda.is_available():
+    if device == "cuda" and torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
 
     t0 = time.time()
@@ -687,7 +1719,8 @@ def run_tsdf_substep(
     elapsed_total = time.time() - t0
 
     # Save output surfels
-    ply_path = depth_dir / "points3D_depth.ply"
+    ply_path = Path(cloud_output_path) if cloud_output_path is not None else depth_dir / "points3D_depth.ply"
+    ply_path.parent.mkdir(parents=True, exist_ok=True)
     cloud.to_ply(ply_path)
 
     if debug_output:
@@ -785,6 +1818,10 @@ def run_surfels_substep(
     enable_storeys: bool = False,
     enable_plane_diagnostics: bool = False,
     debug_output: bool = False,
+    normal_device: str | None = None,
+    use_depth_normals: bool = False,
+    recovery_manifest: Path | None = None,
+    cloud_output_path: Path | None = None,
 ) -> None:
     """Substep 2b: Standard unprojection surfel initializer with geometric filtering."""
     scene = _scene_manifest(workspace)
@@ -804,28 +1841,28 @@ def run_surfels_substep(
     c2w_gl = np.stack([np.linalg.inv(p.astype(np.float64)) @ _FLIP_YZ for p in w2c])
     by_name_arcore = {Path(f["file_path"]).name: np.array(f["transform_matrix"]) for f in scene.frames}
 
-    # Frames whose every sliding-window prediction failed metric alignment. Their depth is at
-    # a standoff nothing corroborates, so unprojecting them lays a duplicate of whatever they
-    # see next to the real surface. Losing their coverage is the cheaper error.
     unreliable = set()
+    depth_rejected = set()
     align_path = depth_dir / ALIGNMENT_FILENAME
     if align_path.exists():
-        unreliable = set(json.loads(align_path.read_text()).get("unreliable", []))
+        alignment = json.loads(align_path.read_text())
+        unreliable = set(alignment.get("unreliable", []))
+        depth_rejected = set(alignment.get("depth_rejected", []))
 
-    # Filter out frames whose depth could not be metrically aligned
+    # A dense-depth rejection removes this view from fusion, but leaves its COLMAP pose intact.
     clean_indices = []
     dropped_align = []
     for i, n in enumerate(pose_names):
         c2w_c = c2w_gl[i]
         is_upward = -c2w_c[1, 2] > np.sin(np.radians(2.0))
-        if n in unreliable and not is_upward:
+        if n in depth_rejected or (n in unreliable and not is_upward):
             dropped_align.append(n)
             continue
         clean_indices.append(i)
 
     if dropped_align:
-        ctx.note(f"Surfel init: pruned {len(dropped_align)} keyframe(s) whose depth could not "
-                 f"be metrically aligned to the COLMAP tracks: {dropped_align}")
+        ctx.note(f"Surfel init: omitted {len(dropped_align)} depth-unreliable keyframe(s); "
+                 f"their COLMAP camera poses remain registered: {dropped_align}")
         pose_names = [pose_names[i] for i in clean_indices]
         c2w_gl = c2w_gl[clean_indices]
 
@@ -834,8 +1871,23 @@ def run_surfels_substep(
                  for i, n in enumerate(pose_names)]
 
     depth_maps = [np.load(maps_dir / f"{Path(n).stem}.npy").astype(np.float32) for n in pose_names]
+    expected_K = np.asarray([[scene.intrinsics.fl_x, 0, scene.intrinsics.cx],
+                             [0, scene.intrinsics.fl_y, scene.intrinsics.cy],
+                             [0, 0, 1]], dtype=np.float64)
+    recovered = _load_recovered_frame_sidecars(
+        workspace, recovery_manifest, expected_intrinsics=expected_K)
+    recovered_names = {row["name"] for row in recovered}
+    if recovered_names & set(pose_names):
+        raise ValueError("Recovered frames duplicate accepted surfel keyframes")
+    for row in recovered:
+        keyframes.append(_recovered_keyframe(
+            row["name"], row["image_path"],
+            row["camera_to_world_cv"] @ _FLIP_YZ, row["intrinsics"],
+        ))
+        pose_names.append(row["name"])
+        depth_maps.append(row["depth"])
     normal_maps = None
-    if normals_dir.is_dir():
+    if normals_dir.is_dir() and not use_depth_normals:
         normal_maps = [
             np.load(normals_dir / f"{Path(n).stem}.npy").astype(np.float32)
             if (normals_dir / f"{Path(n).stem}.npy").exists() else None
@@ -870,21 +1922,31 @@ def run_surfels_substep(
             enable_hybrid_sampling=enable_hybrid_sampling,
             hybrid_energy_threshold=hybrid_energy_threshold,
             hybrid_coarse_stride=hybrid_coarse_stride,
+            normal_device=normal_device,
         )
         cloud = initializer.initialize_from_keyframes(
             keyframes=keyframes,
             depth_maps=depth_maps,
             intrinsics=scene.intrinsics,
-            sparse_points_3d=sparse_xyz,
-            conf_maps=None,
+            sparse_points_3d=None,
+            conf_maps=(
+                [None] * (len(pose_names) - len(recovered))
+                + [row["confidence"] for row in recovered]
+                if any(row["confidence"] is not None for row in recovered) else None
+            ),
             normal_maps=normal_maps,
             min_conf=MIN_CONF,
         )
         ctx.note(f"Initialized continuous refined surfel cloud: {len(cloud):,} surfels")
 
-    # Export main points3D_depth.ply
-    depth_ply_path = depth_dir / "points3D_depth.ply"
+    # Export main points3D_depth.ply and diagnostic unregularized cloud
+    depth_ply_path = (Path(cloud_output_path) if cloud_output_path is not None
+                      else depth_dir / "points3D_depth.ply")
+    depth_ply_path.parent.mkdir(parents=True, exist_ok=True)
     cloud.to_ply(depth_ply_path)
+    diag_dir = depth_dir / "diagnostics"
+    diag_dir.mkdir(parents=True, exist_ok=True)
+    cloud.to_ply(diag_dir / "unregularized_pointcloud.ply")
 
     # Planar Regularization: Snap Manhattan walls and horizontal floors/ceilings,
     # and re-sample planar surfaces into equidistant lattices with harmonized colors
@@ -1028,6 +2090,636 @@ def run_surfels_substep(
         summary_file.write_text("\n".join(surfel_summary_md), encoding="utf-8")
 
 
+def _assemble_registered_scan_cpu(
+    scene: Path,
+    args: argparse.Namespace,
+    info: dict[str, Any],
+) -> dict | None:
+    """Clean and assemble one scan on CPU while DA3 handles the next scan."""
+    pose_names = info["pose_names"]
+    with StepContext("depth", scene, write_artifacts=False) as scan_ctx:
+        run_scan_depth_cleaning(
+            workspace=scene,
+            ctx=scan_ctx,
+            normal_maps=[None] * len(pose_names),
+            debug_output=args.debug_output,
+            chunk_size=args.chunk_size,
+            overlap=args.overlap,
+            process_res=args.process_res,
+            cache_signature=info["signature"],
+            device="cpu",
+        )
+        if args.enable_tsdf:
+            run_tsdf_substep(scene, scan_ctx, voxel_size=VOXEL_DOWNSAMPLE_M,
+                             debug_output=args.debug_output, device="cpu")
+        else:
+            run_surfels_substep(
+                workspace=scene,
+                ctx=scan_ctx,
+                voxel_downsample_m=VOXEL_DOWNSAMPLE_M,
+                min_consensus=args.min_consensus,
+                max_grazing_angle_deg=args.max_grazing_angle,
+                enable_normal_consensus=not args.no_normal_consensus,
+                enable_saturation_mask=not args.no_saturation_mask,
+                enable_freespace_filter=args.enable_freespace_filter and not args.no_freespace_filter,
+                max_freespace_violations=args.max_freespace_violations,
+                enable_tube_collapse=args.enable_tube_collapse,
+                tube_radius_m=args.tube_radius,
+                tube_length_m=args.tube_length,
+                enable_multiscale_pyramid=args.enable_multiscale_pyramid,
+                enable_hybrid_sampling=args.enable_hybrid_sampling,
+                hybrid_energy_threshold=args.hybrid_energy_threshold,
+                hybrid_coarse_stride=args.hybrid_coarse_stride,
+                enable_plane_diagnostics=args.debug_output and not args.no_plane_diagnostics,
+                enable_plane_regularization=args.enable_plane_regularization,
+                plane_fill_spacing=args.plane_fill_spacing,
+                plane_fill_min_dist=args.fill_min_dist,
+                enable_storeys=args.enable_storeys,
+                debug_output=args.debug_output,
+                normal_device="cpu",
+                use_depth_normals=True,
+            )
+        cloud_path = scene / "depth" / "points3D_depth.ply"
+        if not cloud_path.is_file() or cloud_path.stat().st_size == 0:
+            raise RuntimeError(f"Phase-2 cloud output missing or empty: {cloud_path}")
+        with scan_ctx.timer("scene_size_and_floor_count"):
+            extent = _write_scene_metric_metadata(scene)
+        if extent is not None:
+            dimensions = extent["aligned"]["point_cloud"]["size"]
+            scan_ctx.metric("scene_geometry", {
+                "size": dimensions,
+                "units": extent["coordinate_units"],
+                "floor_count": extent.get("floors"),
+            })
+        _update_phase2_manifest(
+            scene / "depth", info["signature"],
+            image_names=pose_names, cloud_complete=True,
+            model_revision=info["model_revision"] or "unresolved",
+        )
+        _clear_inference_cache(scene / "depth")
+        if not args.debug_output:
+            _clean_debug_outputs(scene / "depth")
+    return _scan_frame_recovery_order(scene, enable_tsdf=args.enable_tsdf)
+
+
+def _record_recovery_cloud_assembly(
+    report_path: Path,
+    *,
+    rebuilt: bool,
+    recovered_frames: int,
+    initial_points: int | None = None,
+    final_points: int | None = None,
+    error: str | None = None,
+) -> None:
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["cloud_assembly"] = {
+        "complete": error is None,
+        "rebuilt": rebuilt,
+        "recovered_frame_count": recovered_frames,
+        "initial_point_count": initial_points,
+        "final_point_count": final_points,
+        "error": error,
+    }
+    temporary = report_path.with_name(report_path.name + ".tmp")
+    temporary.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(report_path)
+    summary_path = report_path.with_name("summary.md")
+    if summary_path.is_file():
+        lines = [line for line in summary_path.read_text(encoding="utf-8").splitlines()
+                 if not line.startswith("- Dense cloud points:")]
+        lines.append(
+            f"- Dense cloud points: {initial_points} → {final_points} "
+            f"({'rebuilt' if rebuilt else 'unchanged'}; {recovered_frames} recovered frames)"
+        )
+        summary_temporary = summary_path.with_name(summary_path.name + ".tmp")
+        summary_temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        summary_temporary.replace(summary_path)
+
+
+def _ply_vertex_count(path: Path) -> int | None:
+    try:
+        from plyfile import PlyData
+        return len(PlyData.read(str(path))["vertex"])
+    except Exception:
+        return None
+
+
+def _rebuild_recovered_scan_cpu(
+    scene: Path,
+    args: argparse.Namespace,
+    info: dict[str, Any],
+    recovery_report_path: Path,
+) -> dict[str, Any]:
+    """Reassemble from immutable Phase-2 maps plus accepted recovery sidecars."""
+    depth_dir = scene / "depth"
+    cloud_path = depth_dir / "points3D_depth.ply"
+    temporary_cloud = depth_dir / ".points3D_depth.recovery.tmp.ply"
+    backup_cloud = depth_dir / ".points3D_depth.recovery.backup.ply"
+    report = json.loads(recovery_report_path.read_text(encoding="utf-8"))
+    if backup_cloud.exists():
+        if report.get("cloud_assembly", {}).get("complete") is True:
+            backup_cloud.unlink()
+        else:
+            cloud_path.unlink(missing_ok=True)
+            backup_cloud.replace(cloud_path)
+    recovered_count = sum(bool(row.get("dense_cloud_eligible")) for row in report.get("frames", []))
+    initial_count = _ply_vertex_count(cloud_path)
+    if recovered_count == 0:
+        _record_recovery_cloud_assembly(
+            recovery_report_path, rebuilt=False, recovered_frames=0,
+            initial_points=initial_count, final_points=initial_count,
+        )
+        return {"rebuilt": False, "recovered_frames": 0}
+
+    if temporary_cloud.exists():
+        temporary_cloud.unlink()
+    metadata_paths = [
+        depth_dir / "scene_extent.json",
+        depth_dir / "scene_size.txt",
+        depth_dir / PHASE2_MANIFEST_FILENAME,
+    ]
+    if args.debug_output:
+        metadata_paths.append(depth_dir / "surfel_init_summary.md")
+    metadata_before = {
+        path: path.read_bytes() if path.is_file() else None
+        for path in metadata_paths
+    }
+    had_original_cloud = cloud_path.is_file()
+    try:
+        with StepContext("depth", scene, write_artifacts=False) as scan_ctx:
+            if args.enable_tsdf:
+                run_tsdf_substep(
+                    scene, scan_ctx, voxel_size=VOXEL_DOWNSAMPLE_M,
+                    debug_output=args.debug_output, device="cpu",
+                    recovery_manifest=recovery_report_path,
+                    cloud_output_path=temporary_cloud,
+                )
+            else:
+                run_surfels_substep(
+                    workspace=scene,
+                    ctx=scan_ctx,
+                    voxel_downsample_m=VOXEL_DOWNSAMPLE_M,
+                    min_consensus=args.min_consensus,
+                    max_grazing_angle_deg=args.max_grazing_angle,
+                    enable_normal_consensus=not args.no_normal_consensus,
+                    enable_saturation_mask=not args.no_saturation_mask,
+                    enable_freespace_filter=args.enable_freespace_filter and not args.no_freespace_filter,
+                    max_freespace_violations=args.max_freespace_violations,
+                    enable_tube_collapse=args.enable_tube_collapse,
+                    tube_radius_m=args.tube_radius,
+                    tube_length_m=args.tube_length,
+                    enable_multiscale_pyramid=args.enable_multiscale_pyramid,
+                    enable_hybrid_sampling=args.enable_hybrid_sampling,
+                    hybrid_energy_threshold=args.hybrid_energy_threshold,
+                    hybrid_coarse_stride=args.hybrid_coarse_stride,
+                    enable_plane_diagnostics=args.debug_output and not args.no_plane_diagnostics,
+                    enable_plane_regularization=args.enable_plane_regularization,
+                    plane_fill_spacing=args.plane_fill_spacing,
+                    plane_fill_min_dist=args.fill_min_dist,
+                    enable_storeys=args.enable_storeys,
+                    debug_output=args.debug_output,
+                    normal_device="cpu",
+                    use_depth_normals=True,
+                    recovery_manifest=recovery_report_path,
+                    cloud_output_path=temporary_cloud,
+                )
+        if not temporary_cloud.is_file() or temporary_cloud.stat().st_size == 0:
+            raise RuntimeError("Recovered dense-cloud assembly produced no point cloud")
+        final_count = _ply_vertex_count(temporary_cloud)
+        if had_original_cloud:
+            os.link(cloud_path, backup_cloud)
+        temporary_cloud.replace(cloud_path)
+        extent = _write_scene_metric_metadata(scene)
+        _update_phase2_manifest(
+            depth_dir, info["signature"], image_names=info["pose_names"], cloud_complete=True,
+            model_revision=info["model_revision"] or "unresolved",
+        )
+        if args.debug_output:
+            summary_path = depth_dir / "surfel_init_summary.md"
+            if summary_path.is_file():
+                content = summary_path.read_text(encoding="utf-8")
+                summary_path.write_text(content.replace(str(temporary_cloud), str(cloud_path)),
+                                        encoding="utf-8")
+        _record_recovery_cloud_assembly(
+            recovery_report_path, rebuilt=True, recovered_frames=recovered_count,
+            initial_points=initial_count, final_points=final_count,
+        )
+        backup_cloud.unlink(missing_ok=True)
+        return {"rebuilt": True, "recovered_frames": recovered_count,
+                "initial_points": initial_count, "final_points": final_count,
+                "scene_extent": extent}
+    except Exception as error:
+        temporary_cloud.unlink(missing_ok=True)
+        if backup_cloud.exists():
+            cloud_path.unlink(missing_ok=True)
+            backup_cloud.replace(cloud_path)
+        elif not had_original_cloud:
+            cloud_path.unlink(missing_ok=True)
+        for path, contents in metadata_before.items():
+            if contents is None:
+                path.unlink(missing_ok=True)
+            else:
+                rollback_path = path.with_name(f".{path.name}.rollback.tmp")
+                rollback_path.write_bytes(contents)
+                rollback_path.replace(path)
+        _record_recovery_cloud_assembly(
+            recovery_report_path, rebuilt=False, recovered_frames=recovered_count,
+            initial_points=initial_count, final_points=initial_count,
+            error=f"{type(error).__name__}: {error}",
+        )
+        raise
+
+
+def _finish_registered_scan_cpu(
+    scene: Path,
+    args: argparse.Namespace,
+    info: dict[str, Any],
+    estimator: DepthPriorEstimator,
+    predictions: dict[str, Any],
+    substep: str,
+) -> dict | None:
+    """Align/fuse one scan's windows, then clean and assemble while DA3 runs the next."""
+    with StepContext("depth", scene, write_artifacts=False) as scan_ctx:
+        run_scan_depth_estimation(
+            workspace=scene,
+            ctx=scan_ctx,
+            estimator=estimator,
+            chunk_size=args.chunk_size,
+            overlap=args.overlap,
+            process_res=args.process_res,
+            enable_guided_filter=args.enable_guided_filter,
+            enable_sparse_anchor=args.enable_sparse_anchor,
+            enable_global_depth_graph=getattr(args, "enable_global_depth_graph", False),
+            cache_signature=info["signature"],
+            force=args.force,
+            model_revision=info["model_revision"],
+            normal_model_revision=info["normal_model_revision"],
+            precomputed_predictions=predictions,
+        )
+    if substep == "all":
+        return _assemble_registered_scan_cpu(scene, args, info)
+    else:
+        _clear_inference_cache(scene / "depth")
+        return None
+
+
+def _run_registered_scan_pipeline(
+    scenes: list[Path],
+    args: argparse.Namespace,
+    cache_context: dict[Path, dict[str, Any]],
+    phase2_settings: dict[str, Any],
+    ctx: StepContext,
+    substep: str,
+    all_scenes: list[Path] | None = None,
+) -> tuple[list[dict[str, Any]], int, list[tuple[str, Exception]]]:
+    """Run registered-frame inference, normals, and fusion in model-efficient passes."""
+    failures: list[tuple[str, Exception]] = []
+    scan_stats: dict[Path, dict[str, Any]] = {}
+    recovery_records: dict[Path, dict] = {}
+    failed: set[Path] = set()
+    depth_ready: list[Path] = []
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    assembly_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="phase2-cloud")
+
+    needs_inference = []
+    for scene in scenes:
+        info = cache_context[scene]
+        state = _phase2_cache_state(scene, info["pose_names"], info["signature"])
+        if args.force or not (state["raw"] or state["clean"]):
+            needs_inference.append(scene)
+
+    estimator = None
+    if needs_inference:
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+                torch.backends.cudnn.benchmark = True
+                if hasattr(torch, "set_float32_matmul_precision"):
+                    torch.set_float32_matmul_precision("high")
+            estimator = DepthPriorEstimator(
+                device=device,
+                process_res=args.process_res,
+                model_revision=cache_context[needs_inference[0]]["model_revision"],
+            )
+            loaded_revision = getattr(
+                getattr(estimator, "da3_model", None), "_commit_hash", None)
+            if loaded_revision:
+                for info in cache_context.values():
+                    info["model_revision"] = loaded_revision
+                    info["signature"] = _phase2_run_signature(
+                        info["workspace"], info["pose_names"], info["w2c"],
+                        info["intrinsics"], phase2_settings, loaded_revision,
+                    )
+        except Exception as exc:
+            for scene in needs_inference:
+                failed.add(scene)
+                failures.append((scene.name, exc))
+                scan_stats[scene] = {"scan": scene.name, "status": "failed", "error": str(exc)}
+                ctx.note(f"{scene.name}: DA3 model initialization failed: {type(exc).__name__}: {exc}")
+
+    def finish_pending(scene: Path, future: Any) -> None:
+        try:
+            recovery_record = future.result()
+            if recovery_record is not None:
+                recovery_records[scene] = recovery_record
+            scan_stats[scene] = {
+                "scan": scene.name, "status": "complete",
+                "frames": len(cache_context[scene]["pose_names"]),
+            }
+            ctx.note(f"{scene.name}: deferred CPU map alignment and Phase-2 processing complete")
+        except Exception as exc:
+            failed.add(scene)
+            failures.append((scene.name, exc))
+            scan_stats[scene] = {"scan": scene.name, "status": "failed", "error": str(exc)}
+            ctx.note(f"{scene.name}: CPU map alignment/cleanup/cloud failed: {type(exc).__name__}: {exc}")
+
+    pending_scene: Path | None = None
+    pending_future: Any | None = None
+    for scene in scenes:
+        if scene in failed:
+            continue
+        info = cache_context[scene]
+        try:
+            with StepContext("depth", scene, write_artifacts=False) as scan_ctx:
+                ctx.note(f"=== Phase 2 depth: {scene.name} ===")
+                result = run_scan_depth_estimation(
+                    workspace=scene,
+                    ctx=scan_ctx,
+                    estimator=estimator,
+                    chunk_size=args.chunk_size,
+                    overlap=args.overlap,
+                    process_res=args.process_res,
+                    enable_guided_filter=args.enable_guided_filter,
+                    enable_sparse_anchor=args.enable_sparse_anchor,
+                    enable_global_depth_graph=getattr(args, "enable_global_depth_graph", False),
+                    cache_signature=info["signature"],
+                    force=args.force,
+                    model_revision=info["model_revision"],
+                    normal_model_revision=info["normal_model_revision"],
+                    defer_window_alignment=True,
+                )
+            depth_ready.append(scene)
+        except Exception as exc:
+            failed.add(scene)
+            failures.append((scene.name, exc))
+            scan_stats[scene] = {"scan": scene.name, "status": "failed", "error": str(exc)}
+            ctx.note(f"{scene.name}: registered-frame depth failed: {type(exc).__name__}: {exc}")
+            if pending_future is not None and pending_scene is not None:
+                finish_pending(pending_scene, pending_future)
+                pending_scene, pending_future = None, None
+            continue
+
+        # Wait only after this scan's inference, so CPU alignment/assembly for the
+        # previous scan overlaps one complete scan's DA3 window pass. Keeping one
+        # pending payload bounds host memory when CPU assembly is slower than DA3.
+        if pending_future is not None and pending_scene is not None:
+            finish_pending(pending_scene, pending_future)
+            pending_scene, pending_future = None, None
+
+        if isinstance(result, dict) and "windows" in result:
+            pending_scene = scene
+            pending_future = assembly_pool.submit(
+                _finish_registered_scan_cpu, scene, args, info, estimator, result, substep)
+        elif substep == "all":
+            state = _phase2_cache_state(scene, info["pose_names"], info["signature"])
+            if args.force or not state["cloud"]:
+                pending_scene = scene
+                pending_future = assembly_pool.submit(
+                    _assemble_registered_scan_cpu, scene, args, info)
+            else:
+                recovery_records[scene] = _scan_frame_recovery_order(
+                    scene, enable_tsdf=args.enable_tsdf)
+                scan_stats[scene] = {
+                    "scan": scene.name, "status": "complete", "frames": len(info["pose_names"]),
+                }
+        else:
+            _clear_inference_cache(scene / "depth")
+            scan_stats[scene] = {
+                "scan": scene.name, "status": "complete", "frames": len(info["pose_names"]),
+            }
+
+    if pending_future is not None and pending_scene is not None:
+        finish_pending(pending_scene, pending_future)
+
+    if substep == "all" and all_scenes is not None and not failed:
+        active_set = set(scenes)
+        active_scans_ready = all(
+            scan_stats.get(scene, {}).get("status") == "complete" for scene in active_set
+        )
+        cached_scans_ready = all(
+            _phase2_cache_state(
+                scene, cache_context[scene]["pose_names"], cache_context[scene]["signature"]
+            )["cloud"]
+            for scene in all_scenes if scene not in active_set
+        )
+        if active_scans_ready and cached_scans_ready:
+            for scene in all_scenes:
+                if scene not in recovery_records:
+                    recovery_records[scene] = _scan_frame_recovery_order(
+                        scene, enable_tsdf=args.enable_tsdf)
+            _write_frame_recovery_order(
+                Path(args.workspace).resolve(), all_scenes, enable_tsdf=args.enable_tsdf,
+                scan_records=recovery_records,
+            )
+            ctx.note("All scans finished depth inference and dense-cloud assembly; "
+                     "wrote frame recovery order from neighbor localization quality")
+
+    if substep == "all":
+        from phase2_frame_recovery import run_scan_frame_recovery
+
+        scenes_for_recovery = all_scenes or scenes
+        recovery_orders: dict[Path, dict[str, Any]] = {}
+        recovery_cache_current: dict[Path, bool] = {}
+        needs_recovery_model = False
+        for scene in scenes_for_recovery:
+            if scene in failed:
+                continue
+            if not _phase2_cache_state(
+                    scene, cache_context[scene]["pose_names"], cache_context[scene]["signature"]
+            )["cloud"]:
+                continue
+            frame_order = recovery_records.get(scene)
+            if frame_order is None:
+                frame_order = _scan_frame_recovery_order(scene, enable_tsdf=args.enable_tsdf)
+                recovery_records[scene] = frame_order
+            if frame_order.get("candidate_count", 0):
+                recovery_orders[scene] = frame_order
+                current = _recovery_cache_current(
+                    scene, cache_context[scene]["model_revision"],
+                    enable_tsdf=args.enable_tsdf)
+                recovery_cache_current[scene] = current
+                if not current:
+                    needs_recovery_model = True
+
+        if needs_recovery_model and estimator is None:
+            try:
+                estimator = DepthPriorEstimator(
+                    device=device,
+                    process_res=args.process_res,
+                    model_revision=next(iter(cache_context.values()))["model_revision"],
+                )
+                ctx.note("Loaded one persistent DA3 instance for cached-scan frame recovery")
+            except Exception as exc:
+                ctx.note(f"Frame recovery model initialization failed; preserving initial clouds: "
+                         f"{type(exc).__name__}: {exc}")
+
+        recovery_reports: dict[Path, dict[str, Any]] = {}
+        rebuild_futures: list[tuple[Path, Path, Any]] = []
+        recovery_jobs = []
+        inference_lock = threading.Lock()
+        for scene, frame_order in recovery_orders.items():
+            active_manifest_path = scene / "depth" / "frame_recovery_active.json"
+            if recovery_cache_current.get(scene, False):
+                active = json.loads(active_manifest_path.read_text(encoding="utf-8"))
+                report_path = scene / "depth" / active["manifest"]
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                recovery_reports[scene] = report
+                if report.get("cloud_assembly", {}).get("complete") is not True:
+                    future = assembly_pool.submit(
+                        _rebuild_recovered_scan_cpu, scene, args,
+                        cache_context[scene], report_path)
+                    rebuild_futures.append((scene, report_path, future))
+            elif estimator is None:
+                ctx.note(f"{scene.name}: frame recovery unavailable; keeping registered-only cloud")
+            else:
+                recovery_jobs.append((scene, frame_order))
+
+        if recovery_jobs:
+            with ThreadPoolExecutor(
+                    max_workers=min(MAX_RECOVERY_SCAN_WORKERS, len(recovery_jobs)),
+                    thread_name_prefix="phase2-recovery") as recovery_pool:
+                futures = {
+                    recovery_pool.submit(
+                        run_scan_frame_recovery,
+                        scene,
+                        frame_order,
+                        estimator.da3_model,
+                        image_sizes=None,
+                        inference_lock=inference_lock,
+                    ): scene
+                    for scene, frame_order in recovery_jobs
+                }
+                for future in as_completed(futures):
+                    scene = futures[future]
+                    try:
+                        report = future.result()
+                        active_manifest_path = scene / "depth" / "frame_recovery_active.json"
+                        active = json.loads(active_manifest_path.read_text(encoding="utf-8"))
+                        report_path = scene / "depth" / active["manifest"]
+                        recovery_reports[scene] = report
+                        ctx.note(
+                            f"{scene.name}: frame recovery examined {report.get('attempt_count', 0)} "
+                            f"attempts; {report.get('recovery_status_counts', {}).get('recovered', 0)} recovered"
+                        )
+                        if report.get("cloud_assembly", {}).get("complete") is not True:
+                            rebuild_future = assembly_pool.submit(
+                                _rebuild_recovered_scan_cpu,
+                                scene, args, cache_context[scene], report_path)
+                            rebuild_futures.append((scene, report_path, rebuild_future))
+                    except Exception as exc:
+                        ctx.note(f"{scene.name}: recovery failed; preserving registered-only cloud: "
+                                 f"{type(exc).__name__}: {exc}")
+
+        for scene, report_path, future in rebuild_futures:
+            try:
+                result = future.result()
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                recovery_reports[scene] = report
+                ctx.note(
+                    f"{scene.name}: recovered cloud assembly "
+                    f"({'rebuilt' if result.get('rebuilt') else 'unchanged'})"
+                )
+            except Exception as exc:
+                recovery_reports.pop(scene, None)
+                ctx.note(f"{scene.name}: recovered cloud rebuild failed; initial cloud preserved: "
+                         f"{type(exc).__name__}: {exc}")
+        if recovery_reports and all_scenes is not None:
+            _attach_recovery_results_to_order(Path(args.workspace).resolve(), recovery_reports)
+
+    assembly_pool.shutdown(wait=True)
+
+    if estimator is not None:
+        del estimator
+        import gc
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    if substep == "depth":
+        return list(scan_stats.values()), sum(
+            len(cache_context[scene]["pose_names"]) for scene in depth_ready), failures
+
+    normal_scenes = []
+    for scene in depth_ready:
+        if scene in failed:
+            continue
+        info = cache_context[scene]
+        state = _phase2_cache_state(scene, info["pose_names"], info["signature"])
+        if args.force or not state["normals"]:
+            normal_scenes.append(scene)
+
+    def estimate_normals(scene: Path, normal_estimator: Any | None) -> None:
+        info = cache_context[scene]
+        with StepContext("depth", scene, write_artifacts=False) as scan_ctx:
+            run_scan_normal_estimation(
+                workspace=scene,
+                ctx=scan_ctx,
+                normal_estimator=normal_estimator,
+                normal_model=args.normal_model,
+                normal_res=args.normal_res,
+                debug_output=args.debug_output,
+                cache_signature=info["signature"],
+                normal_model_revision=info["normal_model_revision"],
+            )
+
+    if args.normal_model == "stablenormal" and normal_scenes:
+        from stable_normal import StableNormalEstimator
+        try:
+            with StableNormalEstimator(device=device, resolution=args.normal_res) as normal_estimator:
+                loaded_normal_revision = _cached_stablenormal_revision()
+                for info in cache_context.values():
+                    info["normal_model_revision"] = loaded_normal_revision
+                    info["signature"] = _phase2_run_signature(
+                        info["workspace"], info["pose_names"], info["w2c"],
+                        info["intrinsics"], phase2_settings, info["model_revision"],
+                    )
+                normal_scenes = [
+                    scene for scene in depth_ready
+                    if scene not in failed and (args.force or not _phase2_cache_state(
+                        scene, cache_context[scene]["pose_names"],
+                        cache_context[scene]["signature"],
+                    )["normals"])
+                ]
+                for scene in normal_scenes:
+                    try:
+                        estimate_normals(scene, normal_estimator)
+                    except Exception as exc:
+                        failed.add(scene)
+                        failures.append((scene.name, exc))
+                        scan_stats[scene] = {"scan": scene.name, "status": "failed", "error": str(exc)}
+                        ctx.note(f"{scene.name}: normal estimation failed: {type(exc).__name__}: {exc}")
+        except Exception as exc:
+            for scene in normal_scenes:
+                if scene not in failed:
+                    failed.add(scene)
+                    failures.append((scene.name, exc))
+                    scan_stats[scene] = {"scan": scene.name, "status": "failed", "error": str(exc)}
+                    ctx.note(f"{scene.name}: StableNormal initialization failed: {type(exc).__name__}: {exc}")
+    elif args.normal_model != "stablenormal":
+        for scene in normal_scenes:
+            try:
+                estimate_normals(scene, None)
+            except Exception as exc:
+                failed.add(scene)
+                failures.append((scene.name, exc))
+                scan_stats[scene] = {"scan": scene.name, "status": "failed", "error": str(exc)}
+                ctx.note(f"{scene.name}: normal estimation failed: {type(exc).__name__}: {exc}")
+
+    total_frames = sum(
+        stat["frames"] for stat in scan_stats.values() if stat["status"] == "complete")
+    return list(scan_stats.values()), total_frames, failures
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1121,12 +2813,48 @@ def main(argv: list[str] | None = None) -> int:
         substep = "surfels"
 
     scene_workspaces = _discover_scene_workspaces(workspace)
+    cache_context: dict[Path, dict[str, Any]] = {}
+    phase2_settings: dict[str, Any] = {}
+    if substep in {"all", "depth", "surfels", "tsdf"}:
+        excluded = {"workspace", "substep", "force", "debug_output", "only_depth", "only_surfels"}
+        settings = {key: value for key, value in vars(args).items() if key not in excluded}
+        phase2_settings = settings
+        for scene_workspace in scene_workspaces:
+            _, pose_names, w2c, k_mats, _, _ = _load_registered_pose_inputs(scene_workspace)
+            model_revision = _cached_da3_revision()
+            cache_context[scene_workspace] = {
+                "workspace": scene_workspace,
+                "pose_names": pose_names,
+                "w2c": w2c,
+                "intrinsics": k_mats,
+                "model_revision": model_revision,
+                "normal_model_revision": (
+                    _cached_stablenormal_revision()
+                    if settings.get("normal_model", "stablenormal") == "stablenormal"
+                    else "not-used"
+                ),
+                "signature": _phase2_run_signature(
+                    scene_workspace, pose_names, w2c, k_mats, settings, model_revision),
+            }
     if not args.debug_output:
         for scene_workspace in scene_workspaces:
             _clean_debug_outputs(scene_workspace / "depth")
 
     outputs = [output for scene in scene_workspaces for output in _scene_outputs(scene, substep)]
-    if not args.force and substep == "all" and is_done(workspace, "depth", outputs):
+    if substep == "all":
+        outputs.append(workspace / FRAME_RECOVERY_ORDER_FILENAME)
+    all_cache_current = (substep == "all" and all(
+        all(_phase2_cache_state(scene, cache_context[scene]["pose_names"],
+                                cache_context[scene]["signature"])[key]
+            for key in ("clean", "normals", "cloud"))
+        and _recovery_cache_current(
+            scene, cache_context[scene]["model_revision"], enable_tsdf=args.enable_tsdf)
+        for scene in scene_workspaces
+    ))
+    if all_cache_current and not args.force:
+        _write_frame_recovery_order(workspace, scene_workspaces, enable_tsdf=args.enable_tsdf)
+    if (not args.force and substep == "all" and all_cache_current
+            and is_done(workspace, "depth", outputs)):
         for scene_workspace in scene_workspaces:
             _write_scene_metric_metadata(scene_workspace)
         print("[depth] already done, skipping (use --force to re-run)")
@@ -1136,9 +2864,18 @@ def main(argv: list[str] | None = None) -> int:
     scan_stats = []
     total_frames = 0
     with StepContext("depth", workspace, write_artifacts=False) as ctx:
+        active_scenes = []
         for scene_workspace in scene_workspaces:
             scene_outputs = _scene_outputs(scene_workspace, substep)
-            if (not args.force and substep == "all"
+            scene_cache_current = (substep == "all" and all(
+                _phase2_cache_state(scene_workspace, cache_context[scene_workspace]["pose_names"],
+                                    cache_context[scene_workspace]["signature"])[key]
+                for key in ("clean", "normals", "cloud")
+            ) and _recovery_cache_current(
+                scene_workspace, cache_context[scene_workspace]["model_revision"],
+                enable_tsdf=args.enable_tsdf,
+            ))
+            if (not args.force and substep == "all" and scene_cache_current
                     and is_done(scene_workspace, "depth", scene_outputs)):
                 _write_scene_metric_metadata(scene_workspace)
                 ctx.note(f"{scene_workspace.name}: depth outputs already exist, skipping")
@@ -1146,10 +2883,17 @@ def main(argv: list[str] | None = None) -> int:
                 total_frames += frames
                 scan_stats.append({"scan": scene_workspace.name, "status": "skipped", "frames": frames})
                 continue
+            active_scenes.append(scene_workspace)
 
-            try:
-                with StepContext("depth", scene_workspace, write_artifacts=False) as scan_ctx:
-                    if substep in ("enclosure", "diagnostics"):
+        if not active_scenes:
+            ctx.metric("scans", scan_stats)
+            ctx.metric("frames_processed", total_frames)
+            return 0
+
+        if substep in ("enclosure", "diagnostics"):
+            for scene_workspace in active_scenes:
+                try:
+                    with StepContext("depth", scene_workspace, write_artifacts=False) as scan_ctx:
                         depth_dir = scene_workspace / "depth"
                         depth_ply_path = depth_dir / "points3D_depth.ply"
                         if not depth_ply_path.exists():
@@ -1163,52 +2907,56 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         scan_ctx.note(f"Plane polygon enclosure diagnostic wrote {plane_report['report_path']}")
                         scan_stats.append({"scan": scene_workspace.name, "status": "diagnosed"})
-                        continue
-
-                    if substep in ("all", "depth"):
-                        run_depth_estimation_substep(
-                            workspace=scene_workspace,
-                            ctx=scan_ctx,
-                            chunk_size=args.chunk_size,
-                            overlap=args.overlap,
-                            process_res=args.process_res,
-                            enable_guided_filter=args.enable_guided_filter,
-                            enable_sparse_anchor=args.enable_sparse_anchor,
-                            normal_model=args.normal_model,
-                            normal_res=args.normal_res,
-                            debug_output=args.debug_output,
+                except Exception as exc:
+                    failures.append((scene_workspace.name, exc))
+                    scan_stats.append({"scan": scene_workspace.name, "status": "failed", "error": str(exc)})
+                    ctx.note(f"{scene_workspace.name}: diagnostics failed: {type(exc).__name__}: {exc}")
+        elif substep in ("surfels", "tsdf"):
+            for scene_workspace in active_scenes:
+                try:
+                    with StepContext("depth", scene_workspace, write_artifacts=False) as scan_ctx:
+                        cache_info = cache_context[scene_workspace]
+                        cache_state = _phase2_cache_state(
+                            scene_workspace, cache_info["pose_names"], cache_info["signature"])
+                        if not cache_state["clean"]:
+                            raise RuntimeError(
+                                "Current registered-frame depth maps are required before surfel/TSDF fusion; "
+                                "run --substep all to produce them"
+                            )
+                        if substep == "tsdf" or (substep == "all" and args.enable_tsdf):
+                            run_tsdf_substep(scene_workspace, scan_ctx,
+                                             voxel_size=VOXEL_DOWNSAMPLE_M,
+                                             debug_output=args.debug_output)
+                        else:
+                            run_surfels_substep(
+                                workspace=scene_workspace,
+                                ctx=scan_ctx,
+                                voxel_downsample_m=VOXEL_DOWNSAMPLE_M,
+                                min_consensus=args.min_consensus,
+                                max_grazing_angle_deg=args.max_grazing_angle,
+                                enable_normal_consensus=not args.no_normal_consensus,
+                                enable_saturation_mask=not args.no_saturation_mask,
+                                enable_freespace_filter=args.enable_freespace_filter and not args.no_freespace_filter,
+                                max_freespace_violations=args.max_freespace_violations,
+                                enable_tube_collapse=args.enable_tube_collapse,
+                                tube_radius_m=args.tube_radius,
+                                tube_length_m=args.tube_length,
+                                enable_multiscale_pyramid=args.enable_multiscale_pyramid,
+                                enable_hybrid_sampling=args.enable_hybrid_sampling,
+                                hybrid_energy_threshold=args.hybrid_energy_threshold,
+                                hybrid_coarse_stride=args.hybrid_coarse_stride,
+                                enable_plane_diagnostics=args.debug_output and not args.no_plane_diagnostics,
+                                enable_plane_regularization=args.enable_plane_regularization,
+                                plane_fill_spacing=args.plane_fill_spacing,
+                                plane_fill_min_dist=args.fill_min_dist,
+                                enable_storeys=args.enable_storeys,
+                                debug_output=args.debug_output,
+                            )
+                        _update_phase2_manifest(
+                            scene_workspace / "depth", cache_info["signature"],
+                            image_names=cache_info["pose_names"],
+                            cloud_complete=True,
                         )
-
-                    if substep == "tsdf" or (substep == "all" and args.enable_tsdf):
-                        run_tsdf_substep(scene_workspace, scan_ctx,
-                                         voxel_size=VOXEL_DOWNSAMPLE_M,
-                                         debug_output=args.debug_output)
-                    elif substep == "surfels" or (substep == "all" and not args.enable_tsdf):
-                        run_surfels_substep(
-                            workspace=scene_workspace,
-                            ctx=scan_ctx,
-                            voxel_downsample_m=VOXEL_DOWNSAMPLE_M,
-                            min_consensus=args.min_consensus,
-                            max_grazing_angle_deg=args.max_grazing_angle,
-                            enable_normal_consensus=not args.no_normal_consensus,
-                            enable_saturation_mask=not args.no_saturation_mask,
-                            enable_freespace_filter=args.enable_freespace_filter and not args.no_freespace_filter,
-                            max_freespace_violations=args.max_freespace_violations,
-                            enable_tube_collapse=args.enable_tube_collapse,
-                            tube_radius_m=args.tube_radius,
-                            tube_length_m=args.tube_length,
-                            enable_multiscale_pyramid=args.enable_multiscale_pyramid,
-                            enable_hybrid_sampling=args.enable_hybrid_sampling,
-                            hybrid_energy_threshold=args.hybrid_energy_threshold,
-                            hybrid_coarse_stride=args.hybrid_coarse_stride,
-                            enable_plane_diagnostics=args.debug_output and not args.no_plane_diagnostics,
-                            enable_plane_regularization=args.enable_plane_regularization,
-                            plane_fill_spacing=args.plane_fill_spacing,
-                            plane_fill_min_dist=args.fill_min_dist,
-                            enable_storeys=args.enable_storeys,
-                            debug_output=args.debug_output,
-                        )
-                    if substep in ("all", "surfels", "tsdf"):
                         with scan_ctx.timer("scene_size_and_floor_count"):
                             extent = _write_scene_metric_metadata(scene_workspace)
                         if extent is not None:
@@ -1219,33 +2967,23 @@ def main(argv: list[str] | None = None) -> int:
                                 "units": extent["coordinate_units"],
                                 "floor_count": floors,
                             })
-                            floor_label = str(floors) if floors is not None else "unavailable (metric scale unavailable)"
-                            if extent["metric_scale_available"]:
-                                scan_ctx.note(
-                                    f"Metric extent {dimensions[0]:.2f} × {dimensions[1]:.2f} × {dimensions[2]:.2f} m; "
-                                    f"estimated floors: {floor_label}; "
-                                    f"scale {extent['metric_calibration']['meters_per_colmap_unit']:.5f} m/COLMAP unit "
-                                    f"from {extent['metric_calibration']['steps_used']} consistent early steps "
-                                    f"({len(extent['metric_calibration']['steps_rejected'])} split transitions)"
-                                )
-                            else:
-                                scan_ctx.note(
-                                    f"Scene extent {dimensions[0]:.2f} × {dimensions[1]:.2f} × "
-                                    f"{dimensions[2]:.2f} in COLMAP units; floor count unavailable: "
-                                    f"{extent['metric_calibration']['reason']}"
-                                )
-                    if substep in ("all", "depth"):
-                        _clear_inference_cache(scene_workspace / "depth")
-                    if not args.debug_output:
-                        _clean_debug_outputs(scene_workspace / "depth")
-                    frames = scan_ctx.metrics.get("frames_processed", len(_scene_manifest(scene_workspace).names))
-                    total_frames += int(frames)
-                    scan_stats.append({"scan": scene_workspace.name, "status": "complete", "frames": int(frames)})
-                    ctx.note(f"{scene_workspace.name}: completed depth stage for {frames} frames")
-            except Exception as exc:
-                failures.append((scene_workspace.name, exc))
-                scan_stats.append({"scan": scene_workspace.name, "status": "failed", "error": str(exc)})
-                ctx.note(f"{scene_workspace.name}: depth stage failed: {type(exc).__name__}: {exc}")
+                        if not args.debug_output:
+                            _clean_debug_outputs(scene_workspace / "depth")
+                        frames = scan_ctx.metrics.get("frames_processed", len(_scene_manifest(scene_workspace).names))
+                        total_frames += int(frames)
+                        scan_stats.append({"scan": scene_workspace.name, "status": "complete", "frames": int(frames)})
+                        ctx.note(f"{scene_workspace.name}: completed {substep} substep for {frames} frames")
+                except Exception as exc:
+                    failures.append((scene_workspace.name, exc))
+                    scan_stats.append({"scan": scene_workspace.name, "status": "failed", "error": str(exc)})
+                    ctx.note(f"{scene_workspace.name}: {substep} substep failed: {type(exc).__name__}: {exc}")
+        else:
+            phase_stats, phase_frames, phase_failures = _run_registered_scan_pipeline(
+                active_scenes, args, cache_context, phase2_settings, ctx, substep,
+                all_scenes=scene_workspaces)
+            scan_stats.extend(phase_stats)
+            total_frames += phase_frames
+            failures.extend(phase_failures)
 
         ctx.metric("scans", scan_stats)
         ctx.metric("frames_processed", total_frames)

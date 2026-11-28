@@ -181,72 +181,214 @@ def refine_graph_labels(
     if len(vocabulary) == 0:
         return initial_labels.copy(), {'converged': True, 'energies': [], 'changes': []}
     device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
+    if device != 'cpu':
+        try:
+            return _refine_graph_labels_impl(
+                initial_labels=initial_labels,
+                priors=priors,
+                source_ids=source_ids,
+                face_areas=face_areas,
+                normals=normals,
+                rgb=rgb,
+                edge_u=edge_u,
+                edge_v=edge_v,
+                edge_lengths=edge_lengths,
+                boundary_scale_m=boundary_scale_m,
+                max_iterations=max_iterations,
+                geometry_reference_labels=geometry_reference_labels,
+                device=device,
+            )
+        except torch.cuda.OutOfMemoryError as exc:
+            import warnings, gc
+            warnings.warn(
+                f"refine_graph_labels: GPU out of memory on device '{device}'. "
+                f"Flushing cache and falling back to CPU execution. Details: {exc}"
+            )
+            gc.collect()
+            torch.cuda.empty_cache()
+            return _refine_graph_labels_impl(
+                initial_labels=initial_labels,
+                priors=priors,
+                source_ids=source_ids,
+                face_areas=face_areas,
+                normals=normals,
+                rgb=rgb,
+                edge_u=edge_u,
+                edge_v=edge_v,
+                edge_lengths=edge_lengths,
+                boundary_scale_m=boundary_scale_m,
+                max_iterations=max_iterations,
+                geometry_reference_labels=geometry_reference_labels,
+                device='cpu',
+            )
+
+    return _refine_graph_labels_impl(
+        initial_labels=initial_labels,
+        priors=priors,
+        source_ids=source_ids,
+        face_areas=face_areas,
+        normals=normals,
+        rgb=rgb,
+        edge_u=edge_u,
+        edge_v=edge_v,
+        edge_lengths=edge_lengths,
+        boundary_scale_m=boundary_scale_m,
+        max_iterations=max_iterations,
+        geometry_reference_labels=geometry_reference_labels,
+        device='cpu',
+    )
+
+
+def _refine_graph_labels_impl(
+    initial_labels: np.ndarray,
+    priors: csr_matrix,
+    source_ids: np.ndarray,
+    face_areas: np.ndarray,
+    normals: np.ndarray,
+    rgb: np.ndarray,
+    edge_u: np.ndarray,
+    edge_v: np.ndarray,
+    edge_lengths: np.ndarray,
+    boundary_scale_m: float,
+    max_iterations: int,
+    geometry_reference_labels: np.ndarray | None,
+    device: str,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    import torch
+
+    n = len(initial_labels)
+    vocabulary = np.unique(initial_labels[initial_labels > 0])
     dtype = torch.float32 if device.startswith('cuda') else torch.float64
-    raw = priors.tocoo()
-    evidence = torch.zeros(priors.shape, dtype=dtype, device=device)
-    evidence[torch.as_tensor(raw.row.astype(np.int64), device=device),
-             torch.as_tensor(raw.col.astype(np.int64), device=device)] = torch.as_tensor(raw.data, dtype=dtype, device=device)
-    total = evidence.sum(dim=1)
+    np_dtype = np.float32 if device.startswith('cuda') else np.float64
+
+    known_geometry = (initial_labels > 0) & (face_areas > 0)
+    priors_csr = priors.tocsr()
+    total_np = np.asarray(priors_csr.sum(axis=1), dtype=np_dtype).ravel()
+    total = torch.as_tensor(total_np, dtype=dtype, device=device)
+    observed_np = known_geometry & (total_np > 0)
+    active = torch.as_tensor(observed_np, device=device)
+
     positions = np.searchsorted(vocabulary, source_ids)
     recognized = positions < len(vocabulary)
     recognized[recognized] &= vocabulary[positions[recognized]] == source_ids[recognized]
-    known = torch.zeros((n, len(vocabulary)), dtype=dtype, device=device)
-    known[:, torch.as_tensor(positions[recognized], device=device)] = evidence[:, torch.as_tensor(np.flatnonzero(recognized), device=device)]
-    known_geometry = (initial_labels > 0) & (face_areas > 0)
-    observed_np = known_geometry & (np.asarray(priors.sum(axis=1)).ravel() > 0)
-    active = torch.as_tensor(observed_np, device=device)
-    initial = np.searchsorted(vocabulary, initial_labels).clip(0, len(vocabulary)-1)
+
+    # Map recognized columns of priors into vocabulary-indexed sparse CSR matrix
+    rec_cols = np.flatnonzero(recognized)
+    vocab_pos = positions[recognized]
+    rec_priors = priors_csr[:, rec_cols].tocoo()
+    col_in_vocab = vocab_pos[rec_priors.col]
+    known_csr = csr_matrix((rec_priors.data, (rec_priors.row, col_in_vocab)), shape=(n, len(vocabulary)))
+    del rec_priors
+
+    known_total_np = np.asarray(known_csr.sum(axis=1), dtype=np_dtype).ravel()
+    known_total = torch.as_tensor(known_total_np, dtype=dtype, device=device)
+
+    # Compute raw_weight and raw_column (dominant prior per face across all source_ids) in memory-efficient chunks
+    raw_weight_np = np.zeros(n, dtype=np_dtype)
+    raw_col_np = np.zeros(n, dtype=np.int64)
+    chunk_size = 500000
+    for s in range(0, n, chunk_size):
+        e = min(s + chunk_size, n)
+        sub = priors_csr[s:e].toarray()
+        max_c = np.argmax(sub, axis=1)
+        raw_col_np[s:e] = max_c
+        raw_weight_np[s:e] = sub[np.arange(e - s), max_c]
+
+    raw_weight = torch.as_tensor(raw_weight_np, dtype=dtype, device=device)
+    raw_ids = source_ids[raw_col_np]
+
+    initial = np.searchsorted(vocabulary, initial_labels).clip(0, len(vocabulary) - 1)
     labels = torch.as_tensor(initial.astype(np.int64), device=device)
     rows = torch.arange(n, device=device)
-    # One uniform pseudo-view regularizes sparse evidence; quality controls its influence.
-    known_total = known.sum(dim=1)
-    data_target = known.argmax(dim=1)
-    data_support = known_geometry & ((known == known[rows,data_target,None]).sum(dim=1) == 1).cpu().numpy()
-    data_support &= known_total.cpu().numpy() > 0
-    known += 1 / len(vocabulary)
-    probabilities = known / known.sum(dim=1, keepdim=True)
-    area = torch.as_tensor(face_areas, dtype=dtype, device=device)
-    raw_weight, raw_column = evidence.max(dim=1)
-    raw_ids = source_ids[raw_column.cpu().numpy()]
-    raw_weight_np = raw_weight.cpu().numpy()
+
     # Retaining an existing object requires less evidence than replacing its label.
     corroborating = (raw_ids == initial_labels) & (raw_weight_np > 0)
-    foreign_support = ~np.isin(raw_ids,vocabulary) & (raw_weight_np >= 3)
-    foreign_support &= (raw_weight/total.clamp_min(1e-12)).cpu().numpy() >= .75
+    foreign_support = ~np.isin(raw_ids, vocabulary) & (raw_weight_np >= 3)
+    foreign_support &= (raw_weight_np / np.maximum(total_np, 1e-12)) >= 0.75
     corroborating = known_geometry & (corroborating | foreign_support)
     same_initial = known_geometry[edge_u] & known_geometry[edge_v] & (initial_labels[edge_u] == initial_labels[edge_v])
     component_count, component = connected_components(csr_matrix(
-        (np.ones(same_initial.sum()),(edge_u[same_initial],edge_v[same_initial])),shape=(n,n)),directed=False)
-    protected = (np.bincount(component,weights=corroborating,minlength=component_count)>0)[component]
-    initial_cost = .15*torch.as_tensor(protected,dtype=dtype,device=device)
-    unary = -probabilities.log() * (known_total/(known_total+1))[:,None] + initial_cost[:,None]
-    unary[rows,labels] -= initial_cost
-    unary *= area[:,None]
+        (np.ones(same_initial.sum()), (edge_u[same_initial], edge_v[same_initial])), shape=(n, n)), directed=False)
+    protected = (np.bincount(component, weights=corroborating, minlength=component_count) > 0)[component]
+    initial_cost = 0.15 * torch.as_tensor(protected, dtype=dtype, device=device)
+    initial_cost_np = initial_cost.cpu().numpy()
+
+    # Compute data_target, data_support, and unary in chunks without dense multi-gigabyte intermediate tensors
+    data_target_np = np.zeros(n, dtype=np.int64)
+    data_support_np = np.zeros(n, dtype=bool)
+
+    unary = torch.empty((n, len(vocabulary)), dtype=dtype, device=device)
+    inv_V = 1.0 / len(vocabulary)
+
+    for s in range(0, n, chunk_size):
+        e = min(s + chunk_size, n)
+        k_sub = known_csr[s:e].toarray().astype(np_dtype)
+        dt = np.argmax(k_sub, axis=1)
+        data_target_np[s:e] = dt
+        max_vals = k_sub[np.arange(e - s), dt]
+        eq_count = (k_sub == max_vals[:, None]).sum(axis=1)
+        data_support_np[s:e] = known_geometry[s:e] & (eq_count == 1) & (known_total_np[s:e] > 0)
+
+        k_sub += inv_V
+        prob = k_sub / k_sub.sum(axis=1, keepdims=True)
+        t_chunk = known_total_np[s:e]
+        kt_factor = (t_chunk / (t_chunk + 1.0))[:, None]
+        ic = initial_cost_np[s:e]
+        u_chunk = -np.log(prob) * kt_factor + ic[:, None]
+        r_idx = np.arange(e - s)
+        lbl_chunk = initial[s:e]
+        u_chunk[r_idx, lbl_chunk] -= ic
+        u_chunk *= face_areas[s:e, None]
+        unary[s:e] = torch.as_tensor(u_chunk, dtype=dtype, device=device)
+
+    data_target = torch.as_tensor(data_target_np, dtype=torch.long, device=device)
+    data_support = data_support_np
+    area = torch.as_tensor(face_areas, dtype=dtype, device=device)
     best_data = unary.argmin(dim=1)
+
     if geometry_reference_labels is not None:
-        anchors=(geometry_reference_labels==raw_ids)&(raw_weight_np>=3)&(face_areas>0)
-        anchors &= (raw_weight/total.clamp_min(1e-12)).cpu().numpy()>=.75
+        anchors = (geometry_reference_labels == raw_ids) & (raw_weight_np >= 3) & (face_areas > 0)
+        anchors &= (raw_weight_np / np.maximum(total_np, 1e-12)) >= 0.75
         if anchors.any():
-            unary += area[:,None]*_component_orientation_penalties(geometry_reference_labels,
-                initial_labels,face_areas,normals,edge_u,edge_v,component,anchors,device)
+            unary += area[:, None] * _component_orientation_penalties(
+                geometry_reference_labels,
+                initial_labels,
+                face_areas,
+                normals,
+                edge_u,
+                edge_v,
+                component,
+                anchors,
+                device,
+            )
+
     u = torch.as_tensor(edge_u.astype(np.int64), device=device)
     v = torch.as_tensor(edge_v.astype(np.int64), device=device)
     normal = torch.as_tensor(normals, dtype=dtype, device=device)
     color = torch.as_tensor(rgb, dtype=dtype, device=device)
     angle = torch.acos((normal[u] * normal[v]).sum(dim=1).clamp(-1, 1))
     affinity = torch.exp(-angle.square() / (2 * np.radians(25)**2))
-    affinity *= torch.exp(-(color[u]-color[v]).square().sum(dim=1) / (2 * .035**2))
-    roots = (evidence / total.clamp_min(1e-12)[:, None]).sqrt()
+    affinity *= torch.exp(-(color[u] - color[v]).square().sum(dim=1) / (2 * 0.035**2))
+
     reliability = total / (total + 1)
+    # Compute edge Bhattacharyya overlap directly from normalized sparse priors without huge dense roots tensor
+    safe_total = np.maximum(total_np, 1e-12)
+    row_indices = np.repeat(np.arange(n), np.diff(priors_csr.indptr))
+    sqrt_data = np.sqrt(priors_csr.data / safe_total[row_indices]).astype(np.float32)
+    norm_priors = csr_matrix((sqrt_data, priors_csr.indices, priors_csr.indptr), shape=priors_csr.shape)
+
     for start in range(0, len(edge_u), 262144):
-        stop = start + 262144
+        stop = min(start + 262144, len(edge_u))
+        a_np, b_np = edge_u[start:stop], edge_v[start:stop]
+        overlap_np = np.clip(np.asarray(norm_priors[a_np].multiply(norm_priors[b_np]).sum(axis=1)).ravel(), 0.0, 1.0)
+        overlap = torch.as_tensor(overlap_np, dtype=dtype, device=device)
         a, b = u[start:stop], v[start:stop]
-        overlap = (roots[a] * roots[b]).sum(dim=1).clamp(0, 1)
-        affinity[start:stop] *= 1 - reliability[a]*reliability[b]*(1-overlap)
+        affinity[start:stop] *= 1 - reliability[a] * reliability[b] * (1 - overlap)
+
     weight = affinity * torch.as_tensor(edge_lengths, dtype=dtype, device=device) * boundary_scale_m
-    fixed_or_observed = torch.as_tensor(known_geometry,device=device)
+    fixed_or_observed = torch.as_tensor(known_geometry, device=device)
     weight *= fixed_or_observed[u] & fixed_or_observed[v]
-    del evidence, roots, known, probabilities
+    del norm_priors, known_csr
 
     live = weight.cpu().numpy() > 0
     region_count, region = connected_components(csr_matrix(

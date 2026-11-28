@@ -51,6 +51,7 @@ if not Path(DEFAULT_SOURCE).exists() and Path("scenes/Bedroom2.zip").exists():
 # (state name, module path) in execution order.
 STEPS: tuple[tuple[str, str], ...] = (
     ("extract", "Utilities/step_extract.py"),
+    ("panoptic2d", "05_semantic_segmentation/step_panoptic2d.py"),
     ("colmap", "01_poses_refinment/step_colmap.py"),
     ("depth", "02_depth_estimation/step_depth.py"),
     ("train", "03_FastGS_DNSplatter/step_train.py"),
@@ -64,8 +65,14 @@ STEP_NAMES = [name for name, _ in STEPS]
 def _load(module_path: str):
     """Import a step by file path -- the numbered stage folders are not packages."""
     path = _backend_dir / module_path
-    spec = importlib.util.spec_from_file_location(f"step_{path.stem}", path)
+    mod_name = path.stem
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load module from {path}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
     spec.loader.exec_module(module)
     return module
 

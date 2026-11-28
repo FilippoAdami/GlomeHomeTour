@@ -46,9 +46,9 @@ class MiniMapView @JvmOverloads constructor(
     private var doorwayCount = 0
 
     // Live active room landmarks and their per-column coverage colors.
-    private val activeLandmarksX = FloatArray(35000)
-    private val activeLandmarksZ = FloatArray(35000)
-    private val activeLandmarkQualities = ByteArray(35000)
+    private val activeLandmarksX = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
+    private val activeLandmarksZ = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
+    private val activeLandmarkQualities = ByteArray(FeatureParallaxTracker.MAX_LANDMARKS)
     private var activeLandmarkCount = 0
     private var activeCoverageQuality: Map<Long, Byte> = emptyMap()
     private var activeMinMagX = Float.MAX_VALUE
@@ -57,9 +57,9 @@ class MiniMapView @JvmOverloads constructor(
     private var activeMaxMagZ = -Float.MAX_VALUE
 
     // Persistent archived landmarks across previous rooms
-    private val archivedLandmarksX = FloatArray(35000)
-    private val archivedLandmarksZ = FloatArray(35000)
-    private val archivedLandmarkQualities = ByteArray(35000)
+    private val archivedLandmarksX = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
+    private val archivedLandmarksZ = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
+    private val archivedLandmarkQualities = ByteArray(FeatureParallaxTracker.MAX_LANDMARKS)
     private var archivedLandmarkCount = 0
     private var archivedMinMagX = Float.MAX_VALUE
     private var archivedMaxMagX = -Float.MAX_VALUE
@@ -67,9 +67,9 @@ class MiniMapView @JvmOverloads constructor(
     private var archivedMaxMagZ = -Float.MAX_VALUE
 
     // Scratch draw buffer for batch hardware-accelerated point rendering
-    private val drawPointsBuffer = FloatArray(70000)
-    private val scratchProjectedX = FloatArray(35000)
-    private val scratchProjectedZ = FloatArray(35000)
+    private val drawPointsBuffer = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS * 2)
+    private val scratchProjectedX = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
+    private val scratchProjectedZ = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
 
     // Smooth bounding box interpolation for jitter-free auto-zooming
     private var smoothMinX = -2f
@@ -151,6 +151,7 @@ class MiniMapView @JvmOverloads constructor(
 
     private val containerRect = RectF()
     private val arrowPath = Path()
+    private val clipPath = Path()
 
     /**
      * Set the magnetic north offset angle in degrees.
@@ -276,20 +277,23 @@ class MiniMapView @JvmOverloads constructor(
         inCount: Int,
         outX: FloatArray,
         outZ: FloatArray,
+        maxBudget: Int = MAX_MINIMAP_ACTIVE_POINTS,
     ): Int {
         if (inCount <= 0) return 0
-        val maxOut = minOf(outX.size, outZ.size)
+        val maxOut = minOf(outX.size, outZ.size, maxBudget)
+        val stride = if (inCount > maxOut) (inCount + maxOut - 1) / maxOut else 1
         var validCount = 0
-        for (i in 0 until inCount) {
+        var i = 0
+        while (i < inCount && validCount < maxOut) {
             val x = inX[i]; val z = inZ[i]
-            if (x.isNaN() || z.isNaN() || x.isInfinite() || z.isInfinite()) continue
-            if (x < -60f || x > 60f || z < -60f || z > 60f) continue
-
-            if (validCount < maxOut) {
+            if (!x.isNaN() && !z.isNaN() && !x.isInfinite() && !z.isInfinite() &&
+                x in -60f..60f && z in -60f..60f
+            ) {
                 outX[validCount] = x
                 outZ[validCount] = z
                 validCount++
             }
+            i += stride
         }
         return validCount
     }
@@ -384,6 +388,15 @@ class MiniMapView @JvmOverloads constructor(
     @Suppress("UNUSED_PARAMETER")
     fun updateFloorplan(fp: VoxelGrid.Floorplan2D?) {}
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val density = resources.displayMetrics.density
+        val cornerRadius = 16f * density
+        containerRect.set(0f, 0f, w.toFloat(), h.toFloat())
+        clipPath.reset()
+        clipPath.addRoundRect(containerRect, cornerRadius, cornerRadius, Path.Direction.CW)
+    }
+
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
@@ -403,7 +416,9 @@ class MiniMapView @JvmOverloads constructor(
 
         // Clip to rounded container
         canvas.save()
-        val clipPath = Path().apply { addRoundRect(containerRect, cornerRadius, cornerRadius, Path.Direction.CW) }
+        if (clipPath.isEmpty) {
+            clipPath.addRoundRect(containerRect, cornerRadius, cornerRadius, Path.Direction.CW)
+        }
         canvas.clipPath(clipPath)
 
         // Calculate dynamic bounding box in magnetically-aligned coordinates
@@ -472,11 +487,11 @@ class MiniMapView @JvmOverloads constructor(
         // -Z is North (Up on screen), so positive Z is South (Down on screen)
         fun toScreenY(magZ: Float): Float = midY + (magZ - cZ) * scale
 
-        // Point radius scales smoothly with overall scene extent, bounded by a safe minimum size
-        val minPtRadius = 1.8f * density
-        val ptRadius = maxOf(scale * 0.05f, minPtRadius)
-        for (paint in archivedLandmarkPaints) paint.strokeWidth = ptRadius * 1.7f
-        for (paint in activeLandmarkPaints) paint.strokeWidth = ptRadius * 2.0f
+        // Point radius scales smoothly with overall scene extent, bounded by a safe, crisp minimum size
+        val minPtRadius = 0.9f * density
+        val ptRadius = maxOf(scale * 0.025f, minPtRadius)
+        for (paint in archivedLandmarkPaints) paint.strokeWidth = ptRadius * 1.3f
+        for (paint in activeLandmarkPaints) paint.strokeWidth = ptRadius * 1.5f
 
         // 1. Draw archived landmarks from previous rooms with muted coverage colors.
         if (archivedLandmarkCount > 0) {
@@ -554,5 +569,9 @@ class MiniMapView @JvmOverloads constructor(
         canvas.restore()
 
         canvas.restore()
+    }
+
+    companion object {
+        const val MAX_MINIMAP_ACTIVE_POINTS = 3000
     }
 }

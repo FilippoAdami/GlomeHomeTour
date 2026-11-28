@@ -45,6 +45,7 @@ dependencies {
     implementation("com.google.ar:core:1.54.0")
     // On-device monocular depth, guidance only: the target device has no ARCore Depth API.
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.18.0")
+    implementation("androidx.work:work-runtime-ktx:2.9.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20231013")

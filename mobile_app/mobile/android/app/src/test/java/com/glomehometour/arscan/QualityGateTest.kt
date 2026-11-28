@@ -95,4 +95,35 @@ class QualityGateTest {
         assertTrue("At least 8 frames should be preserved by reject cap", result.acceptedIndices.size >= 8)
         assertTrue("At most 2 frames should be discarded", result.discardedIndices.size <= 2)
     }
+
+    @Test
+    fun `protectBoundaryAnchors preserves terminal frame even if blurry`() {
+        val w = 64
+        val h = 64
+        val statsList = mutableListOf<QualityGate.FrameStats>()
+        // 9 sharp frames
+        for (i in 0 until 9) {
+            statsList.add(gate.computeStats(createSyntheticFrame(w, h, "sharp"), w, h, i, "frame_$i.jpg"))
+        }
+        // Last frame is blurry (doorway alignment anchor)
+        statsList.add(gate.computeStats(createSyntheticFrame(w, h, "blurry"), w, h, 9, "frame_9.jpg"))
+
+        // Without anchor protection, last frame is rejected
+        val unprotectedResult = gate.evaluate(statsList, protectBoundaryAnchorsOverride = false)
+        assertFalse(unprotectedResult.verdicts[9].accepted)
+        assertEquals(listOf(9), unprotectedResult.discardedIndices)
+
+        // With anchor protection (as used during scan processing), last frame is unconditionally accepted
+        val protectedGate = QualityGate(
+            relativeBlurThreshold = 0.35f,
+            minRelativeSharpnessFloor = 0.28f,
+            maxRejectFraction = 0.20f,
+            protectBoundaryAnchors = true,
+        )
+        val protectedResult = protectedGate.evaluate(statsList)
+        assertTrue("Terminal alignment frame must be accepted", protectedResult.verdicts[9].accepted)
+        assertTrue("Terminal alignment frame must be in acceptedIndices", protectedResult.acceptedIndices.contains(9))
+        assertEquals(0, protectedResult.discardedIndices.size)
+    }
 }
+

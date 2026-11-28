@@ -1,6 +1,6 @@
 # Depth Estimation and Surfel Initialization
 
-This phase processes each scan under the workspace independently: it reads that scan’s images, transforms, and refined COLMAP model, predicts depth and surface normals, then builds an oriented surfel cloud. It writes depth maps, normal maps, validated poses, alignment state, and `points3D_depth.ply` into a `depth/` folder beside that scan’s `images/` and `sparse/` folders. Timing and completion metrics go to `pipeline_stats.json`; this phase does not write separate depth log or stats files. Scans are not fused together, and the standard pipeline skips visual/debug exports so per-scan outputs stay deployment-ready.
+This phase processes each scan under the workspace independently: it reads that scan’s registered images, transforms, and refined COLMAP model, predicts depth and surface normals, then builds an oriented surfel cloud. It writes depth maps, normal maps, validated poses, alignment state, and `points3D_depth.ply` into a `depth/` folder beside that scan’s `images/` and `sparse/` folders. Frames rejected for dense depth remain in the COLMAP pose set and are listed in `depth_rejected_frames/`; Phase 1 unregistered images remain in `unregistered_frames/`. Timing and completion metrics go to `pipeline_stats.json`; scans are not fused together.
 
 ## Processing flow
 
@@ -17,7 +17,7 @@ current_scene/
 └── ...
 ```
 
-For every scan, the stage validates ordered COLMAP/OpenCV poses, runs DA3 on overlapping image windows, aligns window predictions against that scan’s COLMAP tracks, checks cross-view scale consistency, estimates normals, cleans depth, then initializes and regularizes surfels. After the point cloud is written, it derives scene dimensions and, when metric calibration is available, estimates floor count from the cloud and COLMAP camera path. One scan’s data is never used to align or fuse another scan.
+For every scan, the stage validates ordered COLMAP/OpenCV poses and runs DA3 on overlapping image windows using registered frames only. It aligns each window against COLMAP tracks, then compares each per-window prediction against overlapping posed depth maps before blending. CPU alignment, cleaning, and cloud assembly for one scan run while DA3 infers the next scan. The dense cloud uses these accepted depth maps and fixed COLMAP poses. StableNormal is loaded only after all DA3 inference and CPU cloud work finish, and supplies the durable normal maps used by training.
 
 This phase does not estimate or apply a global metric scale. It assumes the
 COLMAP model and camera translations already use the intended world units, and
@@ -53,10 +53,32 @@ Each scan writes production depth artifacts to `scan_N/depth/` and operational f
 | `depth/depth_maps/<frame>.npy` | Cleaned DA3 depth aligned to the scan's COLMAP world scale, float16; metres when COLMAP has calibrated the model, otherwise the COLMAP model's units. |
 | `depth/normal_maps/<frame>.npy` | Camera-frame unit normals, float16. |
 | `depth/poses_da3.npz` | Ordered COLMAP `w2c`, intrinsics `K`, and image names. |
-| `depth/depth_alignment.json` | Window alignment and cross-view outlier state; read by surfel initialization. |
+| `depth/depth_alignment.json` | Track alignment, fixed-pose local scale/shift trials, cross-view outliers, and depth-rejected image names. |
+| `depth/phase2_manifest.json` | Input signature, model revisions, and per-stage completion flags; cached maps are reused only when the signature and every expected frame map are current. |
 | `depth/points3D_depth.ply` | Final oriented surfel cloud in the same world frame and units as the COLMAP model, consumed by the next 3DGS stage. |
 | `depth/scene_extent.json`, `depth/scene_size.txt` | Scene dimensions, footprint and calibration status; includes the estimated floor count when metric scale is available. Derived from the depth point cloud and COLMAP camera poses; these reports do not modify the geometry. |
 | `pipeline_stats.json` | Per-scan timing and completion metrics. The workspace root also keeps the aggregate pipeline status. |
+| `<workspace>/frame_recovery_order.json` | In `--substep all`, metadata-only rankings of COLMAP-unregistered and dense-cloud-excluded registered images. Each scan is ranked in the CPU assembly worker after its cloud is ready (overlapping the next scan's inference); the combined index is written when all scans are ready, before normals. |
+| `<workspace>/frame_recovery_summary.md` | Aggregate scan outcomes, attempt totals, DA3 recovery calls, and wall time. Each scan's `depth/frame_recovery/<input-signature>/summary.md` and `manifest.json` include per-frame decisions, stage timings, and measured resource fields. |
+
+`<scan>/depth_rejected_frames/` contains hard links to registered source images for
+which every window prediction had sufficient overlap to evaluate and failed the
+alignment residual check. Their COLMAP poses remain valid in `transforms.json` and
+`poses_da3.npz`; their depth maps are zero sentinels, so dense cloud fusion skips them
+while color training can retain the camera. An `unverified` map with insufficient
+overlap is kept unchanged and reported separately.
+
+The recovery-order file keeps scans separate because neighbors belong to each
+scan's original image sequence. It natural-sorts filenames, then compares each
+candidate's previous and next neighbors at distances 1, 2, and 3, in that order.
+At each distance, more depth-accepted neighbors rank first, followed by more
+registered-but-depth-rejected neighbors, then fewer COLMAP-unregistered neighbors.
+Missing neighbors at sequence edges are ignored. Remaining ties use the lowest
+final numeric group in the filename stem. The file contains names, statuses,
+neighbor status counts, exclusion reason, and ranks only; it does not copy images
+or poses. For the surfel path, it also marks the non-upward unreliable registered
+frames omitted by surfel initialization; the TSDF path follows its own omission
+rule and uses only explicit local depth rejections.
 
 The DA3 window cache is temporary: it remains available after a failure for resume, then is removed when the requested depth stage finishes successfully. The scan's COLMAP sparse model under `scan_N/sparse/` is read-only; the derived surfel cloud is written separately to `scan_N/depth/points3D_depth.ply`. The workspace root keeps the aggregate `pipeline_stats.json`; each scan has its own pipeline metrics file. This phase writes no `depth_log.txt` or `depth_stats.json`. The default run does not write depth/normal preview images, camera renders, summary Markdown, colored plane PLYs, plane legends, or roof reports. A normal run also removes those known debug artifacts if they were left by an earlier run. `--debug-output` enables them for inspection; `--no-plane-diagnostics` can skip the most expensive plane-enclosure reports while debug output is enabled.
 
@@ -88,28 +110,69 @@ Useful variants:
 
 ## Processing details
 
-### 1. Pose preparation and depth scale alignment
+### 1. Registered-frame depth pipeline
 
-`run_depth_estimation_substep()` loads the scene manifest and COLMAP text
-model, orders camera poses to match image names, and validates rotation
-orthonormality and camera centres. COLMAP poses are already OpenCV world-to-
-camera transforms, which DA3 expects; they must not be converted a second
-time. Camera-to-world OpenGL transforms are separately derived for geometric
-unprojection and cross-view checks.
+Phase 2 consumes only camera poses registered by COLMAP in Phase 1. It does not assume
+that every uploaded frame has a pose, and it does not run RoMa or write candidate poses.
+Unregistered images remain in `images/` for the recovery pass within Phase 2.
+The `phase2_manifest.json` signature covers registered image contents, the COLMAP text
+model, poses, intrinsics, model revisions, processing settings, runtime versions, and
+pipeline source identity. A cache hit also requires complete, loadable per-frame outputs;
+missing or malformed entries invalidate that stage's cache.
 
-`DepthPriorEstimator.estimate_depth_sliding_window()` predicts depth in
-overlapping windows. `ChunkTrackAligner` fits each window's scale and offset to
-COLMAP tracks before overlapping predictions are blended. This brings windows
-into the reconstruction's existing scale; it does not estimate the global
-metric scale. A second test
-compares overlapping frames' depth scales and marks outliers in
-`depth_alignment.json`; unreliable frames are excluded from surfel
-initialization, except upward-looking frames retained for ceiling coverage.
-Optional post-processing includes RGB-guided filtering, sparse-landmark
-anchoring, and global depth-graph optimization; these options are disabled by
-default.
+For each scan, the current `all` path processes a 6-frame DA3 window with 3-frame overlap
+at 756-pixel processing resolution, conditioned on OpenCV world-to-camera poses read from
+COLMAP. The camera poses remain fixed during dense map alignment. For each frame prediction,
+the baseline checks scale 1.0 first, then 1.1, 0.9, 1.2, 0.8, continuing by 0.1 through
+1.5 and 0.5. At each scale it estimates a robust uniform radial distance shift from
+co-visible reprojections into nearby registered depth maps, and accepts the first trial
+whose median relative overlap residual is at most 8%. If every available window prediction
+(two for overlapping interior frames) fails with sufficient overlap, the image is listed as
+depth-rejected; if overlap is insufficient, its original map is retained as unverified. The
+report keeps per-trial scale, shift, support, partner count, and residual details.
 
-### 2. Normals and depth cleanup
+After map alignment, the `all` path fuses each scan's accepted maps into a separate Phase-2
+cloud. One CPU worker performs a scan's map alignment, depth cleanup, and cloud assembly
+while the next scan runs DA3. A single pending scan bounds memory. DA3 stays loaded until
+the CPU work finishes, then unloads immediately before normal estimation. The surfel path
+derives geometric normals from depth on CPU; the optional TSDF path estimates normals from
+its volume. StableNormal inference then produces the saved normal maps for training.
+Current options and thresholds are the constants and CLI arguments in `step_depth.py`; do
+not treat historical measurements in this document as guarantees for a new scan.
+
+The runner handles DA3 scans sequentially and continues reporting failures without letting
+a partial scan set proceed downstream. `--substep depth` produces pose and depth-inference
+outputs only; `--substep all` is the complete depth, normal, cleaning, and cloud pipeline.
+
+### 2. Excluded-frame recovery (`--substep all`)
+
+After registered-frame depth inference and the initial dense cloud are complete for every
+scan, Phase 2 recovers COLMAP-unregistered and dense-cloud-excluded frames. It retains the
+original COLMAP model, registered depth maps, and initial cloud as the reference. The
+workspace-level `frame_recovery_order.json` ranks candidates within each scan: compare the
+previous and next frame statuses at distance 1 first, then expand through distances 2 and
+3; accepted depth neighbors rank above depth-rejected registered neighbors, which rank
+above COLMAP-unregistered neighbors. Ties after distance 3 go to the lower frame number.
+
+One DA3 instance stays loaded from registered-frame inference through recovery across scans.
+Recovery uses nearby validated anchors, target-free DA3 windows, robust pose alignment, and
+independent held-out depth checks. It can fit a bounded local depth scale and radial shift,
+checks local ARCore scale against Phase 01's applied metric calibration when that report is
+available, and only applies pose refinement when the held-out checks improve. A pose may be retained
+for color training without dense depth only when independent pose hypotheses agree; other
+failed attempts remain unresolved after a bounded retry count. Existing LightGlue match
+metadata is included with each candidate's attempt record; recovery does not require a new
+matcher pass.
+
+Results are versioned under `depth/frame_recovery/<input-signature>/`, with per-frame pose
+and optional depth sidecars plus a manifest of hypotheses, checks, decisions, timings, and
+eligibility. A concise per-scan summary is written beside the manifest. Accepted depth
+sidecars are added to a temporary cloud rebuild; cloud publication is rolled back if later
+scene-metadata or manifest updates fail. The downstream 3DGS loader uses only validated recovery
+poses and uses recovered depth supervision only when that depth also passed validation.
+DA3 is released immediately before normal estimation.
+
+### 3. Normals and depth cleanup
 
 Normals come from StableNormal Turbo by default. `--normal-model
 depth_gradient` derives normals geometrically from the depth map and RGB-guided
@@ -162,22 +225,28 @@ The benchmark rejects nonempty output directories, propagates background write
 failures, and writes timings and peak/final allocated GPU memory to
 `benchmark.json`. `--limit N` allows a shorter smoke run.
 
-### 3. Surfel initialization (default)
+### 3. Surfel initialization & 1.5 cm Voxel Regularization (default)
 
 `SurfelCloudInitializer.initialize_from_keyframes()` unprojects valid depth
-pixels using the image intrinsics and camera poses. Hybrid image/depth sampling
-uses denser samples around detail and coarser samples on flat regions. It
-constructs oriented tangent frames from normals, then applies the configured
-geometric checks, normal consensus, optional free-space carving, optional
-normal-tube collapse and multi-scale reduction, and statistical outlier
-removal. The output is voxel-downsampled and capped at the configured surfel
-budget before writing a PLY.
+pixels using the image intrinsics and camera poses across all registered views. Hybrid
+image/depth sampling uses denser samples around edges/textures and coarser samples on flat
+regions. It constructs oriented tangent frames from normals, applies hole-safe grazing-angle
+filtering ($85^\circ$), normal consensus, optional free-space carving, and normal-tube collapse.
 
-By default, `regularize_planes.regularize()` then detects major planes,
-classifies horizontal/vertical/sloped surfaces, merges nearby plane
-fragments, snaps near-Manhattan walls and floors, and fills supported planar
-regions on an evenly spaced lattice. This is a heuristic geometric cleanup;
-small furniture and clutter are not treated as structural planes.
+The unprojected cloud is then downsampled onto a uniform **1.5 cm spatial voxel grid lattice**
+(`VOXEL_DOWNSAMPLE_M = 0.015`), eliminating over-densified overlapping view clusters and
+ensuring strictly homogeneous point density across the entire scene.
+
+By default, `regularize_planes.regularize()` then detects structural planes via RANSAC,
+enforces exact orthogonality to gravity for floors/ceilings, verticalizes walls, snaps wall
+azimuths into Manhattan families modulo $90^\circ$, and infills supported planar surfaces on
+an equidistant $5\text{ cm}$ lattice. The resulting production cloud is written to
+`depth/points3D_depth.ply` and `pointcloud.ply`.
+
+For unified end-to-end processing across recovered and baseline camera trajectories,
+`export_and_regularize_scene.py` compiles the full 222-frame COLMAP sparse reconstruction,
+exports schema-validated `transforms.json`, aggregates depth/normal maps, and executes the
+complete 1.5 cm regularized surfel extraction.
 
 ### 4. Optional TSDF path
 

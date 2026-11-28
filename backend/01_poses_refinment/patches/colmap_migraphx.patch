@@ -1,0 +1,200 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b5106e6a..e0b7cc26 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -11,6 +11,7 @@ option(OPENMP_ENABLED "Whether to enable OpenMP parallelization" ON)
+ option(IPO_ENABLED "Whether to enable interprocedural optimization" ON)
+ option(CUDA_ENABLED "Whether to enable CUDA, if available" ON)
+ option(HIP_ENABLED "Whether to enable AMD GPU support via HIP/ROCm" OFF)
++option(MIGRAPHX_ENABLED "Whether to use ONNX Runtime's AMD MIGraphX provider" OFF)
+ 
+ if(CUDA_ENABLED AND HIP_ENABLED)
+     message(FATAL_ERROR "CUDA and HIP cannot be enabled at the same time")
+diff --git a/cmake/FindDependencies.cmake b/cmake/FindDependencies.cmake
+index 65fbf88e..88085576 100644
+--- a/cmake/FindDependencies.cmake
++++ b/cmake/FindDependencies.cmake
+@@ -647,9 +647,17 @@ else()
+     message(STATUS "Disabling ONNX support")
+ endif()
+ 
++if(MIGRAPHX_ENABLED AND NOT TARGET onnxruntime::onnxruntime)
++    message(FATAL_ERROR "MIGRAPHX_ENABLED requires ONNX Runtime support")
++endif()
++
+ if(TARGET onnxruntime::onnxruntime)
+     list(APPEND COLMAP_COMPILE_DEFINITIONS COLMAP_ONNX_ENABLED)
+     message(STATUS "Enabling ONNX support")
++    if(MIGRAPHX_ENABLED)
++        list(APPEND COLMAP_COMPILE_DEFINITIONS COLMAP_MIGRAPHX_ENABLED)
++        message(STATUS "Enabling ONNX Runtime MIGraphX execution provider")
++    endif()
+     # The prebuilt macOS onnxruntime binaries ship with the CoreML execution
+     # provider, which accelerates ONNX inference on the GPU / Apple Neural
+     # Engine. Enable it as the GPU backend on Apple platforms (CUDA is
+diff --git a/src/colmap/feature/matcher.cc b/src/colmap/feature/matcher.cc
+index 723f9c17..f860c8e6 100644
+--- a/src/colmap/feature/matcher.cc
++++ b/src/colmap/feature/matcher.cc
+@@ -92,9 +92,26 @@ bool FeatureMatchingOptions::Check() const {
+   if (use_gpu) {
+     CHECK_OPTION_GT(CSVToVector<int>(gpu_index).size(), 0);
+ #ifndef COLMAP_GPU_ENABLED
++#ifdef COLMAP_MIGRAPHX_ENABLED
++    const bool supports_migraphx =
++        type == FeatureMatcherType::SIFT_LIGHTGLUE ||
++        type == FeatureMatcherType::ALIKED_BRUTEFORCE ||
++        type == FeatureMatcherType::ALIKED_LIGHTGLUE ||
++        type == FeatureMatcherType::LOMA_BRUTEFORCE ||
++        type == FeatureMatcherType::LOMA_B ||
++        type == FeatureMatcherType::LOMA_B128 ||
++        type == FeatureMatcherType::LOMA_R ||
++        type == FeatureMatcherType::LOMA_L ||
++        type == FeatureMatcherType::LOMA_G;
++    if (!supports_migraphx) {
++      LOG(ERROR) << "MIGraphX GPU matching requires an ONNX matcher";
++      return false;
++    }
++#else
+     LOG(ERROR) << "Cannot use GPU feature matching without CUDA or OpenGL "
+                   "support. Set use_gpu or use_gpu to false.";
+     return false;
++#endif
+ #endif
+   }
+   CHECK_OPTION_GE(max_num_matches, 0);
+diff --git a/src/colmap/feature/matcher_test.cc b/src/colmap/feature/matcher_test.cc
+index e4181797..dc8dc484 100644
+--- a/src/colmap/feature/matcher_test.cc
++++ b/src/colmap/feature/matcher_test.cc
+@@ -104,5 +104,18 @@ TEST(FeatureMatchingOptions, Check) {
+   }
+ }
+ 
++#ifdef COLMAP_MIGRAPHX_ENABLED
++TEST(FeatureMatchingOptions, MigraphXRequiresONNXMatcherWithoutGpuKernels) {
++#ifndef COLMAP_GPU_ENABLED
++  FeatureMatchingOptions options(FeatureMatcherType::ALIKED_LIGHTGLUE);
++  options.use_gpu = true;
++  EXPECT_TRUE(options.Check());
++
++  options.type = FeatureMatcherType::SIFT_BRUTEFORCE;
++  EXPECT_FALSE(options.Check());
++#endif
++}
++#endif
++
+ }  // namespace
+ }  // namespace colmap
+diff --git a/src/colmap/feature/onnx_utils.cc b/src/colmap/feature/onnx_utils.cc
+index a920bceb..8ee0d7ee 100644
+--- a/src/colmap/feature/onnx_utils.cc
++++ b/src/colmap/feature/onnx_utils.cc
+@@ -7,9 +7,14 @@
+ #include "colmap/util/threading.h"
+ 
+ #include <iostream>
++#include <limits>
+ #include <mutex>
+ #include <sstream>
+ 
++#ifdef __linux__
++#include <dlfcn.h>
++#endif
++
+ #ifdef _WIN32
+ #include <Windows.h>
+ #endif
+@@ -24,6 +29,23 @@ namespace colmap {
+ namespace {
+ constexpr char kDisableCpuEpFallback[] = "session.disable_cpu_ep_fallback";
+ 
++void RetainMIGraphXProviderLibraries() {
++#ifdef __linux__
++  // ONNX Runtime 1.27.1 unloads the MIGraphX provider before its registered
++  // process-exit callbacks run, which causes a segfault after successful
++  // inference. Keep both provider DSOs mapped until process termination.
++  static void* migraphx_provider = dlopen(
++      "libonnxruntime_providers_migraphx.so", RTLD_NOW | RTLD_NODELETE);
++  static void* shared_provider = dlopen(
++      "libonnxruntime_providers_shared.so", RTLD_NOW | RTLD_NODELETE);
++  THROW_CHECK(migraphx_provider != nullptr)
++      << "Failed to retain MIGraphX provider library: " << dlerror();
++  THROW_CHECK(shared_provider != nullptr)
++      << "Failed to retain ONNX Runtime shared provider library: "
++      << dlerror();
++#endif
++}
++
+ [[noreturn]] void RethrowONNXException() {
+   try {
+     std::rethrow_exception(std::current_exception());
+@@ -49,6 +71,8 @@ ONNXExecutionProvider SelectONNXExecutionProvider(bool use_gpu) {
+   }
+ #ifdef COLMAP_CUDA_ENABLED
+   return ONNXExecutionProvider::CUDA;
++#elif defined(COLMAP_MIGRAPHX_ENABLED)
++  return ONNXExecutionProvider::MIGRAPHX;
+ #elif defined(COLMAP_COREML_ENABLED)
+   return ONNXExecutionProvider::COREML;
+ #else
+@@ -138,8 +162,9 @@ void ONNXModel::InitializeSession(const std::string& model_path,
+   ConfigureSessionOptions(num_threads);
+   execution_provider_ = SelectONNXExecutionProvider(use_gpu);
+ 
+-  if (is_capability_probe &&
+-      execution_provider_ != ONNXExecutionProvider::CPU) {
++  if (execution_provider_ == ONNXExecutionProvider::MIGRAPHX ||
++      (is_capability_probe &&
++       execution_provider_ != ONNXExecutionProvider::CPU)) {
+     // Fail if any node would fall back to CPU.
+     session_options_.AddConfigEntry(kDisableCpuEpFallback, "1");
+   }
+@@ -157,6 +182,21 @@ void ONNXModel::InitializeSession(const std::string& model_path,
+   }
+ #endif
+ 
++#ifdef COLMAP_MIGRAPHX_ENABLED
++  if (execution_provider_ == ONNXExecutionProvider::MIGRAPHX) {
++    const std::vector<int> gpu_indices = CSVToVector<int>(gpu_index);
++    THROW_CHECK_EQ(gpu_indices.size(), 1)
++        << "MIGraphX ONNX models can only run on one GPU";
++    OrtMIGraphXProviderOptions migraphx_options{};
++    migraphx_options.device_id = gpu_indices[0] >= 0 ? gpu_indices[0] : 0;
++    migraphx_options.migraphx_mem_limit = std::numeric_limits<size_t>::max();
++    session_options_.AppendExecutionProvider_MIGraphX(migraphx_options);
++    RetainMIGraphXProviderLibraries();
++    VLOG(1) << "Enabling MIGraphX execution provider on GPU "
++            << migraphx_options.device_id;
++  }
++#endif
++
+   // On Apple platforms there is no CUDA, so map use_gpu onto CoreML, which
+   // offloads supported subgraphs to the GPU/Apple Neural Engine (unsupported
+   // nodes automatically fall back to the CPU). Selected automatically whenever
+diff --git a/src/colmap/feature/onnx_utils.h b/src/colmap/feature/onnx_utils.h
+index 5717fb94..f2b67ece 100644
+--- a/src/colmap/feature/onnx_utils.h
++++ b/src/colmap/feature/onnx_utils.h
+@@ -15,6 +15,7 @@ namespace colmap {
+ enum class ONNXExecutionProvider {
+   CPU,
+   CUDA,
++  MIGRAPHX,
+   COREML,
+ };
+ 
+diff --git a/src/colmap/feature/onnx_utils_test.cc b/src/colmap/feature/onnx_utils_test.cc
+index 3f151ca7..5862d098 100644
+--- a/src/colmap/feature/onnx_utils_test.cc
++++ b/src/colmap/feature/onnx_utils_test.cc
+@@ -75,6 +75,9 @@ TEST(ONNXExecutionProviderTest, Selection) {
+ #ifdef COLMAP_CUDA_ENABLED
+   EXPECT_EQ(SelectONNXExecutionProvider(/*use_gpu=*/true),
+             ONNXExecutionProvider::CUDA);
++#elif defined(COLMAP_MIGRAPHX_ENABLED)
++  EXPECT_EQ(SelectONNXExecutionProvider(/*use_gpu=*/true),
++            ONNXExecutionProvider::MIGRAPHX);
+ #elif defined(COLMAP_COREML_ENABLED)
+   EXPECT_EQ(SelectONNXExecutionProvider(/*use_gpu=*/true),
+             ONNXExecutionProvider::COREML);

@@ -199,4 +199,116 @@ class ScanPointCloudAccumulatorTest {
         assertEquals(5.0f, acc.pointCoords[4], 1e-4f)
         assertEquals(6.0f, acc.pointCoords[5], 1e-4f)
     }
+
+    @Test
+    fun testSnapshot() {
+        val original = ScanPointCloudAccumulator(maxPoints = 100, voxelSizeM = 0.05f)
+        original.addTrajectoryPoint(0f, 0f, 0f)
+        original.addTrajectoryPoint(0.2f, 0f, 0f)
+        original.addPoint(1f, 2f, 3f)
+        original.addPoint(4f, 5f, 6f)
+
+        val snap = original.snapshot()
+        assertEquals(original.pointCount, snap.pointCount)
+        assertEquals(original.trajectoryCount, snap.trajectoryCount)
+        assertEquals(1f, snap.pointCoords[0], 1e-4f)
+        assertEquals(2f, snap.pointCoords[1], 1e-4f)
+        assertEquals(3f, snap.pointCoords[2], 1e-4f)
+        assertEquals(4f, snap.pointCoords[3], 1e-4f)
+        assertEquals(5f, snap.pointCoords[4], 1e-4f)
+        assertEquals(6f, snap.pointCoords[5], 1e-4f)
+
+        // Adding more points to original does not affect the snapshot
+        original.addPoint(7f, 8f, 9f)
+        assertEquals(3, original.pointCount)
+        assertEquals(2, snap.pointCount)
+    }
+
+    @Test
+    fun testBinaryPlyRgbColorRoundTrip() {
+        val acc1 = ScanPointCloudAccumulator(maxPoints = 100)
+        acc1.addPoint(1.0f, 2.0f, 3.0f, r = 255, g = 128, b = 64)
+        acc1.addPoint(4.0f, 5.0f, 6.0f, r = 10, g = 20, b = 30)
+        assertEquals(2, acc1.pointCount)
+
+        val out = ByteArrayOutputStream()
+        acc1.writeBinaryPly(out)
+
+        val acc2 = ScanPointCloudAccumulator(maxPoints = 100)
+        val readCount = acc2.readBinaryPly(ByteArrayInputStream(out.toByteArray()))
+        assertEquals(2, readCount)
+        assertEquals(2, acc2.pointCount)
+
+        val colors = acc2.getPointColorsRgbFloat()
+        assertEquals(6, colors.size)
+        // First point: 255/255 = 1.0, 128/255 = ~0.5019, 64/255 = ~0.2509
+        assertEquals(1.0f, colors[0], 1e-2f)
+        assertEquals(128f / 255f, colors[1], 1e-2f)
+        assertEquals(64f / 255f, colors[2], 1e-2f)
+        // Second point
+        assertEquals(10f / 255f, colors[3], 1e-2f)
+        assertEquals(20f / 255f, colors[4], 1e-2f)
+        assertEquals(30f / 255f, colors[5], 1e-2f)
+    }
+
+    @Test
+    fun testBinaryPlyChunkIdRoundTrip() {
+        val acc1 = ScanPointCloudAccumulator(maxPoints = 100)
+        acc1.addPoint(1.0f, 2.0f, 3.0f, r = 255, g = 0, b = 0, chunkId = 0)
+        acc1.addPoint(4.0f, 5.0f, 6.0f, r = 0, g = 255, b = 0, chunkId = 1)
+        acc1.addPoint(7.0f, 8.0f, 9.0f, r = 0, g = 0, b = 255, chunkId = 2)
+        assertEquals(3, acc1.pointCount)
+
+        val out = ByteArrayOutputStream()
+        acc1.writeBinaryPly(out)
+
+        val acc2 = ScanPointCloudAccumulator(maxPoints = 100)
+        val readCount = acc2.readBinaryPly(ByteArrayInputStream(out.toByteArray()))
+        assertEquals(3, readCount)
+        assertEquals(0, acc2.pointChunkIds[0].toInt())
+        assertEquals(1, acc2.pointChunkIds[1].toInt())
+        assertEquals(2, acc2.pointChunkIds[2].toInt())
+    }
+
+    @Test
+    fun testInPlaceColorUpdateOnGreyVoxel() {
+        val acc = ScanPointCloudAccumulator(maxPoints = 100, voxelSizeM = 0.05f)
+        // First sample without image -> neutral grey 180
+        assertTrue(acc.addPoint(1.0f, 2.0f, 3.0f, r = 180, g = 180, b = 180))
+        assertFalse(acc.hasRgbColors)
+
+        // Duplicate point within same voxel with real color (e.g. 240, 50, 80)
+        assertFalse(acc.addPoint(1.01f, 2.01f, 3.01f, r = 240, g = 50, b = 80))
+        // Voxel point count remains 1, but color should be updated in place!
+        assertEquals(1, acc.pointCount)
+        assertTrue(acc.hasRgbColors)
+        val colors = acc.getPointColorsRgbFloat()
+        assertEquals(240f / 255f, colors[0], 1e-2f)
+        assertEquals(50f / 255f, colors[1], 1e-2f)
+        assertEquals(80f / 255f, colors[2], 1e-2f)
+    }
+
+    @Test
+    fun testGetChunkPointIndices() {
+        val acc = ScanPointCloudAccumulator(maxPoints = 100, voxelSizeM = 0.05f)
+        acc.addPoint(0f, 0f, 0f, chunkId = 0)
+        acc.addPoint(1f, 0f, 0f, chunkId = 1)
+        acc.addPoint(2f, 0f, 0f, chunkId = 0)
+        acc.addPoint(3f, 0f, 0f, chunkId = 1)
+        acc.addPoint(4f, 0f, 0f, chunkId = 2)
+
+        val chunk0 = acc.getChunkPointIndices(0)
+        val chunk1 = acc.getChunkPointIndices(1)
+        val chunk2 = acc.getChunkPointIndices(2)
+
+        assertEquals(2, chunk0.size)
+        assertEquals(0, chunk0[0]); assertEquals(2, chunk0[1])
+
+        assertEquals(2, chunk1.size)
+        assertEquals(1, chunk1[0]); assertEquals(3, chunk1[1])
+
+        assertEquals(1, chunk2.size)
+        assertEquals(4, chunk2[0])
+    }
 }
+

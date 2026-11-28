@@ -31,8 +31,75 @@ def _rotation(q: np.ndarray) -> np.ndarray:
                      (2 * (x*z - y*w), 2 * (y*z + x*w), 1 - 2 * (x*x + y*y))), dtype=np.float32)
 
 
+def _load_exposure_metadata(workspace: Path) -> dict[str, float]:
+    """Load per-image relative exposure scale factors.
+
+    Checks exposure_metadata.json and transforms.json in workspace and parent paths.
+    Returns a dict mapping image filename (e.g. 'frame_00000.jpg') to its relative
+    exposure ratio E_i / E_ref, where E_i = (shutter_s * iso) and E_ref is the median
+    exposure across the dataset.
+    """
+    candidates = [
+        workspace / "exposure_metadata.json",
+        workspace / "transforms.json",
+        workspace / "00_ingestion" / "exposure_metadata.json",
+        workspace / "00_ingestion" / "transforms.json",
+    ]
+    if workspace.parent != workspace:
+        candidates.extend([
+            workspace.parent / "exposure_metadata.json",
+            workspace.parent / "transforms.json",
+        ])
+
+    raw_exposures: dict[str, float] = {}
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+            frames = data.get("frames", [])
+            for frame in frames:
+                if not isinstance(frame, dict):
+                    continue
+                file_path = frame.get("file_path", "")
+                name = Path(file_path).name
+                if not name:
+                    continue
+                val = frame.get("exposure_value")
+                if val is not None and float(val) > 0:
+                    raw_exposures[name] = float(val)
+                    continue
+                exp_ns = frame.get("exposure_time_ns")
+                iso = frame.get("iso")
+                if exp_ns is not None and iso is not None and float(exp_ns) > 0 and float(iso) > 0:
+                    raw_exposures[name] = (float(exp_ns) / 1e9) * float(iso)
+                    continue
+                exp_s = frame.get("exposure_time_s")
+                if exp_s is not None and iso is not None and float(exp_s) > 0 and float(iso) > 0:
+                    raw_exposures[name] = float(exp_s) * float(iso)
+                    continue
+            if raw_exposures:
+                break
+        except (OSError, ValueError, TypeError):
+            continue
+
+    if not raw_exposures:
+        return {}
+
+    values = np.array(list(raw_exposures.values()), dtype=np.float64)
+    valid_values = values[np.isfinite(values) & (values > 0)]
+    if len(valid_values) == 0:
+        return {}
+    median_val = float(np.median(valid_values))
+    if median_val <= 0:
+        return {}
+
+    return {name: float(ev / median_val) for name, ev in raw_exposures.items()}
+
+
 def load_cameras(workspace: str | Path, resolution: int = 1,
-                 sparse_dir: str | Path | None = None) -> list[dict]:
+                 sparse_dir: str | Path | None = None,
+                 normalize_exposure: bool = True) -> list[dict]:
     """Read COLMAP text cameras into gsplat-ready camera dictionaries.
 
     ``viewmat`` is a world-to-camera transform and ``K`` is scaled together
@@ -66,6 +133,7 @@ def load_cameras(workspace: str | Path, resolution: int = 1,
         intrinsics[camera_id] = width, height, fx, fy, cx, cy
     result = []
     lines = images_file.read_text(encoding="utf-8").splitlines()
+    exposure_ratios = _load_exposure_metadata(workspace) if normalize_exposure else {}
     index = 0
     while index < len(lines):
         if not lines[index] or lines[index].startswith("#"):
@@ -90,8 +158,12 @@ def load_cameras(workspace: str | Path, resolution: int = 1,
         viewmat = np.eye(4, dtype=np.float32)
         viewmat[:3, :3] = _rotation(np.asarray(item[1:5], dtype=np.float64))
         viewmat[:3, 3] = np.asarray(item[5:8], dtype=np.float32)
-        result.append({"image_path": image_path, "width": new_width, "height": new_height,
-                       "K": K, "viewmat": viewmat})
+        ratio = float(np.clip(exposure_ratios.get(image_name, 1.0), 0.05, 20.0))
+        result.append({"image_path": image_path, "image_name": image_name,
+                       "width": new_width, "height": new_height,
+                       "K": K, "viewmat": viewmat,
+                       "exposure_ratio": ratio,
+                       "normalize_exposure": normalize_exposure})
     if not result:
         raise ValueError("COLMAP reconstruction has no registered images")
     return result
@@ -114,6 +186,87 @@ def restore_source_frame_cameras(workspace: str | Path, cameras: list[dict]) -> 
     return cameras
 
 
+def add_validated_recovery_cameras(
+    workspace: str | Path, cameras: list[dict], resolution: int = 1,
+) -> list[dict]:
+    """Apply validated recovered poses and include eligible source images."""
+    workspace = Path(workspace)
+    depth_root = workspace / "depth"
+    alignment_path = depth_root / "depth_alignment.json"
+    rejected_pose_names = set()
+    if alignment_path.is_file():
+        alignment = json.loads(alignment_path.read_text(encoding="utf-8"))
+        rejected = alignment.get("depth_rejected", [])
+        if not isinstance(rejected, list) or any(not isinstance(name, str) for name in rejected):
+            raise ValueError(f"Invalid depth_rejected list in {alignment_path}")
+        rejected_pose_names.update(Path(name).name for name in rejected)
+
+    active_path = depth_root / "frame_recovery_active.json"
+    if not active_path.is_file():
+        return [camera for camera in cameras if camera["image_path"].name not in rejected_pose_names]
+    try:
+        active = json.loads(active_path.read_text(encoding="utf-8"))
+        manifest_path = (depth_root / active["manifest"]).resolve()
+        if not manifest_path.is_relative_to(depth_root.resolve()):
+            return [camera for camera in cameras if camera["image_path"].name not in rejected_pose_names]
+        report = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if report.get("complete") is not True:
+            return [camera for camera in cameras if camera["image_path"].name not in rejected_pose_names]
+    except (OSError, ValueError, KeyError, TypeError):
+        return [camera for camera in cameras if camera["image_path"].name not in rejected_pose_names]
+
+    by_name = {camera["image_path"].name: camera for camera in cameras}
+    exposure_ratios = _load_exposure_metadata(workspace)
+    for row in report.get("frames", []):
+        name = Path(row["image_name"]).name
+        if (row.get("original_status") == "depth_rejected"
+                and not row.get("pose_valid")):
+            rejected_pose_names.add(name)
+        if not (row.get("pose_valid") and row.get("color_training_eligible")):
+            continue
+        sidecar = (depth_root / row["recovered_data"]).resolve()
+        if not sidecar.is_relative_to(depth_root.resolve()) or not sidecar.is_file():
+            continue
+        with np.load(sidecar, allow_pickle=False) as data:
+            name = str(data["image_name"].item())
+            c2w = np.asarray(data["camera_to_world_cv"], dtype=np.float64)
+            K = np.asarray(data["intrinsics"], dtype=np.float64)
+            depth_valid = bool(row.get("depth_valid"))
+        image_path = workspace / "images" / name
+        if not image_path.is_file() or c2w.shape != (4, 4) or K.shape != (3, 3):
+            continue
+        with Image.open(image_path) as image:
+            width, height = image.size
+        new_width, new_height = width // resolution, height // resolution
+        if not new_width or not new_height:
+            raise ValueError(f"resolution {resolution} is too large for recovered frame {name}")
+        sx, sy = new_width / width, new_height / height
+        camera = by_name.get(name)
+        if camera is None:
+            exposure_ratio = float(np.clip(exposure_ratios.get(name, 1.0), 0.05, 20.0))
+            camera = {
+                "image_path": image_path,
+                "image_name": name,
+                "width": new_width,
+                "height": new_height,
+                "exposure_ratio": exposure_ratio,
+                "normalize_exposure": True,
+            }
+            cameras.append(camera)
+            by_name[name] = camera
+        camera["viewmat"] = np.linalg.inv(c2w).astype(np.float32)
+        camera["K"] = np.asarray(((K[0, 0] * sx, 0, K[0, 2] * sx),
+                                  (0, K[1, 1] * sy, K[1, 2] * sy),
+                                  (0, 0, 1)), dtype=np.float32)
+        camera["recovered_frame"] = True
+        camera["depth_supervision_available"] = depth_valid
+        camera["normal_supervision_available"] = False
+        camera["depth_map_path"] = sidecar if depth_valid else None
+        camera["normal_map_path"] = None
+
+    return [camera for camera in cameras if camera["image_path"].name not in rejected_pose_names]
+
+
 def _training_inputs(workspace: Path, cameras: list[dict], use_depth_cloud: bool,
                      depth_supervision: bool, normal_supervision: bool) -> Path:
     """Validate scan-local stage 01/02 inputs without changing upstream files."""
@@ -127,7 +280,12 @@ def _training_inputs(workspace: Path, cameras: list[dict], use_depth_cloud: bool
     for folder, enabled in (("depth_maps", depth_supervision), ("normal_maps", normal_supervision)):
         if enabled:
             for camera in cameras:
-                path = workspace / "depth" / folder / f"{camera['image_path'].stem}.npy"
+                availability_key = "depth_supervision_available" if folder == "depth_maps" else "normal_supervision_available"
+                if camera.get(availability_key) is False:
+                    continue
+                path = camera.get("depth_map_path" if folder == "depth_maps" else "normal_map_path")
+                if path is None:
+                    path = workspace / "depth" / folder / f"{camera['image_path'].stem}.npy"
                 if not path.is_file():
                     raise FileNotFoundError(f"Requested supervision map missing: {path}")
     return cloud
@@ -175,7 +333,18 @@ def _image_tensor(camera: dict, device: torch.device) -> torch.Tensor:
     if "rgb" not in camera:
         with Image.open(camera["image_path"]) as image:
             image = image.convert("RGB").resize((camera["width"], camera["height"]), Image.Resampling.LANCZOS)
-            camera["rgb"] = torch.from_numpy(np.asarray(image).copy())
+            arr = np.asarray(image).astype(np.float32) / 255.0
+            ratio = camera.get("exposure_ratio", 1.0)
+            if camera.get("normalize_exposure", True) and abs(ratio - 1.0) > 1e-3:
+                # Radiometric linear scaling:
+                # In linear radiance space, pixel irradiance is proportional to exposure (shutter * ISO).
+                # Normalizing by dividing linear radiance by relative exposure ratio preserves
+                # consistent real-world surface colors across views with different exposures.
+                gamma = 2.2
+                linear = np.power(arr, gamma)
+                linear_norm = linear / ratio
+                arr = np.clip(np.power(np.maximum(linear_norm, 0.0), 1.0 / gamma), 0.0, 1.0)
+            camera["rgb"] = torch.from_numpy(np.round(arr * 255.0).astype(np.uint8))
     if device.type == "cuda" and not camera["rgb"].is_pinned():
         camera["rgb"] = _pin_for_transfer(camera["rgb"])
     return camera["rgb"].to(device=device, dtype=torch.float32,
@@ -204,15 +373,24 @@ def _map_tensor(root: Path, camera: dict, channels: int, device: torch.device,
     if cache is None:
         cache = camera.setdefault("_maps", {"values": OrderedDict(), "bytes": 0})
     maps = cache["values"]
-    key = root, camera["image_path"], camera["height"], camera["width"], channels, normal_model
+    map_kind = "depth" if channels == 1 else "normal"
+    availability_key = f"{map_kind}_supervision_available"
+    override_key = f"{map_kind}_map_path"
+    override_path = camera.get(override_key)
+    key = (root, camera["image_path"], str(override_path), camera["height"],
+           camera["width"], channels, normal_model)
     if key in maps:
         value = maps[key]
         maps.move_to_end(key)
     else:
-        path = root / f"{camera['image_path'].stem}.npy"
+        path = Path(override_path) if override_path is not None else root / f"{camera['image_path'].stem}.npy"
         value = None
-        if path.is_file():
-            data = np.load(path, allow_pickle=False)
+        if camera.get(availability_key) is not False and path.is_file():
+            if path.suffix == ".npz":
+                with np.load(path, allow_pickle=False) as archive:
+                    data = np.asarray(archive["depth"], dtype=np.float32)
+            else:
+                data = np.load(path, allow_pickle=False)
             expected_shape = "(H, W)" if channels == 1 else f"(H, W, {channels})"
             if (data.ndim != (2 if channels == 1 else 3)
                     or (channels != 1 and data.shape[-1] != channels)
@@ -492,7 +670,13 @@ def train(args: argparse.Namespace) -> Path:
     if geometry_until < 1:
         raise ValueError("--geometry-until must be positive")
     workspace, model_dir = Path(args.source).resolve(), Path(args.model).resolve()
-    cameras = restore_source_frame_cameras(workspace, load_cameras(workspace, args.resolution))
+    cameras = add_validated_recovery_cameras(
+        workspace,
+        load_cameras(workspace, args.resolution,
+                     normalize_exposure=getattr(args, "normalize_exposure", True)),
+        resolution=args.resolution,
+    )
+    cameras = restore_source_frame_cameras(workspace, cameras)
     cloud = _training_inputs(workspace, cameras, not getattr(args, "no_depth_cloud", False),
                              args.depth_supervision, args.normal_supervision)
     try:
@@ -581,7 +765,13 @@ def _write_model(model_dir: Path, splats, degree: int, resolution: int) -> Path:
 
 def _self_check(args: argparse.Namespace) -> None:
     workspace = Path(args.source).resolve()
-    cameras = restore_source_frame_cameras(workspace, load_cameras(workspace, args.resolution))
+    cameras = add_validated_recovery_cameras(
+        workspace,
+        load_cameras(workspace, args.resolution,
+                     normalize_exposure=getattr(args, "normalize_exposure", True)),
+        resolution=args.resolution,
+    )
+    cameras = restore_source_frame_cameras(workspace, cameras)
     cloud = _training_inputs(workspace, cameras, not args.no_depth_cloud,
                              args.depth_supervision, args.normal_supervision)
     xyz, _ = _load_points(cloud, args.max_points, args.seed)
@@ -617,6 +807,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--target-cache-mb", type=int, default=8192, help="CPU depth/normal cache ceiling (0 disables caching)")
     parser.add_argument("--eager-loss", action="store_true", help="disable loss fusion for debugging and comparison")
+    parser.add_argument("--normalize-exposure", action=argparse.BooleanOptionalAction, default=True,
+                        help="normalize per-frame exposure to median scene illumination (default: True)")
     parser.add_argument("--sor-floater-removal", action=argparse.BooleanOptionalAction, default=True,
                         help="remove floaters detached from significant clusters at the end of training (default: True)")
     parser.add_argument("--sor-min-cluster-size", type=int, default=500,

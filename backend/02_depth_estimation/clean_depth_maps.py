@@ -189,9 +189,10 @@ def clean_grazing_angles(
 
     if precomputed_ray_dir is not None and precomputed_ray_dir.shape[:2] == (h, w):
         ray_dir = precomputed_ray_dir
-    else:
-        fx, fy = float(intrinsics.fl_x), float(intrinsics.fl_y)
-        cx, cy = float(intrinsics.cx), float(intrinsics.cy)
+        sx = w / float(intrinsics.w) if intrinsics.w > 0 else 1.0
+        sy = h / float(intrinsics.h) if intrinsics.h > 0 else 1.0
+        fx, fy = float(intrinsics.fl_x) * sx, float(intrinsics.fl_y) * sy
+        cx, cy = float(intrinsics.cx) * sx, float(intrinsics.cy) * sy
         v_grid, u_grid = np.mgrid[0:h, 0:w].astype(np.float32)
         x_cam = (u_grid - cx) / fx
         y_cam = -(v_grid - cy) / fy
@@ -256,8 +257,10 @@ def clean_all_depth_maps(
     # 2. Saturation masking, Sobel gradients, Grazing angles & Discontinuity severing
     if len(cleaned) > 0:
         h, w = cleaned[0].shape[:2]
-        fx, fy = float(intrinsics.fl_x), float(intrinsics.fl_y)
-        cx, cy = float(intrinsics.cx), float(intrinsics.cy)
+        sx = w / float(intrinsics.w) if intrinsics.w > 0 else 1.0
+        sy = h / float(intrinsics.h) if intrinsics.h > 0 else 1.0
+        fx, fy = float(intrinsics.fl_x) * sx, float(intrinsics.fl_y) * sy
+        cx, cy = float(intrinsics.cx) * sx, float(intrinsics.cy) * sy
         v_grid, u_grid = np.mgrid[0:h, 0:w].astype(np.float32)
         x_cam = (u_grid - cx) / fx
         y_cam = -(v_grid - cy) / fy
@@ -345,8 +348,10 @@ def gpu_multiview_depth_refine_and_carve(
     c2w_t = torch.from_numpy(c2w_mats).to(device=dev, dtype=torch.float32)  # (N, 4, 4)
     w2c_t = torch.linalg.inv(c2w_t)                                         # (N, 4, 4)
 
-    fx, fy = float(intrinsics.fl_x), float(intrinsics.fl_y)
-    cx, cy = float(intrinsics.cx), float(intrinsics.cy)
+    sx = w / float(intrinsics.w) if intrinsics.w > 0 else 1.0
+    sy = h / float(intrinsics.h) if intrinsics.h > 0 else 1.0
+    fx, fy = float(intrinsics.fl_x) * sx, float(intrinsics.fl_y) * sy
+    cx, cy = float(intrinsics.cx) * sx, float(intrinsics.cy) * sy
 
     v_grid, u_grid = torch.meshgrid(
         torch.arange(h, device=dev, dtype=torch.float32),
@@ -491,7 +496,7 @@ def gpu_multiview_depth_refine_and_carve(
             cleaned_maps.append(d_cur.cpu().numpy())
 
             # Periodic VRAM hygiene
-            if (i + 1) % 100 == 0 and torch.cuda.is_available():
+            if (i + 1) % 100 == 0 and dev.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
     stats = {

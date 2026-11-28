@@ -66,6 +66,8 @@ backend/scenes/**/*.png
 backend/scenes/**/*.jpg
 backend/scenes/**/cache/
 backend/.pytest_cache/
+backend/scene_3_scans/
+
 
 # Vendored Depth Anything 3 repo — skip its own git/assets/docs bulk
 backend/third_party/depth_anything_3/.git/

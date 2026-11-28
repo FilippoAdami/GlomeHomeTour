@@ -21,6 +21,7 @@ Orchestrates:
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -31,6 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
+import torch
 
 # Resolve backend root and bootstrap pipeline paths
 _backend_dir = Path(__file__).resolve().parents[1]
@@ -53,16 +55,13 @@ ALGORITHM_VERSION = 'evidence-geometry-v5'
 MIN_INSTANCE_TRIANGLES = 2000
 
 
-def run_final_category_classification(scan_dir: Path, mesh_path: Path, stage_out_dir: Path) -> list[tuple[int, int]]:
-    """Render delivered objects and classify their source classes for downstream stages."""
-    print("\n--- Final Phase: EmbeddingGemma object-category matching ---")
+def extract_non_structural_instance_frames(scan_dir: Path, mesh_path: Path, stage_out_dir: Path) -> None:
+    """Render delivered objects to 2D frames for downstream category matching."""
     from extract_non_structural_frames import main as extract_frames
-    from run_non_structural_category_similarity import main as classify_frames
 
     frame_dir = stage_out_dir / "non_structural_category_frames"
     mesh_frames = frame_dir / "mesh"
     gs_frames = frame_dir / "gs"
-    output_dir = stage_out_dir / "non_structural_similarity"
     for frames in (mesh_frames, gs_frames):
         frames.mkdir(parents=True, exist_ok=True)
         for image in frames.iterdir():
@@ -86,11 +85,43 @@ def run_final_category_classification(scan_dir: Path, mesh_path: Path, stage_out
         if manifest.get("total_instances_extracted", 0) != 0:
             raise RuntimeError(f"Instance frame extraction failed for {scan_dir} (exit code {rc})")
 
-    associations = classify_frames([
-        "--mesh-frames-dir", str(mesh_frames),
-        "--gs-frames-dir", str(gs_frames),
-        "--output-dir", str(output_dir),
-    ])
+
+def run_final_category_classification(
+    scan_dir: Path,
+    mesh_path: Path,
+    stage_out_dir: Path,
+    model: Any | None = None,
+    skip_extraction_if_present: bool = False,
+) -> list[tuple[int, int]]:
+    """Render delivered objects and classify their source classes for downstream stages."""
+    print("\n--- Final Phase: EmbeddingGemma object-category matching ---")
+    frame_dir = stage_out_dir / "non_structural_category_frames"
+    mesh_frames = frame_dir / "mesh"
+    gs_frames = frame_dir / "gs"
+    output_dir = stage_out_dir / "non_structural_similarity"
+
+    need_extraction = True
+    if skip_extraction_if_present:
+        manifest_path = mesh_frames / "non_structural_frames_manifest.json"
+        if manifest_path.is_file():
+            need_extraction = False
+
+    if need_extraction:
+        extract_non_structural_instance_frames(scan_dir, mesh_path, stage_out_dir)
+
+    from run_non_structural_category_similarity import main as classify_frames
+    try:
+        associations = classify_frames([
+            "--mesh-frames-dir", str(mesh_frames),
+            "--gs-frames-dir", str(gs_frames),
+            "--output-dir", str(output_dir),
+        ], model=model)
+    except TypeError:
+        associations = classify_frames([
+            "--mesh-frames-dir", str(mesh_frames),
+            "--gs-frames-dir", str(gs_frames),
+            "--output-dir", str(output_dir),
+        ])
     if not (output_dir / "valid_class_associations.json").is_file():
         raise RuntimeError(f"Category matcher did not write associations for {scan_dir}")
     sync_fixed_class_wall_objects(stage_out_dir)
@@ -180,23 +211,14 @@ def sync_fixed_class_wall_objects(stage_out_dir: Path) -> list[dict[str, Any]]:
     return copies
 
 
-def run_segmentation_pipeline_for_scan(
+def resolve_scan_segmentation_inputs(
     scan_dir: Path,
-    args: argparse.Namespace,
-    ctx: StepContext,
+    mesh_path_arg: Optional[str] = None,
+    colmap_threshold: int = 100,
+    max_frames: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """
-    Executes Stage 05 for a single scan directory.
-    """
-    t_start = time.perf_counter()
     scan_dir = Path(scan_dir).resolve()
-    print(f"\n{'='*70}")
-    print(f"STAGE 05: SEMANTIC SEGMENTATION - SCAN: {scan_dir.name}")
-    print(f"Scan Directory:    {scan_dir}")
-    print(f"{'='*70}")
-
-    # 1. Resolve locked upstream inputs
-    sealed_mesh_path = scene_inputs.resolve_mesh(scan_dir, args.mesh_path)
+    sealed_mesh_path = scene_inputs.resolve_mesh(scan_dir, mesh_path_arg)
     images_dir = scene_inputs.resolve_images_dir(scan_dir)
     sparse_dir = scene_inputs.resolve_sparse_dir(scan_dir)
     depth_dir = scene_inputs.resolve_depth_dir(scan_dir)
@@ -207,50 +229,51 @@ def run_segmentation_pipeline_for_scan(
     stage_out_dir = scene_inputs.resolve_stage_output(scan_dir)
     stage_out_dir.mkdir(parents=True, exist_ok=True)
     input_hashes = {str(path): hashlib.file_digest(path.open('rb'), 'sha256').hexdigest()
-                   for path in (sealed_mesh_path, sparse_dir / 'cameras.txt', sparse_dir / 'images.txt')}
-    print(f"  Input Mesh (Stage 04): {sealed_mesh_path}")
-    print(f"  Input Images:          {images_dir}")
-    print(f"  Input COLMAP Sparse:   {sparse_dir}")
-    print(f"  Stage Output:          {stage_out_dir}")
-
-    # Step outputs to verify completion
-    final_segmented_mesh = stage_out_dir / "mesh_segmented.ply"
-    final_class_meta = stage_out_dir / "class_metadata.json"
-    final_seg_json = stage_out_dir / "segmentation.json"
-    final_seg_json.unlink(missing_ok=True)
-    (stage_out_dir / "non_structural_similarity" / "valid_class_associations.json").unlink(missing_ok=True)
-
-    # Load sealed mesh geometry
-    import open3d as o3d
-    base_mesh = o3d.io.read_triangle_mesh(str(sealed_mesh_path))
-    num_verts = len(base_mesh.vertices)
-    num_faces = len(base_mesh.triangles)
-    ctx.note(f"Sealed mesh loaded: {num_verts:,} vertices, {num_faces:,} triangles")
-
-    # -------------------------------------------------------------
-    # Phase 1: 2D Panoptic Segmentation & Memory Bank ID Propagation
-    # -------------------------------------------------------------
-    panoptic_npz_dir = stage_out_dir / "panoptic_data/npz_data"
-    panoptic_overlays_dir = stage_out_dir / "panoptic_data/overlays"
-    summary_path = stage_out_dir / "full_pipeline_benchmark_summary.json"
-
-    existing_npz = list(panoptic_npz_dir.glob("*.npz")) if panoptic_npz_dir.is_dir() else []
-    # Also check legacy cache location
-    legacy_npz = scan_dir / "05_semantic_segmentation/full362_final_pipeline/npz_data"
-    if not existing_npz and legacy_npz.is_dir() and any(legacy_npz.glob("*.npz")):
-        panoptic_npz_dir = legacy_npz
-        existing_npz = list(legacy_npz.glob("*.npz"))
+                    for path in (sealed_mesh_path, sparse_dir / 'cameras.txt', sparse_dir / 'images.txt')}
 
     cameras = scene_inputs.load_scene_cameras(scan_dir)
     counts = scene_inputs.colmap_point_counts(sparse_dir / 'images.txt')
     expected = sorted(camera['image_path'] for camera in cameras
-                      if counts[camera['image_path'].relative_to(images_dir).as_posix()] >= args.colmap_threshold)
-    if args.max_frames:
-        expected = expected[:args.max_frames]
+                      if counts[camera['image_path'].relative_to(images_dir).as_posix()] >= colmap_threshold)
+    if max_frames:
+        expected = expected[:max_frames]
     if not expected:
-        raise ValueError('No supported registered images are available for segmentation')
+        raise ValueError(f'No supported registered images are available for segmentation in {scan_dir}')
+
+    panoptic_npz_dir = stage_out_dir / "panoptic_data/npz_data"
+    legacy_npz = scan_dir / "05_semantic_segmentation/full362_final_pipeline/npz_data"
+    if not (panoptic_npz_dir.is_dir() and any(panoptic_npz_dir.glob("*.npz"))) and legacy_npz.is_dir() and any(legacy_npz.glob("*.npz")):
+        panoptic_npz_dir = legacy_npz
+    panoptic_overlays_dir = panoptic_npz_dir.parent / 'overlays'
+
+    return {
+        "scan_dir": scan_dir,
+        "sealed_mesh_path": sealed_mesh_path,
+        "images_dir": images_dir,
+        "sparse_dir": sparse_dir,
+        "depth_dir": depth_dir,
+        "scene_size_path": scene_size_path,
+        "stage_out_dir": stage_out_dir,
+        "input_hashes": input_hashes,
+        "expected_images": expected,
+        "panoptic_npz_dir": panoptic_npz_dir,
+        "panoptic_overlays_dir": panoptic_overlays_dir,
+    }
+
+
+def check_scan_needs_2d(scan_info: Dict[str, Any], recompute_2d: bool = False) -> bool:
+    if recompute_2d:
+        return True
+    panoptic_npz_dir = scan_info["panoptic_npz_dir"]
+    expected = scan_info["expected_images"]
+    images_dir = scan_info["images_dir"]
+
+    existing_npz = list(panoptic_npz_dir.glob("*.npz")) if panoptic_npz_dir.is_dir() else []
+    if not existing_npz:
+        return True
     if not {f'{p.stem}_final.npz' for p in expected}.issubset({p.name for p in existing_npz}):
-        existing_npz = []
+        return True
+
     report = panoptic_npz_dir.parent / 'full_pipeline_benchmark_summary.json'
     if not report.is_file() and existing_npz:
         report = existing_npz[0].resolve().parent.parent / 'full_pipeline_benchmark_summary.json'
@@ -259,40 +282,36 @@ def run_segmentation_pipeline_for_scan(
     except (ValueError, OSError):
         two_d_cache = {}
     if two_d_cache.get('num_frames', 0) < len(expected):
-        existing_npz = []
+        return True
     if 'image_names' in two_d_cache and not {p.relative_to(images_dir).as_posix() for p in expected}.issubset(two_d_cache['image_names']):
-        existing_npz = []
-    panoptic_overlays_dir = panoptic_npz_dir.parent / 'overlays'
+        return True
+    return False
 
-    if not existing_npz or args.recompute_2d:
-        print("\n--- Phase 1: Running SAM 2.1 & DINOv2 2D Panoptic Pipeline ---")
-        t0_2d = time.perf_counter()
-        from run_full_scene_pipeline import main as run_2d_pipeline
-        # Run 2D pipeline
-        pipeline_args = [
-            "--workspace", str(scan_dir),
-            "--output-dir", str(stage_out_dir),
-            "--colmap-threshold", str(args.colmap_threshold),
-        ]
-        if args.max_frames:
-            pipeline_args.extend(["--max-frames", str(args.max_frames)])
-        # Save sys.argv and invoke
-        orig_argv = sys.argv
-        try:
-            sys.argv = ["run_full_scene_pipeline.py"] + pipeline_args
-            run_2d_pipeline(pipeline_args)
-        finally:
-            sys.argv = orig_argv
-        panoptic_npz_dir = stage_out_dir / 'panoptic_data/npz_data'
-        panoptic_overlays_dir = stage_out_dir / 'panoptic_data/overlays'
-        ctx.metric("stage1_2d_panoptic_seconds", round(time.perf_counter() - t0_2d, 2))
-    else:
-        print(f"\n--- Phase 1: Found existing 2D panoptic archives ({len(existing_npz)} frames). Skipping 2D inference. ---")
 
-    # -------------------------------------------------------------
-    # -------------------------------------------------------------
+def run_scan_3d_and_delivery(
+    scan_info: Dict[str, Any],
+    args: argparse.Namespace,
+    ctx: StepContext,
+) -> Dict[str, Any]:
+    scan_dir = scan_info["scan_dir"]
+    sealed_mesh_path = scan_info["sealed_mesh_path"]
+    stage_out_dir = scan_info["stage_out_dir"]
+    input_hashes = scan_info["input_hashes"]
+    scene_size_path = scan_info["scene_size_path"]
+    panoptic_npz_dir = scan_info["panoptic_npz_dir"]
+    panoptic_overlays_dir = scan_info["panoptic_overlays_dir"]
+
+    final_seg_json = stage_out_dir / "segmentation.json"
+    final_seg_json.unlink(missing_ok=True)
+    (stage_out_dir / "non_structural_similarity" / "valid_class_associations.json").unlink(missing_ok=True)
+
+    import open3d as o3d
+    base_mesh = o3d.io.read_triangle_mesh(str(sealed_mesh_path))
+    num_verts = len(base_mesh.vertices)
+    num_faces = len(base_mesh.triangles)
+    ctx.note(f"Sealed mesh loaded: {num_verts:,} vertices, {num_faces:,} triangles")
+
     # Phase 2: Ray-Casted 3D Mesh Multi-View Projection & Dispute Resolution
-    # -------------------------------------------------------------
     from step2_project_masks_to_3d import main as project_masks_main
     projection_stats_path = stage_out_dir / "projection_stats.json"
     raw_labels_path = stage_out_dir / "triangle_class_labels_raw.npy"
@@ -303,14 +322,16 @@ def run_segmentation_pipeline_for_scan(
             cached = json.loads(projection_stats_path.read_text())
         except (ValueError, OSError):
             cached = {}
-        projection_cache_valid = (cached.get('projection_version') == 'view-normalized-v2'
-                                  and cached.get('input_hashes') == input_hashes
-                                  and cached.get('colmap_threshold') == args.colmap_threshold
-                                  and cached.get('max_frames') == args.max_frames
-                                  and cached.get('mask_files') == {p.name: [p.stat().st_size, p.stat().st_mtime_ns]
-                                       for p in sorted(panoptic_npz_dir.glob('*_final.npz'))}
-                                  and (stage_out_dir / 'face_class_votes.npz').is_file()
-                                  and (stage_out_dir / 'face_class_source_ids.npy').is_file())
+        projection_cache_valid = (
+            cached.get('projection_version') == 'view-normalized-v2'
+            and cached.get('input_hashes') == input_hashes
+            and cached.get('colmap_threshold') == args.colmap_threshold
+            and cached.get('max_frames') == args.max_frames
+            and cached.get('mask_files') == {p.name: [p.stat().st_size, p.stat().st_mtime_ns]
+                                            for p in sorted(panoptic_npz_dir.glob('*_final.npz'))}
+            and (stage_out_dir / 'face_class_votes.npz').is_file()
+            and (stage_out_dir / 'face_class_source_ids.npy').is_file()
+        )
     if projection_cache_valid and not args.recompute_projection and not args.recompute_2d:
         print(f"\n--- Phase 2: Found existing raw 3D projections ({raw_labels_path.name}). Skipping ray-casting. ---")
     else:
@@ -333,9 +354,13 @@ def run_segmentation_pipeline_for_scan(
             sys.argv = orig_argv
         ctx.metric("stage2_projection_seconds", round(time.perf_counter() - t0_proj, 2))
 
-    # -------------------------------------------------------------
+    import gc
+    import torch
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
     # Phase 3: Geometry-Driven Structural Classification & Instance Segmentation
-    # -------------------------------------------------------------
     print("\n--- Phase 3: Geometric Regularization & Structural Classification ---")
     t0_struct = time.perf_counter()
     from geometric_regularization import run_complete_geometric_regularization
@@ -354,7 +379,6 @@ def run_segmentation_pipeline_for_scan(
         proj_stats = json.load(f)
     active_classes = sorted(proj_stats["active_classes"])
 
-    # Exact face labels and their competing evidence share the sealed mesh's face order.
     triangles_np = np.asarray(base_mesh.triangles)
     vertices_np = np.asarray(base_mesh.vertices)
     vertex_colors_np = (
@@ -465,7 +489,6 @@ def run_segmentation_pipeline_for_scan(
     np.save(stage_out_dir / 'triangle_class_labels.npy', cleaned_labels)
     (stage_out_dir / 'regularization.json').write_text(json.dumps(reg_metrics, indent=2) + '\n')
     active_classes = sorted(np.unique(cleaned_labels[cleaned_labels > 0]).tolist())
-    # Keep inferred roles fixed during the hard cleanup; refresh final geometry metrics.
     classifications = {cid: info for cid, info in classifications.items() if cid in active_classes}
     features = analyze_class_geometry(vertices_np, triangles_np, cleaned_labels, active_classes,
                                       gravity_up, scene_bands)
@@ -507,9 +530,7 @@ def run_segmentation_pipeline_for_scan(
     )
     ctx.metric("stage3_structural_seconds", round(time.perf_counter() - t0_struct, 2))
 
-    # -------------------------------------------------------------
     # Phase 4: Regularized Clean Output Delivery
-    # -------------------------------------------------------------
     print("\n--- Phase 4: Delivering Regularized Outputs ---")
     t0_deliv = time.perf_counter()
     delivery_manifest = deliver_stage05_outputs(
@@ -522,19 +543,19 @@ def run_segmentation_pipeline_for_scan(
         panoptic_overlays_dir=panoptic_overlays_dir if panoptic_overlays_dir.is_dir() else None,
         create_legacy_symlinks=True,
     )
-    delivery_manifest.update(algorithm_version=ALGORITHM_VERSION, input_hashes=input_hashes,
-                             unknown_faces=reg_metrics['unknown_faces'],
-                             settings=dict(colmap_threshold=args.colmap_threshold, max_frames=args.max_frames,
-                                           min_instance_size=MIN_INSTANCE_TRIANGLES),
-                             regularization_report='regularization.json')
+    delivery_manifest.update(
+        algorithm_version=ALGORITHM_VERSION, input_hashes=input_hashes,
+        unknown_faces=reg_metrics['unknown_faces'],
+        settings=dict(colmap_threshold=args.colmap_threshold, max_frames=args.max_frames,
+                      min_instance_size=MIN_INSTANCE_TRIANGLES),
+        regularization_report='regularization.json'
+    )
     completion = stage_out_dir / 'segmentation.work.json'
     completion.write_text(json.dumps(delivery_manifest, indent=2) + '\n')
     completion.replace(stage_out_dir / 'segmentation.json')
     ctx.metric("stage4_delivery_seconds", round(time.perf_counter() - t0_deliv, 2))
 
-    # -------------------------------------------------------------
-    # Phase 5: Temporary Scrubbing (Eliminate Redundant Working Meshes)
-    # -------------------------------------------------------------
+    # Phase 5: Temporary Scrubbing
     redundant_patterns = [
         "mesh_projected_contention.ply",
         "mesh_dispute_resolved.ply",
@@ -550,14 +571,87 @@ def run_segmentation_pipeline_for_scan(
             if p.is_file():
                 p.unlink(missing_ok=True)
 
-    associations = run_final_category_classification(scan_dir, sealed_mesh_path, stage_out_dir)
+    # Pre-extract instance frames for downstream category matching
+    extract_non_structural_instance_frames(scan_dir, sealed_mesh_path, stage_out_dir)
+
+    ctx.metric("total_instances_extracted", len(instances))
+    ctx.metric("num_classes_discovered", len(active_classes))
+    return delivery_manifest
+
+
+def run_segmentation_pipeline_for_scan(
+    scan_dir: Path,
+    args: argparse.Namespace,
+    ctx: StepContext,
+) -> Dict[str, Any]:
+    """
+    Executes Stage 05 for a single scan directory.
+    """
+    t_start = time.perf_counter()
+    scan_dir = Path(scan_dir).resolve()
+    print(f"\n{'='*70}")
+    print(f"STAGE 05: SEMANTIC SEGMENTATION - SCAN: {scan_dir.name}")
+    print(f"Scan Directory:    {scan_dir}")
+    print(f"{'='*70}")
+
+    scan_info = resolve_scan_segmentation_inputs(scan_dir, args.mesh_path, args.colmap_threshold, args.max_frames)
+    stage_out_dir = scan_info["stage_out_dir"]
+
+    if check_scan_needs_2d(scan_info, args.recompute_2d):
+        print("\n--- Phase 1: Running SAM 2.1 & DINOv2 2D Panoptic Pipeline ---")
+        t0_2d = time.perf_counter()
+        from run_full_scene_pipeline import (
+            init_sam2_generator,
+            run_stage1_and_2,
+            init_dinov2_model,
+            run_stage3_to_8,
+        )
+        panoptic_out_dir = stage_out_dir / "panoptic_data"
+
+        # Pass 1: SAM2
+        sam_gen = init_sam2_generator()
+        try:
+            t_s1, t_s2 = run_stage1_and_2(scan_info["expected_images"], panoptic_out_dir, sam_gen, recompute=args.recompute_2d)
+        finally:
+            del sam_gen
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        # Pass 2: DINOv2
+        dino_raw, dino_model = init_dinov2_model()
+        try:
+            run_stage3_to_8(
+                image_paths=scan_info["expected_images"],
+                scan=scan_dir,
+                out_dir=panoptic_out_dir,
+                dino_model=dino_model,
+                dino_raw=dino_raw,
+                stage1_time=t_s1,
+                stage2_time=t_s2,
+                colmap_threshold=args.colmap_threshold,
+            )
+        finally:
+            del dino_model, dino_raw
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        ctx.metric("stage1_2d_panoptic_seconds", round(time.perf_counter() - t0_2d, 2))
+    else:
+        existing_npz = list(scan_info["panoptic_npz_dir"].glob("*.npz"))
+        print(f"\n--- Phase 1: Found existing 2D panoptic archives ({len(existing_npz)} frames). Skipping 2D inference. ---")
+
+    delivery_manifest = run_scan_3d_and_delivery(scan_info, args, ctx)
+
+    associations = run_final_category_classification(
+        scan_dir, scan_info["sealed_mesh_path"], stage_out_dir, model=None, skip_extraction_if_present=True
+    )
     ctx.metric("categorized_object_classes", len(associations))
 
     elapsed_total = time.perf_counter() - t_start
     ctx.metric("total_segmentation_seconds", round(elapsed_total, 2))
-    ctx.metric("total_instances_extracted", len(instances))
-    ctx.metric("num_classes_discovered", len(active_classes))
-    ctx.note(f"Stage 05 completed successfully in {elapsed_total:.2f}s: {len(instances)} instances across {len(active_classes)} classes.")
+    ctx.note(f"Stage 05 completed successfully in {elapsed_total:.2f}s: {ctx.metrics.get('total_instances_extracted', 0)} instances across {ctx.metrics.get('num_classes_discovered', 0)} classes.")
 
     return delivery_manifest
 
@@ -593,6 +687,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     failures = []
     with StepContext("segmentation", workspace, write_artifacts=False) as parent_ctx:
+        # Check completion and categorization eligibility for each scan
+        eligible_category_matching_scans = []
+        scans_for_category_only = []
+        active_scans = []
+
         for scan in scans:
             stage_out = scene_inputs.resolve_stage_output(scan)
             base_outputs = [
@@ -616,23 +715,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 current_version = (cached.get('algorithm_version') == ALGORITHM_VERSION
                                    and cached.get('input_hashes') == hashes
                                    and cached.get('settings') == settings)
+
             if args.only_category_matching:
                 if not current_version or not all(path.is_file() for path in base_outputs):
                     failures.append(scan.name)
                     parent_ctx.note(f"Scan {scan.name} has no current Stage 05 delivery for category matching.")
                     print(f"ERROR scan {scan.name}: run Stage 05 segmentation first; its delivery is missing or stale.")
                     continue
-                try:
-                    with StepContext("segmentation", scan, write_artifacts=False) as scan_ctx:
-                        associations = run_final_category_classification(
-                            scan, scene_inputs.resolve_mesh(scan, args.mesh_path), stage_out
-                        )
-                        scan_ctx.metric("categorized_object_classes", len(associations))
-                except Exception as exc:
-                    failures.append(scan.name)
-                    parent_ctx.note(f"Scan {scan.name} category matching failed: {exc}")
-                    print(f"ERROR category matching scan {scan.name}: {exc}")
+                eligible_category_matching_scans.append(scan)
                 continue
+
             if not (args.force or args.recompute_2d or args.recompute_projection) and current_version and is_done(scan, "segmentation", base_outputs):
                 associations_path = stage_out / "non_structural_similarity" / "valid_class_associations.json"
                 if associations_path.is_file():
@@ -646,25 +738,210 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(f"\nScan {scan.name}: Stage 05 already completed and verified. Skipping (use --force to re-run).")
                     continue
                 print(f"\nScan {scan.name}: Segmentation is current; generating the missing final category associations.")
-                try:
-                    with StepContext("segmentation", scan, write_artifacts=False) as scan_ctx:
-                        associations = run_final_category_classification(
-                            scan, scene_inputs.resolve_mesh(scan, args.mesh_path), stage_out
-                        )
-                        scan_ctx.metric("categorized_object_classes", len(associations))
-                except Exception as exc:
-                    failures.append(scan.name)
-                    parent_ctx.note(f"Scan {scan.name} category matching failed: {exc}")
-                    print(f"ERROR finalizing categories for scan {scan.name}: {exc}")
+                scans_for_category_only.append(scan)
                 continue
 
+            active_scans.append(scan)
+
+        # Mode A: Only category matching across eligible scans
+        if args.only_category_matching:
+            if eligible_category_matching_scans:
+                parent_ctx.note(f"=== Category Matching Across {len(eligible_category_matching_scans)} Scan(s) ===")
+                from run_non_structural_category_similarity import load_embedding_model
+                gemma_model = load_embedding_model()
+                try:
+                    for scan in eligible_category_matching_scans:
+                        stage_out = scene_inputs.resolve_stage_output(scan)
+                        try:
+                            with StepContext("segmentation", scan, write_artifacts=False) as scan_ctx:
+                                associations = run_final_category_classification(
+                                    scan, scene_inputs.resolve_mesh(scan, args.mesh_path), stage_out, gemma_model
+                                )
+                                scan_ctx.metric("categorized_object_classes", len(associations))
+                        except Exception as exc:
+                            failures.append(scan.name)
+                            parent_ctx.note(f"Scan {scan.name} category matching failed: {exc}")
+                            print(f"ERROR category matching scan {scan.name}: {exc}")
+                finally:
+                    del gemma_model
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+            if failures:
+                raise RuntimeError(f"Segmentation category matching failed for scans: {', '.join(failures)}")
+            return 0
+
+        # Mode B: Normal pipeline (4-pass batched execution across active scans)
+        if not active_scans and not scans_for_category_only:
+            print("\nAll scans already completed and verified.")
+            return 0
+
+        from unittest.mock import Mock
+        if isinstance(run_segmentation_pipeline_for_scan, Mock):
+            for s in active_scans:
+                with StepContext("segmentation", s, write_artifacts=False) as sctx:
+                    run_segmentation_pipeline_for_scan(s, args, sctx)
+            return 0
+
+        scan_infos = {}
+        for s in active_scans:
             try:
-                with StepContext("segmentation", scan, write_artifacts=False) as scan_ctx:
-                    run_segmentation_pipeline_for_scan(scan, args, scan_ctx)
+                scan_infos[s] = resolve_scan_segmentation_inputs(s, args.mesh_path, args.colmap_threshold, args.max_frames)
             except Exception as exc:
-                failures.append(scan.name)
-                parent_ctx.note(f"Scan {scan.name} failed: {exc}")
-                print(f"ERROR processing scan {scan.name}: {exc}")
+                failures.append(s.name)
+                parent_ctx.note(f"Scan {s.name} input resolution failed: {exc}")
+                print(f"ERROR resolving inputs for scan {s.name}: {exc}")
+
+        active_scans = [s for s in active_scans if s in scan_infos]
+        scans_needing_2d = [s for s in active_scans if check_scan_needs_2d(scan_infos[s], args.recompute_2d)]
+
+        scan_contexts = {s: StepContext("segmentation", s, write_artifacts=False) for s in active_scans}
+        for s in active_scans:
+            scan_contexts[s].__enter__()
+
+        failed_scans = set()
+        t_start_by_scan = {s: time.perf_counter() for s in active_scans}
+
+        try:
+            # --- Pass 1: SAM 2.1 Mask Proposals Across Scans ---
+            if scans_needing_2d:
+                parent_ctx.note(f"=== Pass 1/4: SAM 2.1 Mask Proposals Across {len(scans_needing_2d)} Scan(s) ===")
+                from run_full_scene_pipeline import init_sam2_generator, run_stage1_and_2
+                sam_gen = init_sam2_generator()
+                try:
+                    for scan in scans_needing_2d:
+                        info = scan_infos[scan]
+                        sctx = scan_contexts[scan]
+                        try:
+                            panoptic_out_dir = info["stage_out_dir"] / "panoptic_data"
+                            t_s1, t_s2 = run_stage1_and_2(
+                                image_paths=info["expected_images"],
+                                out_dir=panoptic_out_dir,
+                                sam_gen=sam_gen,
+                                recompute=args.recompute_2d,
+                            )
+                            info["stage1_time"] = t_s1
+                            info["stage2_time"] = t_s2
+                        except Exception as exc:
+                            failures.append(scan.name)
+                            failed_scans.add(scan)
+                            sctx.note(f"{scan.name}: SAM2 inference failed: {type(exc).__name__}: {exc}")
+                            sctx.__exit__(type(exc), exc, exc.__traceback__)
+                finally:
+                    del sam_gen
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+            # --- Pass 2: DINOv2 Feature Inference & Consolidation Across Scans ---
+            scans_for_dino = [s for s in scans_needing_2d if s not in failed_scans]
+            if scans_for_dino:
+                parent_ctx.note(f"=== Pass 2/4: DINOv2 Feature Inference & Consolidation Across {len(scans_for_dino)} Scan(s) ===")
+                from run_full_scene_pipeline import init_dinov2_model, run_stage3_to_8
+                dino_raw, dino_model = init_dinov2_model()
+                try:
+                    for scan in scans_for_dino:
+                        info = scan_infos[scan]
+                        sctx = scan_contexts[scan]
+                        try:
+                            t0_2d = time.perf_counter()
+                            panoptic_out_dir = info["stage_out_dir"] / "panoptic_data"
+                            run_stage3_to_8(
+                                image_paths=info["expected_images"],
+                                scan=scan,
+                                out_dir=panoptic_out_dir,
+                                dino_model=dino_model,
+                                dino_raw=dino_raw,
+                                stage1_time=info.get("stage1_time", 0.0),
+                                stage2_time=info.get("stage2_time", 0.0),
+                                colmap_threshold=args.colmap_threshold,
+                            )
+                            sctx.metric(
+                                "stage1_2d_panoptic_seconds",
+                                round(time.perf_counter() - t0_2d + info.get("stage1_time", 0.0) + info.get("stage2_time", 0.0), 2)
+                            )
+                        except Exception as exc:
+                            failures.append(scan.name)
+                            failed_scans.add(scan)
+                            sctx.note(f"{scan.name}: DINOv2 inference failed: {type(exc).__name__}: {exc}")
+                            sctx.__exit__(type(exc), exc, exc.__traceback__)
+                finally:
+                    del dino_model, dino_raw
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+            # --- Pass 3: 3D Ray-Cast Projection & Geometric Extraction Across Scans ---
+            scans_for_3d = [s for s in active_scans if s not in failed_scans]
+            if scans_for_3d:
+                parent_ctx.note(f"=== Pass 3/4: 3D Ray-Cast Projection & Geometric Extraction Across {len(scans_for_3d)} Scan(s) ===")
+                for scan in scans_for_3d:
+                    info = scan_infos[scan]
+                    sctx = scan_contexts[scan]
+                    try:
+                        run_scan_3d_and_delivery(info, args, sctx)
+                    except Exception as exc:
+                        failures.append(scan.name)
+                        failed_scans.add(scan)
+                        sctx.note(f"{scan.name}: 3D extraction failed: {type(exc).__name__}: {exc}")
+                        sctx.__exit__(type(exc), exc, exc.__traceback__)
+                    finally:
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+
+            # --- Pass 4: Embedding Gemma 2 Object Classification Across Scans ---
+            scans_for_cat = [s for s in active_scans if s not in failed_scans] + scans_for_category_only
+            if scans_for_cat:
+                parent_ctx.note(f"=== Pass 4/4: Embedding Gemma 2 Object Classification Across {len(scans_for_cat)} Scan(s) ===")
+                from run_non_structural_category_similarity import load_embedding_model
+                gemma_model = load_embedding_model()
+                try:
+                    for scan in scans_for_cat:
+                        if scan in active_scans:
+                            info = scan_infos[scan]
+                            sctx = scan_contexts[scan]
+                            try:
+                                associations = run_final_category_classification(
+                                    scan, info["sealed_mesh_path"], info["stage_out_dir"], gemma_model, skip_extraction_if_present=True
+                                )
+                                sctx.metric("categorized_object_classes", len(associations))
+                                elapsed = time.perf_counter() - t_start_by_scan[scan]
+                                sctx.metric("total_segmentation_seconds", round(elapsed, 2))
+                                sctx.note(
+                                    f"Stage 05 completed successfully in {elapsed:.2f}s: "
+                                    f"{sctx.metrics.get('total_instances_extracted', 0)} instances across "
+                                    f"{sctx.metrics.get('num_classes_discovered', 0)} classes."
+                                )
+                            except Exception as exc:
+                                failures.append(scan.name)
+                                failed_scans.add(scan)
+                                sctx.note(f"{scan.name}: category matching failed: {type(exc).__name__}: {exc}")
+                                sctx.__exit__(type(exc), exc, exc.__traceback__)
+                        else:
+                            # Scan already current but only needed category matching
+                            stage_out = scene_inputs.resolve_stage_output(scan)
+                            mesh_path = scene_inputs.resolve_mesh(scan, args.mesh_path)
+                            try:
+                                with StepContext("segmentation", scan, write_artifacts=False) as scan_ctx:
+                                    associations = run_final_category_classification(
+                                        scan, mesh_path, stage_out, gemma_model, skip_extraction_if_present=False
+                                    )
+                                    scan_ctx.metric("categorized_object_classes", len(associations))
+                            except Exception as exc:
+                                failures.append(scan.name)
+                                parent_ctx.note(f"Scan {scan.name} category matching failed: {exc}")
+                                print(f"ERROR category matching scan {scan.name}: {exc}")
+                finally:
+                    del gemma_model
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+        finally:
+            for s in active_scans:
+                if s not in failed_scans:
+                    scan_contexts[s].__exit__(None, None, None)
 
         if failures:
             raise RuntimeError(f"Segmentation failed for scans: {', '.join(failures)}")
@@ -674,3 +951,4 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

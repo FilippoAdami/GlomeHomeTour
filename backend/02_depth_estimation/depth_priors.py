@@ -111,8 +111,10 @@ class DepthPriorEstimator:
         max_invalid_depth_frac: float = 0.05,
         process_res: int = 504,
         process_res_method: str = "upper_bound_resize",
+        model_revision: str | None = None,
     ):
         self.model_name = model_name
+        self.model_revision = model_revision
         self.use_fp16 = use_fp16
         self.min_depth = min_depth
         self.max_depth = max_depth
@@ -130,6 +132,10 @@ class DepthPriorEstimator:
         self._use_da3 = False
         self._is_mock = False
         self._init_model()
+
+    @property
+    def da3_model(self):
+        return self._da3_model
 
     def _init_model(self) -> None:
         """Attempt to load Depth Anything V3 (DA3), fallback to V2 or mock."""
@@ -152,7 +158,11 @@ class DepthPriorEstimator:
         try:
             from depth_anything_3.api import DepthAnything3
 
-            self._da3_model = DepthAnything3.from_pretrained(self.model_name)
+            if self.model_revision:
+                self._da3_model = DepthAnything3.from_pretrained(
+                    self.model_name, revision=self.model_revision)
+            else:
+                self._da3_model = DepthAnything3.from_pretrained(self.model_name)
             if self.device != "cpu":
                 self._da3_model.to(self.device)
             self._da3_model.eval()
@@ -362,6 +372,10 @@ class DepthPriorEstimator:
             except DepthEstimationError:
                 raise
             except Exception as e:
+                if self._use_da3:
+                    raise DepthEstimationError(
+                        f"DA3 multi-view inference failed; refusing to replace it with synthetic depth: {e}"
+                    ) from e
                 import traceback
                 print(f"WARNING: DA3 multi-view inference error: {e}")
                 traceback.print_exc()
@@ -383,31 +397,49 @@ class DepthPriorEstimator:
         overlap: int = 2,
         cache_dir: Optional[Union[str, Path]] = None,
         progress_callback: Optional[Any] = None,
+        cache_identity: Optional[str] = None,
         process_res: Optional[int] = None,
         align_fn: Optional[Callable[[Sequence[int], Sequence[np.ndarray]],
                                     list[Optional[np.ndarray]]]] = None,
-    ) -> tuple[list[np.ndarray], Optional[list[np.ndarray]], Optional[list[np.ndarray]]]:
+        window_align_fn: Optional[Callable[
+            [Sequence[tuple[int, int]], Sequence[Sequence[Optional[np.ndarray]]]],
+            Sequence[Sequence[Optional[np.ndarray]]],
+        ]] = None,
+        defer_fusion: bool = False,
+    ) -> tuple[list[np.ndarray], Optional[list[np.ndarray]], Optional[list[np.ndarray]]] | tuple[
+        list[tuple[int, int]], list[list[np.ndarray]], list[list[Optional[np.ndarray]]]
+    ]:
         """Estimate multi-view geometrically consistent depth maps across long sequences
 
         using a sliding window with cross-view attention and inter-chunk Sim(3) scale-shift alignment.
 
         Args:
             images: List of RGB images (numpy arrays HxWx3 or PIL Images).
-            extrinsics: ARCore/OpenGL camera-to-world poses (M, 4, 4).
+            extrinsics: OpenCV world-to-camera poses (M, 4, 4), matching COLMAP and DA3.
             intrinsics: Camera intrinsics (M, 3, 3).
             chunk_size: Window size N for multi-view cross attention (default: 6).
             overlap: Overlap K between adjacent chunks (default: 2; can be set to 3 for median ensembling).
             cache_dir: Optional directory to cache and resume intermediate chunk predictions.
             progress_callback: Optional callable(chunk_idx, total_chunks) -> None.
+            cache_identity: Optional content identity supplied by the caller for the ordered images.
             process_res: Optional resolution override for DA3 inference (e.g. 504, 1008, 1920).
             align_fn: Optional callable(global_frame_indices, chunk_depths) -> list of depth
                 maps, entries may be None to reject a prediction. Brings every window onto a
                 common metric scale before ensembling; see :class:`ChunkTrackAligner` for why
                 skipping this step ghosts surfaces. Applied to the cache's raw predictions, so
                 the cache stays valid across changes to the alignment.
+            window_align_fn: Optional callable(windows, aligned_window_depths) -> aligned window
+                predictions. It can compare each prediction against other posed views and reject
+                candidates before fusion. A frame with no accepted prediction receives a zero
+                depth map, preserving the image/pose ordering while marking the map unusable.
+            defer_fusion: Return raw window predictions and their index ranges before applying
+                track alignment, local map alignment, or fusion. This lets a CPU worker process
+                one scan while the model infers the next scan.
 
         Returns:
-            Tuple of (fused_depths, fused_confs, uncertainty_maps).
+            Normally (fused_depths, fused_confs, uncertainty_maps). With
+            ``defer_fusion=True``, returns (window_ranges, raw_depth_chunks,
+            raw_confidence_chunks) for later CPU alignment and fusion.
         """
         import gc
         if process_res is not None:
@@ -440,12 +472,35 @@ class DepthPriorEstimator:
         if cache_path is not None:
             cache_path.mkdir(parents=True, exist_ok=True)
 
-        # Compute sequence identity hash to prevent stale cache collisions across different keyframe selections or resolutions
+        # Bind cached window predictions to the full pose and image sequence.
+        # Phase 2 supplies a content hash; other callers get an image-content hash here.
+        digest = hashlib.sha256()
+        digest.update(b"da3-sliding-window-cache-v2\0")
+        digest.update(str(self.model_name).encode())
+        digest.update(str(self.process_res).encode())
+        digest.update(str(self.process_res_method).encode())
+        digest.update(f"{m_total}:{chunk_size}:{overlap}".encode())
         if extrinsics is not None:
-            seq_sig = np.ascontiguousarray(extrinsics[:, :3, 3].astype(np.float32)).tobytes() + f"_res{self.process_res}".encode()
+            digest.update(np.ascontiguousarray(extrinsics, dtype=np.float32).tobytes())
+        if intrinsics is not None:
+            digest.update(np.ascontiguousarray(intrinsics, dtype=np.float32).tobytes())
+        if cache_identity is not None:
+            digest.update(cache_identity.encode())
         else:
-            seq_sig = f"{m_total}_{chunk_size}_{overlap}_res{self.process_res}".encode()
-        seq_hash = hashlib.md5(seq_sig).hexdigest()[:8]
+            image_paths = getattr(images, "_paths", None)
+            if image_paths is not None and len(image_paths) == m_total:
+                for image_path in image_paths:
+                    image_path = Path(image_path)
+                    digest.update(image_path.name.encode())
+                    with image_path.open("rb") as stream:
+                        for block in iter(lambda: stream.read(1024 * 1024), b""):
+                            digest.update(block)
+            else:
+                for image in images:
+                    array = np.asarray(image.convert("RGB") if isinstance(image, Image.Image) else image)
+                    digest.update(str((array.shape, array.dtype.str)).encode())
+                    digest.update(np.ascontiguousarray(array).tobytes())
+        seq_hash = digest.hexdigest()[:20]
 
         num_chunks = len(windows)
         print(f"[SlidingWindow] Processing {m_total} keyframes across {num_chunks} chunks (N={chunk_size}, K={overlap}, Step={step}, Hash={seq_hash})")
@@ -457,7 +512,7 @@ class DepthPriorEstimator:
         with ThreadPoolExecutor(max_workers=2) as io_pool:
             for c_idx, (w_start, w_end) in enumerate(windows):
                 chunk_cache_file = cache_path / f"chunk_{seq_hash}_{c_idx:03d}_{w_start:04d}_{w_end:04d}.npz" if cache_path else None
-                
+
                 # Asynchronously prefetch next window's images into memory to eliminate GPU idle time
                 if c_idx + 1 < num_chunks and hasattr(images, "prefetch"):
                     next_start, next_end = windows[c_idx + 1]
@@ -509,6 +564,36 @@ class DepthPriorEstimator:
                 if progress_callback:
                     progress_callback(c_idx + 1, num_chunks)
 
+        if defer_fusion:
+            return windows, raw_chunk_depths, raw_chunk_confs
+
+        return self.fuse_depth_windows(
+            windows, raw_chunk_depths, raw_chunk_confs, m_total,
+            align_fn=align_fn, window_align_fn=window_align_fn,
+        )
+
+    def fuse_depth_windows(
+        self,
+        windows: Sequence[tuple[int, int]],
+        raw_chunk_depths: Sequence[Sequence[np.ndarray]],
+        raw_chunk_confs: Sequence[Sequence[Optional[np.ndarray]]],
+        n_frames: int,
+        *,
+        align_fn: Optional[Callable[[Sequence[int], Sequence[np.ndarray]],
+                                    list[Optional[np.ndarray]]]] = None,
+        window_align_fn: Optional[Callable[
+            [Sequence[tuple[int, int]], Sequence[Sequence[Optional[np.ndarray]]]],
+            Sequence[Sequence[Optional[np.ndarray]]],
+        ]] = None,
+    ) -> tuple[list[np.ndarray], Optional[list[np.ndarray]], list[np.ndarray]]:
+        """Align cached window predictions and blend them into frame maps."""
+        if len(windows) != len(raw_chunk_depths) or len(windows) != len(raw_chunk_confs):
+            raise DepthEstimationError("Window ranges and prediction chunks have different lengths")
+        if any(not (0 <= start < end <= n_frames)
+               or len(depths) != end - start or len(confs) != end - start
+               for (start, end), depths, confs in zip(windows, raw_chunk_depths, raw_chunk_confs)):
+            raise DepthEstimationError("A window range does not match its prediction chunk")
+
         # 3. Bring every window onto a common metric scale before ensembling.
         # DA3's align_to_input_ext_scale is not enough on its own: windows disagree by up to
         # 2x in scale and metres in shift, and averaging that disagreement puts the frame at a
@@ -521,9 +606,19 @@ class DepthPriorEstimator:
         else:
             aligned_chunk_depths = [list(c) for c in raw_chunk_depths]
 
+        if window_align_fn is not None:
+            aligned_chunk_depths = [list(chunk) for chunk in
+                                    window_align_fn(windows, aligned_chunk_depths)]
+            if (len(aligned_chunk_depths) != len(windows)
+                    or any(len(chunk) != end - start
+                           for chunk, (start, end) in zip(aligned_chunk_depths, windows))):
+                raise DepthEstimationError(
+                    "Window alignment returned a different prediction layout than DA3"
+                )
+
         # 4. Multi-chunk Ensembling and Blending per Global Keyframe
-        frame_predictions: list[list[np.ndarray]] = [[] for _ in range(m_total)]
-        frame_confs: list[list[Optional[np.ndarray]]] = [[] for _ in range(m_total)]
+        frame_predictions: list[list[np.ndarray]] = [[] for _ in range(n_frames)]
+        frame_confs: list[list[Optional[np.ndarray]]] = [[] for _ in range(n_frames)]
 
         for c_idx, (w_start, w_end) in enumerate(windows):
             c_depths = aligned_chunk_depths[c_idx]
@@ -535,12 +630,12 @@ class DepthPriorEstimator:
                 if c_confs and c_confs[local_i] is not None:
                     frame_confs[global_i].append(c_confs[local_i])
 
-        # A frame whose every prediction was rejected still needs a depth map so the returned
-        # lists stay index-aligned with `images`. It falls back to the raw windows; align_fn
-        # is expected to have flagged it so the caller can drop it downstream.
+        raw_templates: list[np.ndarray | None] = [None] * n_frames
         for c_idx, (w_start, w_end) in enumerate(windows):
             for local_i, global_i in enumerate(range(w_start, w_end)):
-                if not frame_predictions[global_i]:
+                if raw_templates[global_i] is None:
+                    raw_templates[global_i] = raw_chunk_depths[c_idx][local_i]
+                if window_align_fn is None and not frame_predictions[global_i]:
                     frame_predictions[global_i].append(raw_chunk_depths[c_idx][local_i])
 
         fused_depths: list[np.ndarray] = []
@@ -548,11 +643,17 @@ class DepthPriorEstimator:
         uncertainties: list[np.ndarray] = []
         has_any_conf = any(len(c) > 0 for c in frame_confs)
 
-        for g_idx in range(m_total):
+        for g_idx in range(n_frames):
             preds = frame_predictions[g_idx]
             confs = frame_confs[g_idx]
 
-            if len(preds) == 1:
+            if not preds:
+                template = raw_templates[g_idx]
+                if template is None:
+                    raise DepthEstimationError(f"No DA3 prediction covers frame index {g_idx}")
+                f_d = np.zeros_like(template, dtype=np.float32)
+                u_d = np.zeros_like(f_d)
+            elif len(preds) == 1:
                 f_d = preds[0]
                 u_d = np.zeros_like(f_d, dtype=np.float32)
             elif len(preds) == 2:
@@ -566,7 +667,7 @@ class DepthPriorEstimator:
                 f_d = np.median(stack_d, axis=0).astype(np.float32)
                 u_d = np.std(stack_d, axis=0).astype(np.float32)
 
-            fused_depths.append(np.clip(f_d, self.min_depth, self.max_depth))
+            fused_depths.append(f_d if not preds else np.clip(f_d, self.min_depth, self.max_depth))
             uncertainties.append(u_d)
 
             if has_any_conf:
@@ -574,7 +675,9 @@ class DepthPriorEstimator:
                 # with fused_depths, even for a frame whose windows all returned no
                 # confidence, or every later frame silently pairs with the wrong map.
                 valid_c = [c for c in confs if c is not None]
-                if valid_c:
+                if not preds:
+                    fused_confs.append(np.zeros_like(f_d, dtype=np.float32))
+                elif valid_c:
                     fused_confs.append(np.mean(np.stack(valid_c, axis=0), axis=0).astype(np.float32))
                 else:
                     fused_confs.append(np.ones_like(f_d, dtype=np.float32))
@@ -595,11 +698,23 @@ class DepthPriorEstimator:
                 d = pred.depth[0]
                 if d.shape != (h, w):
                     d = cv2.resize(d, (w, h), interpolation=cv2.INTER_LINEAR)
-                if np.isnan(d).any() or np.isinf(d).any():
-                    return self._generate_fallback_depth(image_rgb)
+                bad_frac = float(np.mean(~np.isfinite(d)))
+                if bad_frac > self.max_invalid_depth_frac:
+                    raise DepthEstimationError(
+                        f"DA3 returned {bad_frac:.1%} non-finite depth for a single view "
+                        f"(limit {self.max_invalid_depth_frac:.0%}); refusing to fabricate depth."
+                    )
+                if bad_frac > 0.0:
+                    finite = d[np.isfinite(d)]
+                    median_d = float(np.median(finite)) if finite.size else 2.0
+                    d = np.nan_to_num(d, nan=median_d, posinf=self.max_depth, neginf=self.min_depth)
                 return np.clip(d, self.min_depth, self.max_depth).astype(np.float32)
-            except Exception:
-                pass
+            except DepthEstimationError:
+                raise
+            except Exception as e:
+                raise DepthEstimationError(
+                    f"DA3 single-view inference failed; refusing to replace it with synthetic depth: {e}"
+                ) from e
 
         if not getattr(self, "_is_mock", True) and getattr(self, "_model", None) is not None:
             try:
@@ -615,6 +730,8 @@ class DepthPriorEstimator:
                 pass
 
         return self._generate_fallback_depth(image_rgb)
+
+    estimate_depth_single = estimate_depth
 
     def _generate_fallback_depth(self, image_rgb: np.ndarray) -> np.ndarray:
         """Generate high-quality edge-aligned depth prior based on bilateral filtering,
@@ -889,6 +1006,8 @@ class ChunkTrackAligner:
         names: Sequence[str],
         colmap_images: dict,
         points_3d: dict,
+        colmap_cameras: Optional[dict] = None,
+        image_size: Optional[tuple[int, int]] = None,
         max_residual_m: float = 0.08,
         max_track_error_px: float = 2.0,
         min_track_len: int = 3,
@@ -898,9 +1017,15 @@ class ChunkTrackAligner:
         self.frame_residual_m: dict[str, float] = {}
         self.frame_kept: dict[str, int] = {n: 0 for n in self.names}
         self.frame_scale: dict[str, float] = {}
+        self.image_size = image_size
+        if self.image_size is None and colmap_cameras:
+            cam = next(iter(colmap_cameras.values()))
+            self.image_size = (int(cam["width"]), int(cam["height"]))
 
         # Triangulated (pixel, z_camera) pairs per frame, built once.
         self._tracks: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        max_obs_x = 0.0
+        max_obs_y = 0.0
         for idx, name in enumerate(self.names):
             img = colmap_images.get(name)
             if img is None:
@@ -916,7 +1041,13 @@ class ChunkTrackAligner:
             z_gt = ((np.asarray(img["R_w2c"]) @ xyz.T).T + np.asarray(img["t_w2c"]))[:, 2]
             good = (err <= max_track_error_px) & (tlen >= min_track_len) & (z_gt > 0.15)
             if np.any(good):
-                self._tracks[idx] = (np.asarray(img["obs_xy"])[keep][good], z_gt[good])
+                obs = np.asarray(img["obs_xy"])[keep][good]
+                self._tracks[idx] = (obs, z_gt[good])
+                max_obs_x = max(max_obs_x, float(np.max(obs[:, 0])))
+                max_obs_y = max(max_obs_y, float(np.max(obs[:, 1])))
+
+        if self.image_size is None and max_obs_x > 0 and max_obs_y > 0:
+            self.image_size = (int(np.ceil(max_obs_x)), int(np.ceil(max_obs_y)))
 
         self._history_scales: list[float] = []
         self._history_shifts: list[float] = []
@@ -927,8 +1058,13 @@ class ChunkTrackAligner:
             return None
         uv, z_gt = tr
         h, w = dmap.shape[:2]
-        u = np.clip(np.round(uv[:, 0]).astype(int), 0, w - 1)
-        v = np.clip(np.round(uv[:, 1]).astype(int), 0, h - 1)
+
+        orig_w, orig_h = self.image_size if self.image_size is not None else (w, h)
+        sx = w / float(orig_w) if orig_w > 0 else 1.0
+        sy = h / float(orig_h) if orig_h > 0 else 1.0
+
+        u = np.clip(np.round(uv[:, 0] * sx).astype(int), 0, w - 1)
+        v = np.clip(np.round(uv[:, 1] * sy).astype(int), 0, h - 1)
         d = dmap[v, u]
         ok = np.isfinite(d) & (d > 0.15)
         return (d[ok], z_gt[ok]) if np.any(ok) else None
@@ -1026,6 +1162,7 @@ class MetricDepthAligner:
         points_3d: dict,
         R_w2c: np.ndarray,
         t_w2c: np.ndarray,
+        image_size: Optional[tuple[int, int]] = None,
     ) -> tuple[np.ndarray, float, float, float, float, int]:
         """Solve for scale s and shift t such that z_gt = s * d_pred + t using verified 2D-3D tracks.
 
@@ -1036,6 +1173,7 @@ class MetricDepthAligner:
             points_3d: dict mapping point ID -> {'xyz': ...} or Point3D
             R_w2c: (3, 3) OpenCV world-to-camera rotation matrix
             t_w2c: (3,) OpenCV world-to-camera translation vector
+            image_size: Optional (width, height) of native images
 
         Returns:
             (aligned_depth, scale, shift, inlier_rmse, inlier_ratio, num_valid_points)
@@ -1071,8 +1209,11 @@ class MetricDepthAligner:
         z_gt = pts_cam[:, 2]
 
         # Sample predicted depth at valid observations
-        u = np.clip(np.round(valid_obs[:, 0]).astype(int), 0, w - 1)
-        v = np.clip(np.round(valid_obs[:, 1]).astype(int), 0, h - 1)
+        orig_w, orig_h = image_size if image_size is not None else (w, h)
+        sx = w / float(orig_w) if orig_w > 0 else 1.0
+        sy = h / float(orig_h) if orig_h > 0 else 1.0
+        u = np.clip(np.round(valid_obs[:, 0] * sx).astype(int), 0, w - 1)
+        v = np.clip(np.round(valid_obs[:, 1] * sy).astype(int), 0, h - 1)
         d_pred = mono_depth[v, u]
 
         valid_mask = (
@@ -1344,6 +1485,7 @@ def anchor_depths_to_sparse_points(
 def compute_surface_normals(
     depth_metric: np.ndarray,
     intrinsics: CameraIntrinsics,
+    device: str | None = None,
 ) -> np.ndarray:
     """Compute dense unit surface normals (H, W, 3) in camera coordinates
 
@@ -1351,8 +1493,10 @@ def compute_surface_normals(
     Uses OpenGL/ARCore convention (+X right, +Y up, -Z forward).
     """
     h, w = depth_metric.shape[:2]
-    fx, fy = intrinsics.fl_x, intrinsics.fl_y
-    cx, cy = intrinsics.cx, intrinsics.cy
+    sx = w / float(intrinsics.w) if intrinsics.w > 0 else 1.0
+    sy = h / float(intrinsics.h) if intrinsics.h > 0 else 1.0
+    fx, fy = intrinsics.fl_x * sx, intrinsics.fl_y * sy
+    cx, cy = intrinsics.cx * sx, intrinsics.cy * sy
 
     y_grid, x_grid = np.mgrid[0:h, 0:w].astype(np.float32)
 
@@ -1363,7 +1507,7 @@ def compute_surface_normals(
 
     p_cam = np.stack([x_cam, y_cam, z_cam], axis=-1).astype(np.float32)  # (H, W, 3)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     points = torch.from_numpy(p_cam).to(device)
     valid = torch.from_numpy(depth_metric > 1e-6).to(device)
     depth_t = torch.from_numpy(depth_metric.astype(np.float32)).to(device)
@@ -1391,13 +1535,14 @@ def extract_and_polish_normals(
     intrinsics: CameraIntrinsics,
     rgb_guide: Optional[np.ndarray] = None,
     smooth_radius: int = 0,
+    device: str | None = None,
 ) -> np.ndarray:
     """Extract and polish dense surface normals from metric depth.
 
     Computes local plane-fit normals directly on GPU using fit_plane_normals, which
     already enforces robust 3D plane fitting and distance tolerance.
     """
-    raw_normals = compute_surface_normals(depth_metric, intrinsics)
+    raw_normals = compute_surface_normals(depth_metric, intrinsics, device=device)
 
     # Polish normals with guided / bilateral edge-preserving smoothing if RGB guide is available
     if rgb_guide is not None and smooth_radius > 0:

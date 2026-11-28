@@ -35,6 +35,30 @@ object DatasetFormat {
         val compassHeadingDeg: Float? = null,
         /** Number of sparse 3D feature points tracked in ARCore's PointCloud at frame capture time. */
         val numPoints: Int = 0,
+        /** Sequence chunk index between tracking loss recovery events (0 for initial chunk). */
+        val chunkId: Int = 0,
+        val exposureTimeNs: Long = 0L,
+        val isoSensitivity: Int = 0,
+    )
+
+    data class TrackingLossEvent(
+        val lostTimestampNs: Long,
+        val recoveredTimestampNs: Long,
+        val lostFrameIdx: Int = 0,
+        val recoveredFrameIdx: Int = 0,
+        val lostCamPos: FloatArray = FloatArray(3),
+        val recoveredCamPos: FloatArray = FloatArray(3),
+        val realigned: Boolean = false,
+        val alignmentTransform: FloatArray? = null,
+    )
+
+    data class TrackingChunk(
+        val chunkId: Int,
+        val startFrameIdx: Int,
+        var endFrameIdx: Int,
+        val startTimestampNs: Long,
+        var endTimestampNs: Long,
+        val realigned: Boolean = false,
     )
 
     /**
@@ -62,6 +86,8 @@ object DatasetFormat {
         fx: Float, fy: Float, cx: Float, cy: Float, width: Int, height: Int,
         frames: List<Keyframe>,
         k1: Float? = null, k2: Float? = null,
+        trackingLossEvents: List<TrackingLossEvent> = emptyList(),
+        trackingChunks: List<TrackingChunk> = emptyList(),
     ): String = buildString {
         append("{\n")
         append("  \"schema_version\": \"1.0.0\",\n")
@@ -74,6 +100,44 @@ object DatasetFormat {
         // approximate seed for OpenCV's plumb-bob model -- not an exact undistortion. p1/p2
         // stay 0: Android's model has no tangential term. Null on API <28/no characteristic.
         append("  \"k1\": ${f(k1 ?: 0f)},\n  \"k2\": ${f(k2 ?: 0f)},\n  \"p1\": 0.0,\n  \"p2\": 0.0,\n")
+        if (trackingLossEvents.isNotEmpty()) {
+            append("  \"tracking_loss_events\": [\n")
+            trackingLossEvents.forEachIndexed { idx, ev ->
+                append("    {\"lost_timestamp_ns\": ${ev.lostTimestampNs}, ")
+                append("\"recovered_timestamp_ns\": ${ev.recoveredTimestampNs}, ")
+                append("\"lost_frame_idx\": ${ev.lostFrameIdx}, ")
+                append("\"recovered_frame_idx\": ${ev.recoveredFrameIdx}, ")
+                append("\"lost_cam_pos\": [${f(ev.lostCamPos[0])}, ${f(ev.lostCamPos[1])}, ${f(ev.lostCamPos[2])}], ")
+                append("\"recovered_cam_pos\": [${f(ev.recoveredCamPos[0])}, ${f(ev.recoveredCamPos[1])}, ${f(ev.recoveredCamPos[2])}], ")
+                append("\"realigned\": ${ev.realigned}")
+                if (ev.alignmentTransform != null && ev.alignmentTransform.size == 16) {
+                    append(", \"alignment_transform\": [")
+                    for (mIdx in 0 until 16) {
+                        append(f(ev.alignmentTransform[mIdx]))
+                        if (mIdx < 15) append(", ")
+                    }
+                    append("]")
+                }
+                append("}")
+                if (idx < trackingLossEvents.size - 1) append(",")
+                append("\n")
+            }
+            append("  ],\n")
+        }
+        if (trackingChunks.isNotEmpty()) {
+            append("  \"tracking_chunks\": [\n")
+            trackingChunks.forEachIndexed { idx, ch ->
+                append("    {\"chunk_id\": ${ch.chunkId}, ")
+                append("\"start_frame_idx\": ${ch.startFrameIdx}, ")
+                append("\"end_frame_idx\": ${ch.endFrameIdx}, ")
+                append("\"start_timestamp_ns\": ${ch.startTimestampNs}, ")
+                append("\"end_timestamp_ns\": ${ch.endTimestampNs}, ")
+                append("\"realigned\": ${ch.realigned}}")
+                if (idx < trackingChunks.size - 1) append(",")
+                append("\n")
+            }
+            append("  ],\n")
+        }
         append("  \"frames\": [\n")
         frames.forEachIndexed { i, frame ->
             append("    {\"file_path\": \"images/${frame.fileName}\", \"timestamp_ns\": ${frame.timestampNs}, ")
@@ -81,6 +145,13 @@ object DatasetFormat {
             append("\"cx\": ${f(frame.cx)}, \"cy\": ${f(frame.cy)}, ")
             append("\"compass_heading_deg\": ${frame.compassHeadingDeg?.let { f(it) } ?: "null"}, ")
             append("\"num_points\": ${frame.numPoints}, ")
+            append("\"chunk_id\": ${frame.chunkId}, ")
+            if (frame.exposureTimeNs > 0L) {
+                append("\"exposure_time_ns\": ${frame.exposureTimeNs}, ")
+            }
+            if (frame.isoSensitivity > 0) {
+                append("\"iso\": ${frame.isoSensitivity}, ")
+            }
             append("\"transform_matrix\": [")
             for (r in 0 until 4) {
                 append("[")
@@ -110,6 +181,23 @@ object DatasetFormat {
             append("\"af_state\": ${frame.afState}, ")
             append("\"af_mode\": ${frame.afMode}, ")
             append("\"focal_length_mm\": ${f(frame.focalLengthMm)}}")
+            if (i < frames.size - 1) append(",")
+            append("\n")
+        }
+        append("  ]\n}\n")
+    }
+
+    /** Companion exposure metadata file recording camera shutter speed and ISO sensitivity per keyframe. */
+    fun exposureMetadataJson(frames: List<Keyframe>): String = buildString {
+        append("{\n  \"frames\": [\n")
+        frames.forEachIndexed { i, frame ->
+            val exposureVal = (frame.exposureTimeNs.toDouble() / 1_000_000_000.0) * frame.isoSensitivity
+            append("    {\"file_path\": \"images/${frame.fileName}\", ")
+            append("\"timestamp_ns\": ${frame.timestampNs}, ")
+            append("\"exposure_time_ns\": ${frame.exposureTimeNs}, ")
+            append("\"exposure_time_s\": ${f(frame.exposureTimeNs.toDouble() / 1_000_000_000.0)}, ")
+            append("\"iso\": ${frame.isoSensitivity}, ")
+            append("\"exposure_value\": ${f(exposureVal)}}")
             if (i < frames.size - 1) append(",")
             append("\n")
         }

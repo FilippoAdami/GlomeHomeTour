@@ -37,6 +37,15 @@ import kotlin.math.atan
  */
 class ScanProcessor(private val context: Context? = null) {
 
+    data class RetainedFrame(
+        val bitmap: Bitmap?,
+        val filePath: String,
+        val transformMatrix: FloatArray?, // 16 floats, row-major 4x4 c2w
+        val frameIndex: Int = -1,
+        val sessionName: String = "",
+        val scanFolder: String = "",
+    )
+
     companion object {
         private const val TAG = "ScanProcessor"
         const val CHECKPOINT_FILE = "processing_checkpoint.json"
@@ -116,54 +125,86 @@ class ScanProcessor(private val context: Context? = null) {
             }
         }
 
-        fun readTrajectoryCsv(context: Context, sessionName: String, scanFolder: String): String? {
-            val roomPath = "$scanFolder/trajectory.csv"
+        fun readScanFileText(context: Context, sessionName: String, scanFolder: String, fileName: String): String? {
+            val cleanFolder = scanFolder.trim().trim('/')
+            val candidates = listOfNotNull(
+                if (cleanFolder.isNotEmpty()) "$cleanFolder/$fileName" else null,
+                fileName,
+                if (cleanFolder != "scan_0") "scan_0/$fileName" else null,
+            ).distinct()
+
             val dirs = listOfNotNull(
                 context.getExternalFilesDir(null)?.let { File(it, sessionName) },
                 File(context.filesDir, sessionName),
             )
             for (dir in dirs) {
-                try {
-                    val roomFile = File(dir, roomPath)
-                    if (roomFile.isFile) return roomFile.readText()
-                    if (scanFolder == "scan_0") {
-                        val legacyFile = File(dir, "trajectory.csv")
-                        if (legacyFile.isFile) return legacyFile.readText()
+                for (cand in candidates) {
+                    try {
+                        val f = File(dir, cand)
+                        if (f.isFile) return f.readText()
+                    } catch (e: Exception) {
+                        // pass
                     }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Could not read trajectory from ${dir.name}", e)
                 }
             }
 
             try {
                 val accessor = getAccessor(context, sessionName)
-                accessor.readText(roomPath)?.let { return it }
-                if (scanFolder == "scan_0") accessor.readText("trajectory.csv")?.let { return it }
+                for (cand in candidates) {
+                    accessor.readText(cand)?.let { return it }
+                }
             } catch (e: Exception) {
-                Log.w(TAG, "Could not read trajectory for $sessionName/$scanFolder", e)
+                // pass
             }
 
             val zipFile = findZipFile(context, sessionName)
-            if (zipFile != null) {
+            if (zipFile != null && zipFile.isFile) {
                 try {
                     java.util.zip.ZipFile(zipFile).use { zip ->
-                        val entry = zip.getEntry(roomPath)
-                            ?: if (scanFolder == "scan_0") zip.getEntry("trajectory.csv") else null
-                        if (entry != null) return zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                        for (cand in candidates) {
+                            val entry = zip.getEntry(cand)
+                            if (entry != null) {
+                                return zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                            }
+                        }
+                        val entry = zip.entries().asSequence().firstOrNull { !it.isDirectory && (it.name == fileName || it.name.endsWith("/$fileName")) }
+                        if (entry != null) {
+                            return zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                        }
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Could not read trajectory from ${zipFile.name}", e)
+                    Log.w(TAG, "Could not read $fileName from ${zipFile.name}", e)
                 }
             }
 
             val zipId = queryMediaStoreZipId(context, sessionName) ?: return null
             val zipUri = ContentUris.withAppendedId(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), zipId)
+
+            try {
+                context.contentResolver.openFileDescriptor(zipUri, "r")?.use { pfd ->
+                    java.util.zip.ZipFile(File("/proc/self/fd/${pfd.fd}")).use { zip ->
+                        for (cand in candidates) {
+                            val entry = zip.getEntry(cand)
+                            if (entry != null) {
+                                return zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                            }
+                        }
+                        val entry = zip.entries().asSequence().firstOrNull { !it.isDirectory && (it.name == fileName || it.name.endsWith("/$fileName")) }
+                        if (entry != null) {
+                            return zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                // pass
+            }
+
             return try {
                 context.contentResolver.openInputStream(zipUri)?.use rawStream@ { raw ->
                     java.util.zip.ZipInputStream(raw).use zipStream@ { zip ->
                         var entry = zip.nextEntry
                         while (entry != null) {
-                            if (entry.name == roomPath || (scanFolder == "scan_0" && entry.name == "trajectory.csv")) {
+                            if (!entry.isDirectory && (candidates.contains(entry.name) || entry.name.endsWith("/$fileName"))) {
                                 return@zipStream zip.readBytes().toString(Charsets.UTF_8)
                             }
                             entry = zip.nextEntry
@@ -172,8 +213,201 @@ class ScanProcessor(private val context: Context? = null) {
                     }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Could not read trajectory from MediaStore archive for $sessionName", e)
+                Log.w(TAG, "Could not read $fileName from MediaStore archive for $sessionName", e)
                 null
+            }
+        }
+
+        fun readTrajectoryCsv(context: Context, sessionName: String, scanFolder: String): String? {
+            return readScanFileText(context, sessionName, scanFolder, "trajectory.csv")
+        }
+
+        fun readCoverageSummaryJson(context: Context, sessionName: String, scanFolder: String): String? {
+            return readScanFileText(context, sessionName, scanFolder, "coverage_summary.json")
+        }
+
+        fun readTransformsJson(context: Context, sessionName: String, scanFolder: String): String? {
+            return readScanFileText(context, sessionName, scanFolder, "transforms.json")
+        }
+
+        fun openScanImageStream(context: Context, sessionName: String, scanFolder: String, relativeImagePath: String): InputStream? {
+            val cleanRel = relativeImagePath.removePrefix("./").trimStart('/')
+            val justName = cleanRel.substringAfterLast('/')
+            val cleanFolder = scanFolder.trim().trim('/')
+            val candidates = listOfNotNull(
+                if (cleanFolder.isNotEmpty() && !cleanRel.startsWith("$cleanFolder/")) "$cleanFolder/$cleanRel" else null,
+                cleanRel,
+                if (!cleanRel.startsWith("scan_0/")) "scan_0/$cleanRel" else null,
+                if (!cleanRel.startsWith("images/")) "images/$justName" else null,
+                "scan_0/images/$justName",
+            ).distinct()
+
+            val dirs = listOfNotNull(
+                context.getExternalFilesDir(null)?.let { File(it, sessionName) },
+                File(context.filesDir, sessionName)
+            )
+            for (dir in dirs) {
+                for (cand in candidates) {
+                    val f = File(dir, cand)
+                    if (f.isFile) return f.inputStream()
+                }
+            }
+
+            try {
+                val accessor = getAccessor(context, sessionName)
+                for (cand in candidates) {
+                    accessor.openInput(cand)?.let { return it }
+                }
+            } catch (e: Exception) {
+                // pass
+            }
+
+            val zipFile = findZipFile(context, sessionName)
+            if (zipFile != null && zipFile.isFile) {
+                try {
+                    java.util.zip.ZipFile(zipFile).use { zf ->
+                        val entry = candidates.firstNotNullOfOrNull { zf.getEntry(it) }
+                            ?: zf.entries().asSequence().firstOrNull { !it.isDirectory && (it.name == cleanRel || it.name.endsWith("/$cleanRel") || it.name.endsWith("/$justName")) }
+                        if (entry != null) {
+                            val bytes = zf.getInputStream(entry).use { it.readBytes() }
+                            return bytes.inputStream()
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "ZipFile failed for image $cleanRel in $sessionName", e)
+                }
+            }
+
+            val zipId = queryMediaStoreZipId(context, sessionName)
+            if (zipId != null) {
+                val zipUri = ContentUris.withAppendedId(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), zipId)
+                try {
+                    context.contentResolver.openFileDescriptor(zipUri, "r")?.use { pfd ->
+                        java.util.zip.ZipFile(File("/proc/self/fd/${pfd.fd}")).use { zf ->
+                            val entry = candidates.firstNotNullOfOrNull { zf.getEntry(it) }
+                                ?: zf.entries().asSequence().firstOrNull { !it.isDirectory && (it.name == cleanRel || it.name.endsWith("/$cleanRel") || it.name.endsWith("/$justName")) }
+                            if (entry != null) {
+                                val bytes = zf.getInputStream(entry).use { it.readBytes() }
+                                return bytes.inputStream()
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    // pass
+                }
+                try {
+                    context.contentResolver.openInputStream(zipUri)?.use { raw ->
+                        java.util.zip.ZipInputStream(raw).use { zis ->
+                            var e = zis.nextEntry
+                            while (e != null) {
+                                if (!e.isDirectory && (candidates.contains(e.name) || e.name.endsWith("/$cleanRel") || e.name.endsWith("/$justName"))) {
+                                    val bytes = zis.readBytes()
+                                    return bytes.inputStream()
+                                }
+                                e = zis.nextEntry
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "ZipInputStream failed for image $cleanRel in $sessionName", e)
+                }
+            }
+
+            return null
+        }
+
+        fun saveScanFileText(context: Context, sessionName: String, scanFolder: String, fileName: String, text: String): Boolean {
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            return saveScanFileBytes(context, sessionName, scanFolder, fileName, bytes)
+        }
+
+        fun saveScanFileBytes(context: Context, sessionName: String, scanFolder: String, fileName: String, bytes: ByteArray): Boolean {
+            val roomPath = if (scanFolder.isEmpty()) fileName else "$scanFolder/$fileName"
+            var saved = false
+
+            // 1. Direct file update if loose files exist in fallback or internal dir
+            val dirs = listOfNotNull(
+                context.getExternalFilesDir(null)?.let { File(it, sessionName) },
+                File(context.filesDir, sessionName)
+            )
+            for (dir in dirs) {
+                try {
+                    val roomFile = File(dir, roomPath)
+                    if (roomFile.isFile || dir.isDirectory) {
+                        roomFile.parentFile?.mkdirs()
+                        roomFile.writeBytes(bytes)
+                        saved = true
+                    }
+                    if (scanFolder == "scan_0") {
+                        val legacyFile = File(dir, fileName)
+                        if (legacyFile.isFile) {
+                            legacyFile.writeBytes(bytes)
+                            saved = true
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not write $fileName to ${dir.name}", e)
+                }
+            }
+
+            // 2. Via FileAccessor (MediaStore or Directory)
+            try {
+                val accessor = getAccessor(context, sessionName)
+                accessor.openOutput(roomPath)?.use { out ->
+                    out.write(bytes)
+                    saved = true
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not write $roomPath via accessor", e)
+            }
+
+            // 3. Update in zip file if zip archive is on disk
+            val zipFile = findZipFile(context, sessionName)
+            if (zipFile != null && zipFile.isFile) {
+                try {
+                    updateFileInZip(zipFile, roomPath, bytes)
+                    saved = true
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not update $roomPath in zip file ${zipFile.name}", e)
+                }
+            }
+
+            return saved
+        }
+
+        private fun updateFileInZip(zipFile: File, entryPath: String, content: ByteArray) {
+            val tempZip = File(zipFile.parentFile, "${zipFile.name}.realign.tmp")
+            val targetEntry = entryPath.trimStart('/')
+            java.util.zip.ZipFile(zipFile).use { srcZip ->
+                java.util.zip.ZipOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(tempZip))).use { dstZip ->
+                    var replaced = false
+                    val srcEntries = srcZip.entries()
+                    while (srcEntries.hasMoreElements()) {
+                        val entry = srcEntries.nextElement()
+                        if (entry.name == targetEntry || (targetEntry.startsWith("scan_0/") && entry.name == targetEntry.removePrefix("scan_0/"))) {
+                            // Replace entry
+                            dstZip.putNextEntry(java.util.zip.ZipEntry(entry.name))
+                            dstZip.write(content)
+                            dstZip.closeEntry()
+                            replaced = true
+                        } else {
+                            // Copy original entry
+                            dstZip.putNextEntry(java.util.zip.ZipEntry(entry.name))
+                            srcZip.getInputStream(entry).use { it.copyTo(dstZip) }
+                            dstZip.closeEntry()
+                        }
+                    }
+                    if (!replaced) {
+                        dstZip.putNextEntry(java.util.zip.ZipEntry(targetEntry))
+                        dstZip.write(content)
+                        dstZip.closeEntry()
+                    }
+                }
+            }
+            if (tempZip.isFile && tempZip.length() > 0) {
+                if (zipFile.delete()) {
+                    tempZip.renameTo(zipFile)
+                }
             }
         }
 
@@ -255,6 +489,39 @@ class ScanProcessor(private val context: Context? = null) {
                     if (temp.isFile && temp.length() > 0) return temp
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to copy MediaStore zip to cache", e)
+                }
+            }
+            // Check if flat uncompressed files exist in MediaStore
+            val flatAccessor = MediaStoreFlatAccessor(context, sessionName)
+            val folders = flatAccessor.listScanFolders()
+            if (folders.isNotEmpty()) {
+                try {
+                    val tempZip = File(context.cacheDir, "temp_flat_${sessionName}.zip")
+                    java.io.BufferedOutputStream(FileOutputStream(tempZip), 65536).use { fos ->
+                        ZipOutputStream(fos).use { zos ->
+                            zos.setLevel(java.util.zip.Deflater.BEST_SPEED)
+                            for (folder in folders) {
+                                for (img in flatAccessor.listImages(folder)) {
+                                    flatAccessor.openInput(img)?.use { ins ->
+                                        zos.putNextEntry(ZipEntry(img))
+                                        ins.copyTo(zos)
+                                        zos.closeEntry()
+                                    }
+                                }
+                                for (mf in listOf("transforms.json", "trajectory.csv", "coverage_summary.json", "focus_metadata.json", "exposure_metadata.json", "alignment_metadata.json", "pointcloud.ply", "certificate.json")) {
+                                    val mfPath = if (folder.isEmpty()) mf else "$folder/$mf"
+                                    flatAccessor.openInput(mfPath)?.use { ins ->
+                                        zos.putNextEntry(ZipEntry(mfPath))
+                                        ins.copyTo(zos)
+                                        zos.closeEntry()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (tempZip.isFile && tempZip.length() > 0) return tempZip
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to pack flat MediaStore session $sessionName to temp zip", e)
                 }
             }
             return null
@@ -417,7 +684,7 @@ class ScanProcessor(private val context: Context? = null) {
                                             zos.putNextEntry(ZipEntry(targetEntryName))
                                             zos.write(cleanBytes)
                                             zos.closeEntry()
-                                        } else if (cleanRel in listOf("trajectory.csv", "coverage_summary.json", "focus_metadata.json", "pointcloud.ply")) {
+                                        } else if (cleanRel in listOf("trajectory.csv", "coverage_summary.json", "focus_metadata.json", "exposure_metadata.json", "alignment_metadata.json", "pointcloud.ply")) {
                                             val bytes = zf.getInputStream(entry).readBytes()
                                             val sha = computeSha256(bytes.inputStream())
                                             manifestHashes[targetEntryName] = sha
@@ -491,7 +758,7 @@ class ScanProcessor(private val context: Context? = null) {
                                         zos.putNextEntry(ZipEntry(targetEntryName))
                                         zos.write(cleanBytes)
                                         zos.closeEntry()
-                                    } else if (cleanRel in listOf("trajectory.csv", "coverage_summary.json", "focus_metadata.json", "pointcloud.ply")) {
+                                    } else if (cleanRel in listOf("trajectory.csv", "coverage_summary.json", "focus_metadata.json", "exposure_metadata.json", "alignment_metadata.json", "pointcloud.ply")) {
                                         val bytes = file.readBytes()
                                         val sha = computeSha256(bytes.inputStream())
                                         manifestHashes[targetEntryName] = sha
@@ -760,10 +1027,123 @@ class ScanProcessor(private val context: Context? = null) {
             return null
         }
 
+        fun getLastRetainedFrame(context: Context, sessionName: String, scanFolder: String = "scan_0"): RetainedFrame? {
+            Log.i(TAG, "getLastRetainedFrame: sessionName='$sessionName', scanFolder='$scanFolder'")
+            val primary = getLastRetainedFrameInternal(context, sessionName, scanFolder)
+            if (primary != null) {
+                Log.i(TAG, "getLastRetainedFrame: primary strategy succeeded: frame=${primary.filePath}, hasPose=${primary.transformMatrix != null}")
+                return primary
+            }
+
+            Log.i(TAG, "getLastRetainedFrame: primary failed for '$scanFolder', trying fallback folders")
+            // 1. Try empty folder (search all folders or root)
+            if (scanFolder.isNotBlank()) {
+                val f1 = getLastRetainedFrameInternal(context, sessionName, scanFolder = "")
+                if (f1 != null) {
+                    Log.i(TAG, "getLastRetainedFrame: recovered via blank folder: frame=${f1.filePath}")
+                    return f1
+                }
+            }
+            // 2. Try scan_0 explicitly if not already tried
+            if (scanFolder != "scan_0") {
+                val f2 = getLastRetainedFrameInternal(context, sessionName, scanFolder = "scan_0")
+                if (f2 != null) {
+                    Log.i(TAG, "getLastRetainedFrame: recovered via scan_0 folder: frame=${f2.filePath}")
+                    return f2
+                }
+            }
+            // 3. Fallback file/stream discovery
+            val fb = getFallbackFrameWithPose(context, sessionName, scanFolder = "")
+            if (fb != null) {
+                Log.i(TAG, "getLastRetainedFrame: recovered via fallback discovery: frame=${fb.filePath}")
+                return fb
+            }
+
+            Log.w(TAG, "getLastRetainedFrame: all recovery strategies exhausted for '$sessionName'")
+            return null
+        }
+
         fun getLastFrameBitmap(context: Context, sessionName: String, scanFolder: String = "scan_0"): Bitmap? {
-            fun isFrame(path: String) = path.startsWith("$scanFolder/images/") ||
-                (scanFolder == "scan_0" && path.startsWith("images/"))
-            // Check fallback dir first
+            return getLastRetainedFrame(context, sessionName, scanFolder)?.bitmap
+        }
+
+        private fun getLastRetainedFrameInternal(context: Context, sessionName: String, scanFolder: String): RetainedFrame? {
+            // 1. Primary Strategy: Check transforms.json for the last retained frame and pose
+            val foldersToCheck = if (scanFolder.isBlank()) {
+                val found = listScanFolders(context, sessionName).reversed().toMutableList()
+                if (!found.contains("scan_0")) found.add("scan_0")
+                if (!found.contains("")) found.add("")
+                found.distinct()
+            } else {
+                listOf(scanFolder, if (scanFolder == "scan_0") "" else "scan_0").distinct()
+            }
+
+            for (folder in foldersToCheck) {
+                val transformsText = readTransformsJson(context, sessionName, folder)
+                if (!transformsText.isNullOrBlank()) {
+                    try {
+                        val json = JSONObject(transformsText)
+                        val framesArr = json.optJSONArray("frames")
+                        if (framesArr != null && framesArr.length() > 0) {
+                            for (i in framesArr.length() - 1 downTo 0) {
+                                val fObj = framesArr.optJSONObject(i) ?: continue
+                                val relPath = fObj.optString("file_path", "").removePrefix("./")
+                                if (relPath.isBlank()) continue
+
+                                val mArr = fObj.optJSONArray("transform_matrix")
+                                val c2w = if (mArr != null && mArr.length() == 4) {
+                                    FloatArray(16) { mIdx ->
+                                        val r = mIdx / 4
+                                        val c = mIdx % 4
+                                        mArr.getJSONArray(r).getDouble(c).toFloat()
+                                    }
+                                } else null
+
+                                var bmp: Bitmap? = null
+                                openScanImageStream(context, sessionName, folder, relPath)?.use { stream ->
+                                    bmp = ensurePortraitBitmap(BitmapFactory.decodeStream(stream))
+                                }
+                                if (bmp != null) {
+                                    Log.i(TAG, "getLastRetainedFrame: recovered last retained frame '$relPath' (index $i) with pose from transforms.json in '$sessionName/$folder'")
+                                    return RetainedFrame(
+                                        bitmap = bmp!!,
+                                        filePath = relPath,
+                                        transformMatrix = c2w,
+                                        frameIndex = i,
+                                        sessionName = sessionName,
+                                        scanFolder = folder,
+                                    )
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed parsing transforms.json in getLastRetainedFrameInternal for $sessionName/$folder", e)
+                    }
+                }
+            }
+
+            // 2. Secondary Strategy: File/Zip frame discovery fallback (for raw scans without transforms.json)
+            val fallbackResult = getFallbackFrameWithPose(context, sessionName, scanFolder)
+            if (fallbackResult != null) return fallbackResult
+
+            return null
+        }
+
+        private fun getFallbackFrameWithPose(context: Context, sessionName: String, scanFolder: String): RetainedFrame? {
+            fun isFrame(path: String): Boolean {
+                val clean = path.removePrefix("./").trimStart('/')
+                if (scanFolder.isBlank()) {
+                    return (clean.contains("/images/") || clean.startsWith("images/")) && clean.endsWith(".jpg")
+                }
+                if (scanFolder == "scan_0") {
+                    return (clean.startsWith("scan_0/images/") || clean.startsWith("images/")) && clean.endsWith(".jpg")
+                }
+                return clean.startsWith("$scanFolder/images/") && clean.endsWith(".jpg")
+            }
+
+            var resultPair: Pair<Bitmap, String>? = null
+
+            // 1. Check fallback unzipped dir first
             val fallbackDir = File(context.getExternalFilesDir(null), sessionName)
             if (fallbackDir.isDirectory) {
                 val frameFiles = fallbackDir.walkTopDown()
@@ -771,105 +1151,174 @@ class ScanProcessor(private val context: Context? = null) {
                     .toList()
                     .sortedBy { it.name }
                 if (frameFiles.isNotEmpty()) {
-                    return ensurePortraitBitmap(BitmapFactory.decodeFile(frameFiles.last().absolutePath))
+                    val lastFile = frameFiles.last()
+                    val bmp = ensurePortraitBitmap(BitmapFactory.decodeFile(lastFile.absolutePath))
+                    if (bmp != null) {
+                        val rel = lastFile.relativeTo(fallbackDir).invariantSeparatorsPath
+                        resultPair = Pair(bmp, rel)
+                    }
                 }
             }
 
-            // Check MediaStore flat files
-            val uri = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val projection = arrayOf(MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.DISPLAY_NAME)
-            val selection = "(${MediaStore.Files.FileColumns.RELATIVE_PATH} = ? OR ${MediaStore.Files.FileColumns.RELATIVE_PATH} = ?) AND ${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ? AND ${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ?"
-            val selectionArgs = arrayOf(
-                "Documents/${DatasetWriter.ALBUM}/",
-                "Documents/${DatasetWriter.ALBUM}",
-                "${sessionName}_%",
-                "%.jpg",
-            )
-            val frames = mutableListOf<Pair<Long, String>>()
-            try {
-                context.contentResolver.query(uri, projection, selection, selectionArgs, "${MediaStore.Files.FileColumns.DISPLAY_NAME} ASC")?.use { cursor ->
-                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
-                    val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
-                    while (cursor.moveToNext()) {
-                        val dName = cursor.getString(nameCol) ?: continue
-                        if (dName.startsWith("${sessionName}_${scanFolder}_images_frame_") ||
-                            (scanFolder == "scan_0" && dName.startsWith("${sessionName}_images_frame_"))) {
-                            frames.add(cursor.getLong(idCol) to dName)
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Querying MediaStore for last frame failed", e)
-            }
-            if (frames.isNotEmpty()) {
-                val lastId = frames.last().first
-                val lastUri = ContentUris.withAppendedId(uri, lastId)
-                try {
-                    context.contentResolver.openInputStream(lastUri)?.use { input ->
-                        return ensurePortraitBitmap(BitmapFactory.decodeStream(input))
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to decode last frame from MediaStore", e)
-                }
-            }
-
-            // Check fallback zip archive in app-private external files dir
-            val fallbackZip = File(context.getExternalFilesDir(null), "$sessionName.zip")
-            if (fallbackZip.isFile) {
-                try {
-                    java.util.zip.ZipFile(fallbackZip).use { zf ->
-                        val entries = zf.entries().asSequence()
-                            .filter { !it.isDirectory && isFrame(it.name) && it.name.endsWith(".jpg") }
-                            .sortedBy { it.name }
-                            .toList()
-                        if (entries.isNotEmpty()) {
-                            zf.getInputStream(entries.last()).use { stream ->
-                                return ensurePortraitBitmap(BitmapFactory.decodeStream(stream))
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to read last frame from fallback zip", e)
-                }
-            }
-
-            // Check MediaStore zip archive via ContentResolver
-            val zipId = queryMediaStoreZipId(context, sessionName)
-            if (zipId != null) {
-                val zipUri = ContentUris.withAppendedId(
-                    MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), zipId
-                )
-                try {
-                    context.contentResolver.openInputStream(zipUri)?.use { rawStream ->
-                        java.util.zip.ZipInputStream(rawStream).use { zis ->
-                            var entry = zis.nextEntry
-                            var lastBitmap: Bitmap? = null
-                            while (entry != null) {
-                                if (!entry.isDirectory && isFrame(entry.name) && entry.name.endsWith(".jpg")) {
-                                    val bytes = zis.readBytes()
-                                    lastBitmap = ensurePortraitBitmap(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+            // 2. Check local or Documents zip archive directly via findZipFile
+            if (resultPair == null) {
+                val zipFile = findZipFile(context, sessionName)
+                if (zipFile != null && zipFile.isFile) {
+                    try {
+                        java.util.zip.ZipFile(zipFile).use { zf ->
+                            val entries = zf.entries().asSequence()
+                                .filter { !it.isDirectory && isFrame(it.name) }
+                                .sortedBy { it.name }
+                                .toList()
+                            if (entries.isNotEmpty()) {
+                                val lastEntry = entries.last()
+                                zf.getInputStream(lastEntry).use { stream ->
+                                    val bmp = ensurePortraitBitmap(BitmapFactory.decodeStream(stream))
+                                    if (bmp != null) {
+                                        resultPair = Pair(bmp, lastEntry.name)
+                                    }
                                 }
-                                entry = zis.nextEntry
                             }
-                            if (lastBitmap != null) {
-                                return lastBitmap
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed reading last frame from zip $zipFile", e)
+                    }
+                }
+            }
+
+            // 3. Check MediaStore flat files
+            if (resultPair == null) {
+                val uri = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val projection = arrayOf(MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.DISPLAY_NAME)
+                val selection = "(${MediaStore.Files.FileColumns.RELATIVE_PATH} = ? OR ${MediaStore.Files.FileColumns.RELATIVE_PATH} = ?) AND ${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ? AND ${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ?"
+                val selectionArgs = arrayOf(
+                    "Documents/${DatasetWriter.ALBUM}/",
+                    "Documents/${DatasetWriter.ALBUM}",
+                    "${sessionName}_%",
+                    "%.jpg",
+                )
+                val frames = mutableListOf<Pair<Long, String>>()
+                try {
+                    context.contentResolver.query(uri, projection, selection, selectionArgs, "${MediaStore.Files.FileColumns.DISPLAY_NAME} ASC")?.use { cursor ->
+                        val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                        val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                        while (cursor.moveToNext()) {
+                            val dName = cursor.getString(nameCol) ?: continue
+                            val matches = if (scanFolder.isBlank()) {
+                                dName.contains("_images_frame_")
+                            } else if (scanFolder == "scan_0") {
+                                dName.startsWith("${sessionName}_scan_0_images_frame_") || dName.startsWith("${sessionName}_images_frame_")
+                            } else {
+                                dName.startsWith("${sessionName}_${scanFolder}_images_frame_")
+                            }
+                            if (matches) {
+                                frames.add(cursor.getLong(idCol) to dName)
                             }
                         }
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Failed to read last frame from MediaStore zip", e)
+                    Log.w(TAG, "Querying MediaStore for last frame failed", e)
+                }
+                if (frames.isNotEmpty()) {
+                    frames.sortBy { it.second }
+                    val lastEntry = frames.last()
+                    val lastUri = ContentUris.withAppendedId(uri, lastEntry.first)
+                    try {
+                        context.contentResolver.openInputStream(lastUri)?.use { input ->
+                            val bmp = ensurePortraitBitmap(BitmapFactory.decodeStream(input))
+                            if (bmp != null) {
+                                resultPair = Pair(bmp, lastEntry.second)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to decode last frame from MediaStore", e)
+                    }
                 }
             }
 
-            // Check property scan archives (if session belongs to a packaged property)
-            try {
-                val store = PropertyStore(context)
-                val room = store.roomScan(sessionName, scanFolder)
-                if (room != null) {
-                    val property = store.property(room.propertyId)
-                    if (property != null) {
-                        if (room.scanFolder.isNotBlank()) {
-                            val scanPrefix = "${room.scanFolder}/images/"
+            // 4. Check MediaStore zip archive via ContentResolver
+            if (resultPair == null) {
+                val zipId = queryMediaStoreZipId(context, sessionName)
+                if (zipId != null) {
+                    val zipUri = ContentUris.withAppendedId(
+                        MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), zipId
+                    )
+                    // 4a. Try random-access ZipFile via /proc/self/fd
+                    try {
+                        context.contentResolver.openFileDescriptor(zipUri, "r")?.use { pfd ->
+                            val fdFile = File("/proc/self/fd/${pfd.fd}")
+                            java.util.zip.ZipFile(fdFile).use { zf ->
+                                val entries = zf.entries().asSequence()
+                                    .filter { !it.isDirectory && isFrame(it.name) }
+                                    .sortedBy { it.name }
+                                    .toList()
+                                if (entries.isNotEmpty()) {
+                                    val lastEntry = entries.last()
+                                    zf.getInputStream(lastEntry).use { stream ->
+                                        val bmp = ensurePortraitBitmap(BitmapFactory.decodeStream(stream))
+                                        if (bmp != null) {
+                                            resultPair = Pair(bmp, lastEntry.name)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.d(TAG, "ZipFile via /proc/self/fd failed for last frame of $sessionName", e)
+                    }
+
+                    // 4b. Streaming fallback via two-pass ZipInputStream (fast header scan + single decode)
+                    if (resultPair == null) {
+                        try {
+                            var bestName = ""
+                            context.contentResolver.openInputStream(zipUri)?.use { rawStream ->
+                                java.util.zip.ZipInputStream(rawStream).use { zis ->
+                                    var entry = zis.nextEntry
+                                    while (entry != null) {
+                                        if (!entry.isDirectory && isFrame(entry.name)) {
+                                            if (entry.name > bestName) {
+                                                bestName = entry.name
+                                            }
+                                        }
+                                        entry = zis.nextEntry
+                                    }
+                                }
+                            }
+                            if (bestName.isNotEmpty()) {
+                                context.contentResolver.openInputStream(zipUri)?.use { secondStream ->
+                                    java.util.zip.ZipInputStream(secondStream).use { zis2 ->
+                                        var e2 = zis2.nextEntry
+                                        while (e2 != null) {
+                                            if (e2.name == bestName) {
+                                                val bytes = zis2.readBytes()
+                                                val bmp = ensurePortraitBitmap(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+                                                if (bmp != null) {
+                                                    resultPair = Pair(bmp, bestName)
+                                                }
+                                                break
+                                            }
+                                            e2 = zis2.nextEntry
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to read last frame from MediaStore zip stream", e)
+                        }
+                    }
+                }
+            }
+
+            // 5. Check property scan archives (if session belongs to a packaged property)
+            if (resultPair == null) {
+                try {
+                    val store = PropertyStore(context)
+                    val room = store.roomScan(sessionName, scanFolder.ifBlank { "scan_0" })
+                    if (room != null) {
+                        val property = store.property(room.propertyId)
+                        if (property != null) {
+                            val folderToCheck = room.scanFolder.ifBlank { "scan_0" }
+                            val scanPrefix = "$folderToCheck/images/"
                             val cleanAddress = property.address.replace(Regex("[^a-zA-Z0-9_-]"), "_").trim('_').ifEmpty { "property" }
                             val propZip = File(context.getExternalFilesDir(null), "${cleanAddress}_scan.zip")
                             if (propZip.isFile) {
@@ -880,7 +1329,10 @@ class ScanProcessor(private val context: Context? = null) {
                                             .maxByOrNull { it.name }
                                         if (entry != null) {
                                             zf.getInputStream(entry).use { stream ->
-                                                return ensurePortraitBitmap(BitmapFactory.decodeStream(stream))
+                                                val bmp = ensurePortraitBitmap(BitmapFactory.decodeStream(stream))
+                                                if (bmp != null) {
+                                                    resultPair = Pair(bmp, entry.name)
+                                                }
                                             }
                                         }
                                     }
@@ -890,12 +1342,52 @@ class ScanProcessor(private val context: Context? = null) {
                             }
                         }
                     }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed checking property store for last frame", e)
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed checking property store for last frame", e)
             }
 
-            return null
+            val pair = resultPair ?: return null
+            val bmp = pair.first
+            val path = pair.second
+
+            // Try to recover pose from trajectory.csv
+            var c2w: FloatArray? = null
+            val csvText = readTrajectoryCsv(context, sessionName, scanFolder)
+                ?: (if (scanFolder.isBlank() || scanFolder == "scan_0") readTrajectoryCsv(context, sessionName, "") else null)
+            if (!csvText.isNullOrBlank()) {
+                try {
+                    val lines = csvText.lines().filter { it.isNotBlank() && !it.startsWith("timestamp_ns") }
+                    val targetLine = lines.lastOrNull { line ->
+                        val parts = line.split(",")
+                        parts.size >= 10 && parts[9].trim() == "1"
+                    } ?: lines.lastOrNull()
+                    if (targetLine != null) {
+                        val parts = targetLine.split(",")
+                        if (parts.size >= 8) {
+                            val tx = parts[1].toFloat()
+                            val ty = parts[2].toFloat()
+                            val tz = parts[3].toFloat()
+                            val qx = parts[4].toFloat()
+                            val qy = parts[5].toFloat()
+                            val qz = parts[6].toFloat()
+                            val qw = parts[7].toFloat()
+                            c2w = DatasetFormat.cameraToWorld(tx, ty, tz, qx, qy, qz, qw)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed parsing trajectory.csv for fallback pose", e)
+                }
+            }
+
+            return RetainedFrame(
+                bitmap = bmp,
+                filePath = path,
+                transformMatrix = c2w,
+                frameIndex = -1,
+                sessionName = sessionName,
+                scanFolder = scanFolder,
+            )
         }
 
         fun openPointCloudStream(context: Context, sessionName: String, scanFolder: String = "scan_0"): InputStream? {
@@ -1245,6 +1737,7 @@ class ScanProcessor(private val context: Context? = null) {
                 // 1. Collect quality gate stats across frames in this scan folder (0.0 to 0.40 of folder budget)
                 val qGate = QualityGate(
                     relativeBlurThreshold = Tunables.qualityGateBlurThreshold,
+                    protectBoundaryAnchors = true,
                 )
                 val numCores = minOf(Runtime.getRuntime().availableProcessors(), 6)
                 val executor = java.util.concurrent.Executors.newFixedThreadPool(maxOf(1, numCores))
@@ -1320,10 +1813,11 @@ class ScanProcessor(private val context: Context? = null) {
                 folderProgress(0.45f)
 
                 // 2. Pre-COLMAP keyframe selection for this scan folder (0.45 to 0.55 of folder budget)
-                val keptIndices: List<Int> = if (Tunables.keyframeFilterEnabled) {
+                val rawKeptIndices: List<Int> = if (Tunables.keyframeFilterEnabled) {
                     val candidatePoseFrames = mutableListOf<KeyframeSelector.PoseFrame>()
                     for (i in 0 until totalIn) {
-                        if (!acceptedIdxSet.contains(i)) continue
+                        // Always include boundary frames (0 and totalIn - 1) as candidates so alignment anchors are never dropped
+                        if (!acceptedIdxSet.contains(i) && i != 0 && i != totalIn - 1) continue
                         val fObj = framesArr.getJSONObject(i)
                         val mArr = fObj.getJSONArray("transform_matrix")
                         val mat = FloatArray(16) { mIdx ->
@@ -1352,6 +1846,12 @@ class ScanProcessor(private val context: Context? = null) {
                 } else {
                     qResult.acceptedIndices
                 }
+
+                // Explicitly guarantee boundary anchor frames (0 and totalIn - 1) are always kept:
+                // Frame 0 is the starting scene pose, and totalIn - 1 is the latest taken frame at the
+                // doorway / transition point used for realigning the next room or scan.
+                val anchorIndices = if (totalIn > 0) listOfNotNull(0, (totalIn - 1).takeIf { it > 0 }) else emptyList()
+                val keptIndices: List<Int> = (rawKeptIndices + anchorIndices).distinct().sorted()
 
                 folderProgress(0.55f)
                 val keptSet = keptIndices.toHashSet()
@@ -1472,7 +1972,7 @@ class ScanProcessor(private val context: Context? = null) {
                 }
 
                 // Collect manifest hashes for this scan folder
-                listOf("transforms.json", "trajectory.csv", "coverage_summary.json", "focus_metadata.json", "pointcloud.ply").forEach { mName ->
+                listOf("transforms.json", "trajectory.csv", "coverage_summary.json", "focus_metadata.json", "exposure_metadata.json", "alignment_metadata.json", "pointcloud.ply").forEach { mName ->
                     val fullMPath = if (scanFolder.isEmpty()) mName else "$scanFolder/$mName"
                     accessor.openInput(fullMPath)?.use { stream ->
                         manifestHashes[fullMPath] = computeSha256(stream)

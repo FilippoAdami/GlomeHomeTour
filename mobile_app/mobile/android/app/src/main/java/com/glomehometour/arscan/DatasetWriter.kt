@@ -100,10 +100,25 @@ class DatasetWriter(private val context: Context, val sessionName: String) {
     val written = AtomicInteger()
     val droppedQueue = AtomicInteger()
 
+    data class AlignmentInfo(
+        val referenceSession: String,
+        val referenceScanFolder: String,
+        val referenceFramePath: String,
+        val referenceFrameIndex: Int,
+        val referenceTransformMatrix: FloatArray?,
+        val currentPoseMatrix: FloatArray? = null,
+        val relativeTransform: FloatArray? = null,
+    )
+
     class RoomData(
         val roomIndex: Int,
         val keyframes: ArrayList<DatasetFormat.Keyframe> = ArrayList(),
         val trajectory: StringBuilder = StringBuilder(1 shl 16).apply { append(DatasetFormat.TRAJECTORY_HEADER).append('\n') },
+        val trackingLossEvents: ArrayList<DatasetFormat.TrackingLossEvent> = ArrayList(),
+        val trackingChunks: ArrayList<DatasetFormat.TrackingChunk> = ArrayList<DatasetFormat.TrackingChunk>().apply {
+            add(DatasetFormat.TrackingChunk(0, 0, 0, System.nanoTime(), 0L))
+        },
+        var pendingLossEvent: DatasetFormat.TrackingLossEvent? = null,
         var summaryJson: String? = null,
         var fx: Float = 0f,
         var fy: Float = 0f,
@@ -114,6 +129,7 @@ class DatasetWriter(private val context: Context, val sessionName: String) {
         var k1: Float? = null,
         var k2: Float? = null,
         var pointCloudPly: ByteArray? = null,
+        var alignmentInfo: AlignmentInfo? = null,
     ) {
         val folderName: String get() = "scan_$roomIndex"
     }
@@ -147,6 +163,51 @@ class DatasetWriter(private val context: Context, val sessionName: String) {
         handler.post { probeSink() }
     }
 
+    fun recordTrackingLoss(timestampNs: Long, camPos: FloatArray) {
+        val currentFrameIdx = activeRoom.keyframes.size
+        activeRoom.pendingLossEvent = DatasetFormat.TrackingLossEvent(
+            lostTimestampNs = timestampNs,
+            recoveredTimestampNs = 0L,
+            lostFrameIdx = currentFrameIdx,
+            recoveredFrameIdx = currentFrameIdx,
+            lostCamPos = camPos.copyOf(),
+            recoveredCamPos = FloatArray(3),
+        )
+        val currentChunk = activeRoom.trackingChunks.lastOrNull()
+        if (currentChunk != null) {
+            currentChunk.endFrameIdx = currentFrameIdx
+            currentChunk.endTimestampNs = timestampNs
+        }
+    }
+
+    fun recordTrackingRecovery(timestampNs: Long, camPos: FloatArray) {
+        val currentFrameIdx = activeRoom.keyframes.size
+        val pending = activeRoom.pendingLossEvent
+        if (pending != null) {
+            val completedEvent = pending.copy(
+                recoveredTimestampNs = timestampNs,
+                recoveredFrameIdx = currentFrameIdx,
+                recoveredCamPos = camPos.copyOf(),
+            )
+            activeRoom.trackingLossEvents.add(completedEvent)
+            activeRoom.pendingLossEvent = null
+        }
+        val nextChunkId = activeRoom.trackingChunks.size
+        activeRoom.trackingChunks.add(
+            DatasetFormat.TrackingChunk(
+                chunkId = nextChunkId,
+                startFrameIdx = currentFrameIdx,
+                endFrameIdx = currentFrameIdx,
+                startTimestampNs = timestampNs,
+                endTimestampNs = 0L,
+            )
+        )
+    }
+
+    fun recordAlignment(alignment: AlignmentInfo) {
+        activeRoom.alignmentInfo = alignment
+    }
+
     /** GL thread. Every tracked frame, exported or not (SPEC A5). */
     fun addPose(
         timestampNs: Long, tx: Float, ty: Float, tz: Float,
@@ -175,6 +236,9 @@ class DatasetWriter(private val context: Context, val sessionName: String) {
         focalLengthMm: Float = 0f,
         compassHeadingDeg: Float? = null,
         numPoints: Int = 0,
+        chunkId: Int = 0,
+        exposureTimeNs: Long = 0L,
+        isoSensitivity: Int = 0,
     ): Boolean {
         if (queued.get() >= MAX_QUEUED) {
             droppedQueue.incrementAndGet()
@@ -203,8 +267,15 @@ class DatasetWriter(private val context: Context, val sessionName: String) {
                 name, matrix, timestampNs, fx, fy, cx, cy,
                 focusDistanceDiopters, afState, afMode, focalLengthMm, compassHeadingDeg,
                 numPoints = numPoints,
+                chunkId = chunkId,
+                exposureTimeNs = exposureTimeNs,
+                isoSensitivity = isoSensitivity,
             )
         )
+        activeRoom.trackingChunks.lastOrNull()?.let {
+            it.endFrameIdx = activeRoom.keyframes.size
+            it.endTimestampNs = timestampNs
+        }
         val folder = activeRoom.folderName
         queued.incrementAndGet()
         val accepted = handler.post {
@@ -241,6 +312,13 @@ class DatasetWriter(private val context: Context, val sessionName: String) {
         k1: Float? = null, k2: Float? = null,
         pointCloudPly: ByteArray? = null,
     ) {
+        val lastChunk = activeRoom.trackingChunks.lastOrNull()
+        if (lastChunk != null) {
+            lastChunk.endFrameIdx = activeRoom.keyframes.size
+            if (lastChunk.endTimestampNs == 0L) {
+                lastChunk.endTimestampNs = System.nanoTime()
+            }
+        }
         activeRoom.fx = fx
         activeRoom.fy = fy
         activeRoom.cx = cx
@@ -310,29 +388,100 @@ class DatasetWriter(private val context: Context, val sessionName: String) {
         val roomSnapshots = allRooms.map { room ->
             val transforms = DatasetFormat.transformsJson(
                 room.fx, room.fy, room.cx, room.cy, room.width, room.height,
-                room.keyframes, room.k1, room.k2
+                room.keyframes, room.k1, room.k2,
+                room.trackingLossEvents, room.trackingChunks,
             )
             val csv = room.trajectory.toString()
             val focusJson = DatasetFormat.focusMetadataJson(room.keyframes)
+            val exposureJson = DatasetFormat.exposureMetadataJson(room.keyframes)
+            val alignmentJson = room.alignmentInfo?.let { alignmentMetadataJson(it) }
             val summary = room.summaryJson ?: summaryJson
             val ply = room.pointCloudPly
-            Triple(room.folderName, Triple(transforms, csv, focusJson), Pair(summary, ply))
+            RoomSnapshot(room.folderName, transforms, csv, focusJson, exposureJson, alignmentJson, summary, ply)
         }
         val accepted = handler.post {
-            for ((folder, manifests, extra) in roomSnapshots) {
-                val (transforms, csv, focusJson) = manifests
-                val (summary, ply) = extra
-                writeText("$folder/transforms.json", "application/json", transforms)
-                writeText("$folder/trajectory.csv", "text/csv", csv)
-                writeText("$folder/coverage_summary.json", "application/json", summary)
-                writeText("$folder/focus_metadata.json", "application/json", focusJson)
-                if (ply != null && ply.isNotEmpty()) {
-                    writeBytes("$folder/pointcloud.ply", "application/octet-stream", ply)
+            for (snap in roomSnapshots) {
+                writeText("${snap.folder}/transforms.json", "application/json", snap.transforms)
+                writeText("${snap.folder}/trajectory.csv", "text/csv", snap.csv)
+                writeText("${snap.folder}/coverage_summary.json", "application/json", snap.summary)
+                writeText("${snap.folder}/focus_metadata.json", "application/json", snap.focusJson)
+                writeText("${snap.folder}/exposure_metadata.json", "application/json", snap.exposureJson)
+                if (snap.alignmentJson != null) {
+                    writeText("${snap.folder}/alignment_metadata.json", "application/json", snap.alignmentJson)
+                }
+                if (snap.ply != null && snap.ply.isNotEmpty()) {
+                    writeBytes("${snap.folder}/pointcloud.ply", "application/octet-stream", snap.ply)
                 }
             }
             onDone(destination, writeFailures.get() == 0)
         }
         if (!accepted) onDone(destination, false)
+    }
+
+    private class RoomSnapshot(
+        val folder: String,
+        val transforms: String,
+        val csv: String,
+        val focusJson: String,
+        val exposureJson: String,
+        val alignmentJson: String?,
+        val summary: String,
+        val ply: ByteArray?,
+    )
+
+    private fun alignmentMetadataJson(alignment: AlignmentInfo): String = buildString {
+        append("{\n")
+        append("  \"aligned\": true,\n")
+        append("  \"reference_session\": \"${alignment.referenceSession}\",\n")
+        append("  \"reference_scan_folder\": \"${alignment.referenceScanFolder}\",\n")
+        append("  \"reference_frame_path\": \"${alignment.referenceFramePath}\",\n")
+        append("  \"reference_frame_index\": ${alignment.referenceFrameIndex}")
+        if (alignment.referenceTransformMatrix != null) {
+            append(",\n  \"reference_transform_matrix\": [\n")
+            val mat = alignment.referenceTransformMatrix
+            for (r in 0 until 4) {
+                append("    [")
+                for (c in 0 until 4) {
+                    append(mat[r * 4 + c])
+                    if (c < 3) append(", ")
+                }
+                append("]")
+                if (r < 3) append(",")
+                append("\n")
+            }
+            append("  ]")
+        }
+        if (alignment.currentPoseMatrix != null) {
+            append(",\n  \"aligned_current_pose\": [\n")
+            val mat = alignment.currentPoseMatrix
+            for (r in 0 until 4) {
+                append("    [")
+                for (c in 0 until 4) {
+                    append(mat[r * 4 + c])
+                    if (c < 3) append(", ")
+                }
+                append("]")
+                if (r < 3) append(",")
+                append("\n")
+            }
+            append("  ]")
+        }
+        if (alignment.relativeTransform != null) {
+            append(",\n  \"relative_transform\": [\n")
+            val mat = alignment.relativeTransform
+            for (r in 0 until 4) {
+                append("    [")
+                for (c in 0 until 4) {
+                    append(mat[r * 4 + c])
+                    if (c < 3) append(", ")
+                }
+                append("]")
+                if (r < 3) append(",")
+                append("\n")
+            }
+            append("  ]")
+        }
+        append("\n}\n")
     }
 
     fun shutdown() {

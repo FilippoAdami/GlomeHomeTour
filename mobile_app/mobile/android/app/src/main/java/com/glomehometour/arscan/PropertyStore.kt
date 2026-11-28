@@ -34,6 +34,10 @@ class PropertyStore(context: Context) {
         val createdAtMs: Long = System.currentTimeMillis(),
         var uploadStatus: UploadStatus = UploadStatus.LOCAL_ONLY,
         var isProcessed: Boolean = false,
+        var shareId: String? = null,
+        var shareUrl: String? = null,
+        var pipelineStatus: String? = null,
+        var pipelineStage: String? = null,
     )
 
     data class RoomScan(
@@ -120,6 +124,22 @@ class PropertyStore(context: Context) {
         rooms.removeAll { it.sessionName == sessionName && (scanFolder == null || it.scanFolder == scanFolder) }
     }
 
+    /** Computes the next ascending default room number across existing rooms for this property. */
+    fun nextDefaultRoomNumber(propertyId: String?): Int {
+        if (propertyId.isNullOrBlank()) return 1
+        val currentRooms = rooms(propertyId)
+        val roomRegex = Regex("""Room\s+(\d+)""", RegexOption.IGNORE_CASE)
+        var maxNum = 0
+        for (r in currentRooms) {
+            val m = roomRegex.matchEntire(r.label.trim())
+            if (m != null) {
+                val num = m.groupValues[1].toIntOrNull() ?: 0
+                if (num > maxNum) maxNum = num
+            }
+        }
+        return if (maxNum > 0) maxNum + 1 else currentRooms.size + 1
+    }
+
     /** Expands the pre-folder-aware single index row when its archive contains several rooms. */
     fun expandLegacyRooms(propertyId: String, sessionName: String, scanFolders: List<String>) = mutate { _, rooms ->
         val matching = rooms.filter { it.propertyId == propertyId && it.sessionName == sessionName }
@@ -148,14 +168,52 @@ class PropertyStore(context: Context) {
     }
 
     fun expandLegacyRoomFolders(context: Context, propertyId: String) {
-        for (room in rooms(propertyId).filter { it.scanFolder.isBlank() }.distinctBy { it.sessionName }) {
+        syncPropertyRooms(context, propertyId)
+    }
+
+    /**
+     * Inspects on-disk/MediaStore storage for all sessions linked to this property and
+     * automatically adds any missing scan folders (e.g. scan_0, scan_1, etc.) as RoomScan rows.
+     */
+    fun syncPropertyRooms(context: Context, propertyId: String) {
+        val currentRooms = rooms(propertyId)
+        val distinctSessions = currentRooms.map { it.sessionName }.distinct()
+        for (session in distinctSessions) {
             val folders = try {
-                ScanProcessor.listScanFolders(context, room.sessionName)
+                ScanProcessor.listScanFolders(context, session)
             } catch (e: Exception) {
-                Log.w(TAG, "Could not expand room folders for ${room.sessionName}", e)
+                Log.w(TAG, "Could not list scan folders for $session during sync", e)
                 emptyList()
             }
-            expandLegacyRooms(propertyId, room.sessionName, folders)
+            if (folders.isEmpty()) continue
+
+            mutate { _, rooms ->
+                val existingForSession = rooms.filter { it.propertyId == propertyId && it.sessionName == session }
+
+                // If single legacy row with blank folder exists, update it to first folder
+                val blankRow = existingForSession.firstOrNull { it.scanFolder.isBlank() }
+                if (blankRow != null && folders.isNotEmpty()) {
+                    blankRow.scanFolder = folders.first()
+                }
+
+                // Check for any folders on disk that lack a room row
+                val updatedIndexed = rooms.filter { it.propertyId == propertyId && it.sessionName == session }
+                    .map { it.scanFolder }.toSet()
+                val missingFolders = folders.filter { !updatedIndexed.contains(it) }
+
+                for (folder in missingFolders) {
+                    val nextNum = nextDefaultRoomNumber(propertyId)
+                    rooms.add(
+                        RoomScan(
+                            propertyId = propertyId,
+                            label = "Room $nextNum",
+                            sessionName = session,
+                            scanFolder = folder,
+                            status = ScanStatus.DONE,
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -189,6 +247,10 @@ class PropertyStore(context: Context) {
                     createdAtMs = o.optLong("created_at_ms"),
                     uploadStatus = enumOr(o.optString("upload_status"), UploadStatus.LOCAL_ONLY),
                     isProcessed = o.optBoolean("is_processed", false),
+                    shareId = o.optString("share_id").takeIf { it.isNotEmpty() },
+                    shareUrl = o.optString("share_url").takeIf { it.isNotEmpty() },
+                    pipelineStatus = o.optString("pipeline_status").takeIf { it.isNotEmpty() },
+                    pipelineStage = o.optString("pipeline_stage").takeIf { it.isNotEmpty() },
                 )
             }
             val rooms = root.optJSONArray("rooms").mapObjects { o ->
@@ -224,6 +286,10 @@ class PropertyStore(context: Context) {
                 put("created_at_ms", p.createdAtMs)
                 put("upload_status", p.uploadStatus.name)
                 put("is_processed", p.isProcessed)
+                put("share_id", p.shareId ?: "")
+                put("share_url", p.shareUrl ?: "")
+                put("pipeline_status", p.pipelineStatus ?: "")
+                put("pipeline_stage", p.pipelineStage ?: "")
             })
         })
         root.put("rooms", JSONArray().apply {

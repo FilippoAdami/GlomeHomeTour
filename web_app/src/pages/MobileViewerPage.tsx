@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { ThreeViewer } from '../components/ThreeViewer';
-import { API_BASE } from '../lib/api';
+import { api, API_BASE } from '../lib/api';
 
 export default function MobileViewerPage() {
   const { propertyId = '' } = useParams();
@@ -10,9 +10,25 @@ export default function MobileViewerPage() {
   useEffect(() => {
     let cancelled = false;
     let timer: number;
-    const checkAssets = async () => {
+
+    const check = async () => {
+      try {
+        const prop = await api.getPublicProperty(propertyId).catch(() => api.getTour(propertyId));
+        if (!cancelled && prop && (prop.meshUrl || prop.splatUrl)) {
+          const mesh = prop.meshUrl
+            ? (prop.meshUrl.startsWith('http') ? prop.meshUrl : `${API_BASE}${prop.meshUrl}`)
+            : '';
+          const splat = prop.splatUrl
+            ? (prop.splatUrl.startsWith('http') ? prop.splatUrl : `${API_BASE}${prop.splatUrl}`)
+            : '';
+          setAssets({ mesh, splat });
+          return;
+        }
+      } catch {
+        // Fallback to static check
+      }
+
       const base = `${API_BASE}/static/outputs/${encodeURIComponent(propertyId)}`;
-      let found = false;
       try {
         const [obj, meshPly, splat] = await Promise.all([
           fetch(`${base}/mesh_web.obj`, { method: 'HEAD' }),
@@ -20,14 +36,16 @@ export default function MobileViewerPage() {
           fetch(`${base}/splat.ply`, { method: 'HEAD' }),
         ]);
         const meshUrl = obj.ok ? `${base}/mesh_web.obj` : meshPly.ok ? `${base}/mesh.ply` : null;
-        found = meshUrl !== null && splat.ok;
-        if (!cancelled && found && meshUrl) setAssets({ mesh: meshUrl, splat: `${base}/splat.ply` });
-      } catch {
-        // Pipeline may still be writing both output files.
-      }
-      if (!cancelled && !found) timer = window.setTimeout(checkAssets, 3000);
+        if (!cancelled && meshUrl && splat.ok) {
+          setAssets({ mesh: meshUrl, splat: `${base}/splat.ply` });
+          return;
+        }
+      } catch {}
+
+      if (!cancelled) timer = window.setTimeout(check, 3000);
     };
-    void checkAssets();
+
+    void check();
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -35,11 +53,16 @@ export default function MobileViewerPage() {
   }, [propertyId]);
 
   if (!assets) {
-    return <main className="flex h-screen items-center justify-center bg-slate-950 text-white">
-      <p>Preparing your mesh and Gaussian splat…</p>
-    </main>;
+    return (
+      <main className="flex h-screen items-center justify-center bg-slate-950 text-white">
+        <p>Preparing your mesh and Gaussian splat…</p>
+      </main>
+    );
   }
-  return <main className="h-screen w-screen bg-slate-950">
-    <ThreeViewer meshUrl={assets.mesh} splatUrl={assets.splat} initialMode="splat" />
-  </main>;
+  return (
+    <main className="h-screen w-screen bg-slate-950">
+      <ThreeViewer meshUrl={assets.mesh} splatUrl={assets.splat} initialMode="splat" />
+    </main>
+  );
 }
+

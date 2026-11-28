@@ -1,8 +1,8 @@
 # Pose Refinement and Scene Geometry
 
-`01_poses_refinment` is backend pipeline step **1** (the project calls it `colmap`; the directory keeps its historical spelling). It processes each scan independently. For ARCore captures, it runs image-only COLMAP, first excluding images with fewer than 200 extracted SIFT keypoints from matching and mapping. Direct-COLMAP captures keep their supplied poses. Both routes then remove unregistered images and frames with fewer than 30 triangulated 3D observations. When ARCore metric calibration is reliable, the stage applies the metres-per-COLMAP-unit factor directly to sparse points and camera translations; the resulting sparse model, PLY and transforms are in metres. Without a reliable calibration—including direct-COLMAP input—the model remains in COLMAP units. The cloud is then cleaned and axis-aligned with minimum Y at zero, and the same rigid alignment is applied to the COLMAP poses. `metric_scale.json` records the calibration evidence; it is not a scale that later stages should apply again.
+`01_poses_refinment` is backend pipeline step **1** (the project calls it `colmap`; the directory keeps its historical spelling). Multi-scan workspaces process COLMAP scans serially by default: the next scan starts matching and mapping while the previous scan's CPU-only calibration, sparse-cloud cleanup, and publication finish. This keeps one LightGlue model resident across scans. `--max-workers > 1` is an explicit concurrent mode and uses a separate process-local matcher cache per worker. For ARCore captures, reconstruction uses COLMAP with SIFT features and native PyTorch LightGlue matching (`SIFT_LIGHTGLUE`) on GPU (AMD ROCm / CUDA), falling back to CPU if GPU acceleration is unavailable. Images with fewer than 200 SIFT keypoints are excluded before matching and mapping. Direct-COLMAP captures keep their supplied poses and skip feature matching. Both routes prune unregistered model entries and frames with fewer than 30 triangulated 3D observations via an in-memory observation cascade. Every source image remains in `images/` for downstream compatibility, and Phase 1 also publishes hard-linked `registered_frames/` and `unregistered_frames/` folders via multithreaded staging to show the final registration split. Only registered frames receive camera poses in `transforms.json` and enter the sparse model. When ARCore metric calibration is reliable, the stage applies the metres-per-COLMAP-unit factor directly to sparse points and camera translations; the resulting sparse model, PLY and transforms are in metres. Without a reliable calibration—including direct-COLMAP input—the model remains in COLMAP units. The cloud is then cleaned and axis-aligned with minimum Y at zero, and the same rigid alignment is applied to the COLMAP poses. `metric_scale.json` records the calibration evidence; it is not a scale that later stages should apply again.
 
-The production entry point is `step_colmap.py`. A single scan may have its result manifest at the workspace root; multi-scan ingestion writes one under each `scan_N/` folder. Other files in this directory are standalone tools and are not invoked by the production step.
+The production entry point is `step_colmap.py`. A single scan may have its result manifest at the workspace root; multi-scan ingestion writes one under each `scan_N/` folder. GPU LightGlue matching is implemented in `pytorch_lightglue_matcher.py` and invoked directly by `step_colmap.py`. Other files in this directory are standalone tools and are not invoked by the production step.
 
 ## Pipeline flow
 
@@ -10,50 +10,79 @@ The production entry point is `step_colmap.py`. A single scan may have its resul
 each ingestion_results.json + its relative image/pose/model paths
                     │
                     ├── source_format: arcore / arcore_app_certified
-                    │     SIFT → remove <200-keypoint images → match → image-only mapper
+                    │     SIFT → remove <200-keypoint images → exhaustive LightGlue matching → COLMAP mapper
                     │
                     └── source_format: colmap
                           load supplied model → feature-count filter
                     │
                     ▼
-          remove unregistered images and those with <30 triangulated observations
+          prune unregistered model entries and frames with <30 triangulated observations
           for ARCore: estimate scale from consistent early ARCore/COLMAP steps
           if reliable, scale sparse points and camera translations into metres
           clean cloud → align walls to X/Z and minimum cloud Y to zero
-          apply rigid alignment to COLMAP poses; regenerate transforms.json
+          apply rigid alignment to COLMAP poses
+          ├── sparse/0/ contains registered cameras and the sparse 3D point cloud
+          ├── transforms.json contains only registered camera poses
+          ├── registered_frames/ contains registered source images
+          ├── unregistered_frames/ contains images absent from the final model
+          ├── frame_matches/ retains verified pair evidence for every source image
+          └── images/ retains every source image for existing downstream steps
+              └── Phase 2 uses registered poses; recovery can access all images
 ```
 
 ### Inputs and outputs
 
-Each scan is selected from its `ingestion_results.json`; paths are relative to that scan. For ARCore captures, only the images are used for feature extraction, matching, mapping, and bundle adjustment. ARCore poses and position priors are not passed to COLMAP. The existing `transforms.json` supplies frame names, timestamps, and optional compass readings, then is rewritten with the final COLMAP poses and intrinsics. The continuous `trajectory.csv` is retained as source capture metadata and is not transformed or used as a pose source. For direct COLMAP input, the supplied sparse model is filtered without remapping. `--matcher` selects spatial candidate matching (default), exhaustive matching, or sequential matching for ARCore captures.
+Each scan is selected from its `ingestion_results.json`; paths are relative to that scan. For ARCore captures, COLMAP initializes its shared camera from the recorded intrinsics (averaging focal lengths for `SIMPLE_PINHOLE`) and refines its focal length during reconstruction. SIFT features are matched by LightGlue by default. The default `--matcher exhaustive` tests every image pair. `--matcher spatial` remains available for sequential matching plus camera-position-based spatial matching; `--matcher sequential` uses only the temporal window. ARCore positions select candidate pairs only in spatial mode; poses and position priors are not passed to the mapper or bundle adjustment. `COLMAP_FEATURE_MATCHING_TYPE` and `COLMAP_FEATURE_MATCHING_USE_GPU` can override the feature matcher and its device for controlled runs. `images/` retains every input image for existing downstream steps; `registered_frames/` and `unregistered_frames/` provide separate hard-linked folders for the final registration split. The existing `transforms.json` supplies frame names, timestamps, and optional compass readings, then is rewritten with final COLMAP poses and intrinsics. The continuous `trajectory.csv` is retained as source capture metadata and is not transformed or used as a pose source. For direct COLMAP input, the supplied sparse model is filtered without remapping.
 
-#### Spatial Candidate Pairing (Default Matcher)
+The matcher configuration is included in the Phase 1 input signature. Existing outputs from the previous matcher configuration are marked stale and will be rebuilt the next time Phase 1 runs.
 
-Instead of testing all $O(N^2)$ exhaustive image pairs across the entire capture (~110,000 pairs for 470 frames, where >90% yield zero overlap across distant rooms), **Spatial Candidate Pairing** combines a sequential temporal window ($\pm 20$ frames) along the capture timeline with coarse ARCore camera positions as a 3D distance filter ($R \le 3.5\text{ m}$, up to 80 neighbors). This evaluates only ~11,000 candidate pairs ($10\times$ fewer pairs to evaluate). Because indoor line-of-sight is physically bounded by walls and room dimensions, cameras separated by $>3.5\text{ m}$ cannot share visual features anyway; thus, 100% of legitimate cross-pass loop closures are checked, while eliminating accidental false-positive matches between repetitive textures in distant rooms. Crucially, before bundle adjustment begins, all pose priors are completely purged from the COLMAP database: camera orientations, translations, and 3D points are solved 100% from visual feature correspondences without any ARCore drift contamination.
+#### Hybrid Stratified Pairing (Default Pair Search: Option 1 + Strategy 1 + Strategy 2)
 
-To ensure processing comfortably finishes **sub-5 minutes** on standard captures (~4.5 min), Global Bundle Adjustment triggering ratios are tuned via `--Mapper.ba_global_frames_ratio 1.25` and `--Mapper.ba_global_points_ratio 1.25`. This reduces the frequency of expensive full-scene Ceres Solver optimizations while the model grows, achieving virtually identical coverage and point counts to exhaustive matching (445 vs. 446 frames, 105k vs. 108k points) at roughly half the runtime (~4.6 min vs. 8.2 min).
+For captures with $>50$ images, the engine defaults to **Hybrid Stratified Matching** combining:
+1. **Tier-1 Native GPU Sequential Matcher ($k=15$):** Formulates the dense temporal visual chain with zero PyTorch overhead.
+2. **Tier-2 DINOv2 Semantic Loop Closures with Anchor Subsampling ($S=2$):** Generates candidate pairs between alternating anchor frames ($S=2$) and non-local target frames using adaptive cosine similarity thresholds ($[0.35, 0.70]$), combined with **Sequential Gap Rescue** ($k=8$, $<20$ inliers) to strengthen weak visual segments.
+3. **VIO Optical-Axis Candidate Gate (Strategy 1, $\theta_{\text{optical}} \le 65.0^\circ$):** Candidate non-local pairs proposed by DINOv2 are filtered by their VIO forward viewing vectors before matching:
+   $$\theta_{\text{optical}} = \arccos\left(\mathbf{v}_i \cdot \mathbf{v}_j\right) \le 65.0^\circ$$
+   Opposite or orthogonal views that cannot share a reliable planar perspective are rejected upfront, avoiding wasteful LightGlue inference and preventing perceptual aliasing across opposing room sides.
+4. **GPU PyTorch LightGlue Matching:** Resolves deep transformer-based correspondence only on the surviving stratified candidate pairs, scaling quasi-linearly ($O(N)$) rather than quadratically ($O(N^2)$).
+5. **VIO Relative-Rotation Consistency Filter (Strategy 2, $\Delta \theta \le 30.0^\circ$):** To eliminate perceptual aliasing and false loop closures caused by repetitive indoor structures (such as identical trim, baseboards, or symmetrical windows on perpendicular walls that fold $90^\circ$ corners in bundle adjustment), every non-local verified two-view geometry ($E$ matrix) is decomposed via `cv2.recoverPose`. The estimated relative rotation is verified against the capture device's physical VIO orientation:
+   $$\Delta \theta = \arccos\left(\text{clip}\left(\frac{\text{tr}(\mathbf{R}_{\text{est}} \mathbf{R}_{\text{rel\_vio}}^T) - 1}{2}, -1, 1\right)\right)$$
+   Any non-local pair with rotational discrepancy $\Delta \theta > 30.0^\circ$ is purged from the database prior to mapping, while strictly preserving the sequential tracking chain ($k \le 15$) to tolerate true rapid physical cornering.
+6. **Pass 2 Targeted Exhaustive Rescue:** If any frames fail Pass 1 mapping ($\le \max(50, 20\%\text{ of scene})$), an automated rescue pass tests unregistered frames against registered frames via LightGlue under the same dual VIO gates ($\theta_{\text{optical}} \le 65^\circ$, $\Delta \theta \le 30^\circ$) to maximize reconstruction completeness.
+
+Full brute-force exhaustive pairing remains available via `--force-exhaustive`.
+
+Global Bundle Adjustment triggering ratios are tuned to `--Mapper.ba_global_frames_ratio 1.5`, `--Mapper.ba_global_points_ratio 1.5`, and `--Mapper.ba_global_max_refinements 1` to reduce full-scene Ceres Solver re-linearization overhead by $>30\%$ without compromising trajectory rigidity. An automatic trajectory outlier pruning filter (`COLMAP_MAX_TRAJECTORY_RADIUS=15.0m`, `COLMAP_MAX_CONSECUTIVE_STEP=5.0m`) eliminates unphysical fallback coordinate glitches.
+
+PyTorch LightGlue matching (`pytorch_lightglue_matcher.py`) maintains a process-level resident model cache in GPU VRAM (`_MATCHER_CACHE`). The default serial scan schedule reuses those weights across scans and clears the cache after the final scan. Furthermore, `step_colmap.py` coordinates upfront multi-scan model staging: if any scans require DINOv2 visual embeddings, `step_panoptic2d.py` runs a batched upfront pass (SAM 2.1 Pass 1 across all scans, followed by DINOv2 Pass 2 across all scans) so neural weights are loaded exactly once rather than thrashing per scan. Each scan's CPU finalization (point cloud cleanup, alignment, and transforms staging) overlaps in a background thread with the next scan's GPU matching and mapping.
+
+Every atomic stage duration (`feature_extraction_s`, `sequential_matching_s`, `dinov2_pairing_s`, `lightglue_matching_s`, `pass1_mapper_s`, `pass2_rescue_matching_s`, `pass2_mapper_s`, `calibration_cleanup_s`, `total_scan_s`) is recorded into both `<scan>/pipeline_stats.json` and the shared `<workspace>/pipeline_stats.json`. In addition, registration completeness ratios are logged for each scan: `registered_over_total` (`registered / total`) and `retained_over_registered` (`retained / registered`).
 
 The step writes or updates:
 
 | Path | Contents |
 | --- | --- |
-| `<scan>/images/` | Kept images. ARCore images with fewer than 200 extracted SIFT keypoints and either-route images with fewer than 30 triangulated 3D observations are removed. |
+| `<scan>/images/` | Every source image, retained for downstream compatibility and post-Phase-2 recovery. |
+| `<scan>/registered_frames/` | Hard-linked source images present in the final filtered COLMAP model. |
+| `<scan>/unregistered_frames/` | Hard-linked source images absent from the final filtered model, including SIFT-prefiltered images. Empty when all source images register. |
+| `<scan>/frame_matches/` | `index.json` maps every source image to a per-frame JSON record listing tentative and geometrically verified match peers and counts, including unregistered images. For image-only COLMAP, `colmap_matches.db` retains keypoints, tentative match rows, and verified feature-index correspondences. A SIFT-prefiltered frame records its rejection reason; direct-COLMAP input records that it has no feature database. |
 | `<scan>/sparse/0/{cameras,images,points3D}.{txt,bin}` | Filtered COLMAP model, with points and camera poses transformed into the final aligned world frame. |
 | `<scan>/sparse/0/points3D.ply` | Voxel-deduplicated and statistical-outlier-filtered initialization cloud, transformed with the sparse model. |
 | `<scan>/metric_scale.json` | Early ARCore/COLMAP step-length calibration, rejected-transition evidence, scale-application status, and output units. This is an audit report; the factor is already applied to the sparse model and poses when calibration is available. |
 | `<scan>/transforms.json` | For ARCore-origin captures, frame timestamps plus camera-to-world poses and intrinsics generated from the final COLMAP model. |
 | `<scan>/trajectory.csv` | Original ARCore capture trajectory, retained unchanged as metadata; it does not align with the image-only COLMAP world. |
 | `<scan>/ingestion_results.json` | Updated to `poses_format: colmap` and point `colmap_model_path` to `sparse/0` after this stage succeeds. `source_format` still records how ingestion received the capture. |
+| `<scan>/colmap_stage_manifest.json` | Stage version, input-content signature, output model identity, and exact registered/unregistered image partition; used to detect stale or incomplete Phase-1 outputs before skipping a rerun. |
 
 After editing text poses, the stage removes old binary and rig/frame records before
 rebuilding the binary model. COLMAP infers fresh per-image frames from the final
 image poses; stale `frames.txt` would otherwise override `images.txt`.
 
-COLMAP databases, reports, and intermediate models stay in scratch storage. Visualizations, stage-specific folders, and discard folders are not produced. On ARCore-origin scans, images with fewer than 200 extracted SIFT keypoints are removed from the feature database before matching, saving matching and mapping work; this does not save feature-extraction time. The prefilter is not applied to direct-COLMAP scans, which skip SIFT extraction. Both routes then remove frames with fewer than 30 triangulated 3D observations. The stage repeats this second check after pruning tracks, since deleting one image can lower another image's observation count. Monocular COLMAP starts with arbitrary scale; wall alignment and moving minimum Y to zero only set orientation and origin. A validated ARCore calibration converts the output to metres; direct-COLMAP inputs remain in arbitrary units. When it replaces a model, the stage clears downstream `depth`, `train`, and `mesh` completion records so the pipeline recomputes them, while leaving their existing artifacts on disk.
+COLMAP reports and intermediate models stay in scratch storage. The image-only path retains its compact recovery match output under `frame_matches/`; the copied database is required when recovery needs the actual feature-index correspondence arrays. The registered/unregistered image folders use hard links created concurrently via `ThreadPoolExecutor` to avoid duplicating image storage. On ARCore-origin scans, images with fewer than 200 extracted SIFT keypoints are removed from the feature database before matching, saving matching and mapping work; this does not save feature-extraction time. The prefilter is not applied to direct-COLMAP scans, which skip SIFT extraction. Both routes then remove frames with fewer than 30 triangulated 3D observations. Rather than iteratively shelling out to COLMAP `image_deleter` and `model_converter`, the stage computes the full observation track pruning cascade in memory and executes a single model pruning pass. Monocular COLMAP starts with arbitrary scale; wall alignment and moving minimum Y to zero only set orientation and origin. A validated ARCore calibration converts the output to metres; direct-COLMAP inputs remain in arbitrary units. When it replaces a model, the stage clears downstream `depth`, `train`, and `mesh` completion records so the pipeline recomputes them, while leaving their existing artifacts on disk. By default scans are processed serially for COLMAP (`--max-workers 1`) while the previous scan's CPU cleanup and publication overlap the next scan's matching and mapping. Higher `--max-workers` values opt into concurrent `ProcessPoolExecutor` workers with separate process-local LightGlue caches.
 
 ## Coordinate and processing notes
 
-For ARCore-origin captures, ingestion transforms are not read as poses or intrinsics by COLMAP; only frame names and timestamps are carried into the output manifest. COLMAP estimates a shared `SIMPLE_PINHOLE` camera and all camera poses from the ordered images. Direct-COLMAP input skips feature extraction, matching, and pose refinement; it only filters the supplied model by tracked 3D observations.
+For ARCore-origin captures, COLMAP initializes a shared `SIMPLE_PINHOLE` camera from the recorded intrinsics and estimates its focal length and camera poses from the ordered images. Direct-COLMAP input skips feature extraction, matching, and pose refinement; it only filters the supplied model by tracked 3D observations.
 
 After image filtering, ARCore-origin scans estimate metres per COLMAP unit from corresponding early ARCore and COLMAP camera-center motion. Large adjacent-step disagreements are rejected and split the trajectory; the estimate then uses within-segment baselines to avoid carrying a detected local drift into scale calibration. The report records the accepted and rejected steps, robust estimate and consistency statistics. When the estimate is available, the factor is applied uniformly to every sparse 3D point and camera translation before cloud cleanup and axis alignment; the regenerated binary/text model, PLY and `transforms.json` therefore contain metric coordinates. The depth phase consumes those coordinates as-is and must not apply the recorded factor again. Direct-COLMAP scans have no ARCore scale reference and remain in arbitrary COLMAP units. This metric estimate is grounded in ARCore motion, not an independent surveyed room dimension.
 
@@ -76,16 +105,29 @@ Both routes estimate up from the consensus camera-up direction and fail if camer
 | `scale_colmap_model(sparse_dir, scale)` | Text COLMAP model and metres-per-unit factor → multiplies point coordinates and camera translations uniformly, leaving rotations unchanged. |
 | `_run_colmap(command)` | COLMAP argument list → runs the executable with the backend subprocess environment and raises on failure. |
 | `discard_low_sift_images(database)` | COLMAP feature database → removes images and their extracted features when fewer than 200 keypoints were detected; returns rejected basenames before matching. |
-| `run_image_only_colmap(images_dir, files, work_dir, matcher)` / `write_model_text(model_path, output_path)` | RGB images, ordered image list, scratch path and matcher / source model and destination → extracts features, applies the SIFT prefilter, matches and maps without pose priors, chooses the largest component and returns prefilter rejections, or converts a model to text. |
+| `discard_low_sift_images(database)` | COLMAP feature database → removes images and their extracted features when fewer than 200 keypoints were detected; returns rejected basenames before matching. |
+| `run_image_only_colmap(images_dir, files, work_dir, matcher, frame_positions=None, camera_params=None, num_threads=None)` / `write_model_text(model_path, output_path)` | RGB images, ordered image list, scratch path, pair-search policy, and thread limits / source model and destination → extracts SIFT features, applies SIFT prefilter, matches with native PyTorch LightGlue on GPU by default (or fallback to COLMAP), maps without pose priors using bounded threads, chooses largest component, or converts model to text. |
+| `compute_pruned_frames_cascade(sparse_dir, keep, min_obs=30)` | Sparse model and kept image names → simulates COLMAP 3D track degradation in memory to find all frames dropping below `min_obs` without running repeated subprocesses. |
 | `prune_model(sparse_dir, names)` | Sparse model and dropped basenames → removes image observations/tracks with COLMAP `image_deleter`. |
-| `prune_low_feature_frames(sparse_dir, keep)` | Sparse model and mutable kept-image set → repeatedly deletes frames that fall below 30 registered 3D observations as tracks are pruned; returns removed basenames. |
+| `prune_low_feature_frames(sparse_dir, keep)` | Sparse model and mutable kept-image set → uses in-memory track cascade to delete all frames falling below 30 registered 3D observations in a single pass; returns removed basenames. |
 | `clean_point_cloud(sparse_dir)` | Filtered model → writes and returns voxel-deduplicated, statistical-outlier-filtered XYZ/RGB arrays. |
 | `_rotation_to_up(up)`, `_alignment_transform(xyz, sparse_dir)`, `transform_colmap_model(...)`, `write_colmap_transforms(...)` | Up vector / cleaned cloud and model / model and frame timestamp metadata → builds the rigid transform, applies it to sparse points and camera poses, then writes an aligned transforms manifest from COLMAP. |
-| `_image_files(images_dir)`, `_stage_images(...)`, `_commit_scene(...)` | Image folder and kept basenames → stage the retained image set and atomically publish it with the sparse model and pose files. |
+| `_image_files(images_dir)`, `_stage_images(...)`, `_commit_scene(...)` | Image folder and inputs → pre-creates parent directories and stages images in parallel (`ThreadPoolExecutor`), then atomically publishes outputs with the sparse model, pose files, and registration manifest. |
 | `_remove_legacy_outputs(scene_dir)` | Scan folder → removes prior stage/debug outputs left by the older layout. |
+| `_process_scene_worker(scene_dir, result_path, scratch_root, matcher, mapper_threads)` | Scan directory, manifests, and mapper threads → picklable worker executing full pipeline for one scan with buffered logging. |
 | `process_scene(scene_dir, result_path, scratch_root, matcher, ctx)` | One scan and its ingestion result → runs image-only COLMAP for ARCore-origin images or filters an existing COLMAP model, then aligns and publishes outputs. |
 | `_invalidate_downstream_stats(workspace, scene_dirs)` | Workspace and changed scans → removes stale depth/training/mesh completion records without deleting their files. |
-| `main(argv=None)` | `--workspace`, `--matcher`, `--force` → processes all scans in order and records aggregate pipeline stats. `--force` reruns image-only mapping from the images currently present; deleted images are not recoverable by this step. |
+| `main(argv=None)` | `--workspace`, `--matcher`, `--force`, `--max-workers` → runs Phase 1, serially by default or concurrently when `--max-workers > 1`, publishes the COLMAP sparse model and separate registered/unregistered image folders, and records aggregate pipeline stats. |
+
+#### `pytorch_lightglue_matcher.py`
+
+| Function / Class | Inputs → outputs and behavior |
+| --- | --- |
+| `GpuMatcherLock(lock_file)` | Context manager using `fcntl.flock` on `/tmp/glome_gpu_matching.lock` to serialize GPU matching between concurrent worker processes, ensuring 100% of VRAM is dedicated to the active scan and preventing multi-process OOM while other workers run CPU COLMAP Mapper. |
+| `get_lightglue_matcher(features="sift", device="cuda", ...)` | Feature type, device, and confidence thresholds → returns a resident LightGlue model instance cached in `_MATCHER_CACHE`, avoiding redundant reloads across scans. |
+| `run_pytorch_lightglue_matcher(database_path, pairs=None, min_matches=15, device="cuda", num_threads=None, max_keypoints=2048)` | COLMAP database path, candidate pairs, thread count, and keypoint ceiling → streams keypoints/descriptors from host RAM to GPU on-demand per pair, matches on ROCm/CUDA GPU in ~38ms/pair under `GpuMatcherLock`, writes to `matches` table, and verifies epipolar geometry via `colmap geometric_verifier`. |
+| `ColmapDatabaseData` | Database path, max keypoints (default 2048) → loads affine keypoints and L2-normalized 128D descriptors into CPU host memory (bounding resident VRAM to < 50 MB) and caps keypoints by affine scale to bound transformer attention memory to < 70 MB. |
+| `image_ids_to_pair_id(id1, id2)` / `pair_id_to_image_ids(pair_id)` | COLMAP image IDs ↔ `pair_id = id1 * 2147483647 + id2` bitpacking converter. |
 
 #### `convert_transforms_to_colmap.py`
 
@@ -214,6 +256,7 @@ Run the production stage from the backend directory:
 ```bash
 cd backend
 .venv/bin/python 01_poses_refinment/step_colmap.py --workspace current_scene
+.venv/bin/python 01_poses_refinment/step_colmap.py --workspace current_scene --max-workers 1
 .venv/bin/python 01_poses_refinment/step_colmap.py --workspace current_scene --force
 ```
 
@@ -263,7 +306,7 @@ The module self-checks are in `test_pose_pipeline.py` and `test_densify_pointclo
 ## Optimization and maintenance observations
 
 - Scene-extent and floor diagnostics run after depth reconstruction and are documented under `02_depth_estimation/`; this COLMAP stage removes any stale copies of their old outputs.
-- `select_keyframes.py` and `select_keyframes_arcore.py` are alternate selection policies, neither used here. The 500-SIFT-keypoint prefilter removes very low-feature ARCore images before matching, but SIFT extraction itself still runs on every input image; assess retained-image counts and registration coverage when changing this cutoff.
+- `select_keyframes.py` and `select_keyframes_arcore.py` are alternate selection policies, neither used here. The 200-SIFT-keypoint prefilter removes very low-feature ARCore images before matching, but SIFT extraction itself still runs on every input image; assess retained-image counts and registration coverage when changing this cutoff.
 - `export_keyframes.py` is a separate post-registration export utility. It preserves all source images in `images_all/` and keeps the COLMAP model consistent with exported image folders. It is not run by the production step.
 - `densify_pointcloud.py` is an optional, expensive plane-sweep path, while the production step only cleans COLMAP’s sparse cloud. Its local plane-sweep path uses PyTorch and can increase initialization density, but its output has different provenance and it overwrites `points3D.ply`; compare downstream reconstruction quality before making it automatic.
 - `colmap_diagnostics.py` contains report-specific plotting and parsing helpers; its Sampson functions remain available to `export_keyframes.py` and standalone diagnostics, but the production step no longer uses them.

@@ -26,9 +26,11 @@ import kotlin.math.sqrt
  *    - Snaps initial inaccurate monocular depth estimations to the true geometric ray intersection.
  */
 class FeatureParallaxTracker(
-    private val maxLandmarks: Int = 35000,
-    private val maxCandidates: Int = 4096,
+    private val maxLandmarks: Int = MAX_LANDMARKS,
+    private val maxCandidates: Int = MAX_CANDIDATES,
 ) {
+    private val landmarkLock = Any()
+
     // ---- PERSISTENT VERIFIED LANDMARKS (NEVER DELETED ONCE GREEN) ----
     private val landmarkIds = IntArray(maxLandmarks)
     private val landmarkX = FloatArray(maxLandmarks)
@@ -39,6 +41,7 @@ class FeatureParallaxTracker(
     private val landmarkNormZ = FloatArray(maxLandmarks)
     private val landmarkPromoteTimeNs = LongArray(maxLandmarks)
     private val landmarkLastSeenNs = LongArray(maxLandmarks)
+    @Volatile
     var verifiedLandmarkCount: Int = 0
         private set
 
@@ -82,6 +85,34 @@ class FeatureParallaxTracker(
     /** Dynamic running average median distance of features from camera (metres). */
     var runningMedianDistanceM: Float = 2.0f
         private set
+
+    /** Dynamic visual voxel size for display-only decimation when landmarks exceed budget. */
+    var visualVoxelSizeM: Float = INITIAL_VISUAL_VOXEL_SIZE_M
+        private set
+
+    // Pre-allocated epoch-based hash table for visual voxel decimation
+    private val exportGridTableSize = tableSizeFor(maxLandmarks * 2)
+    private val exportGridMask = exportGridTableSize - 1
+    private val exportGridKeys = LongArray(exportGridTableSize)
+    private val exportGridEpochs = IntArray(exportGridTableSize)
+    private var exportEpoch = 1
+    private val selectedLandmarkIndices = IntArray(maxLandmarks)
+
+    private fun tryClaimExportCell(key: Long): Boolean {
+        val mask = exportGridMask
+        var idx = hashCellKey(key) and mask
+        var probes = 0
+        while (exportGridEpochs[idx] == exportEpoch && probes++ < exportGridTableSize) {
+            if (exportGridKeys[idx] == key) {
+                return false // Already claimed by another point in this voxel cell
+            }
+            idx = (idx + 1) and mask
+        }
+        if (probes >= exportGridTableSize) return false
+        exportGridEpochs[idx] = exportEpoch
+        exportGridKeys[idx] = key
+        return true
+    }
 
     /** Max allowed distance for inliers (2.5x running average median distance). Defaults to 12m until calibrated. */
     var dynamicMaxDistanceM: Float = 12.0f
@@ -370,9 +401,9 @@ class FeatureParallaxTracker(
         x: Float, y: Float, z: Float,
         normX: Float, normY: Float, normZ: Float,
         timestampNs: Long = 0L,
-    ) {
+    ) = synchronized(landmarkLock) {
         val slot = verifiedLandmarkCount
-        if (slot >= maxLandmarks) return
+        if (slot >= maxLandmarks) return@synchronized
         landmarkIds[slot] = id
         landmarkX[slot] = x
         landmarkY[slot] = y
@@ -543,8 +574,12 @@ class FeatureParallaxTracker(
 
     /**
      * Exports point sprite vertex data: [x, y, z, verified] (4 floats per point).
-     * 1. First exports all permanent solid Emerald Green landmarks (permanent history).
-     * 2. Then exports currently visible Amber candidate points.
+     * 1. First exports permanent solid Emerald Green landmarks.
+     *    If total landmarks exceed the visualization budget, a dynamic visual voxel grid is applied
+     *    to downsample green points uniformly across space (points are NOT deleted from memory or scan,
+     *    only culled from the live viewport) with cell size dynamically increasing to fit within budget.
+     * 2. Then exports currently visible Amber candidate points, ensuring candidate slots are
+     *    always protected and active feature tracking is never starved.
      */
     fun exportPointVertices(
         out: FloatArray,
@@ -556,34 +591,124 @@ class FeatureParallaxTracker(
     ): Int {
         var count = 0
         val maxVerts = out.size / 4
+        if (maxVerts <= 0) return 0
 
-        // 1. Permanent Verified Landmarks (Emerald Gem / Sparkling 4-Pointed Star)
-        // Sparkle lasts 1.2 seconds upon promotion
         val sparkleDurationNs = 1_200_000_000L
-        for (i in 0 until verifiedLandmarkCount) {
-            if (count >= maxVerts) break
 
-            // Observation ray / normal culling for object-centric / exterior scanning:
-            // Culls points facing away from camera (opposite wall / back of house)
-            if (enableNormalCulling) {
-                val vx = camX - landmarkX[i]
-                val vy = camY - landmarkY[i]
-                val vz = camZ - landmarkZ[i]
-                val dot = vx * landmarkNormX[i] + vy * landmarkNormY[i] + vz * landmarkNormZ[i]
-                if (dot < -0.05f) continue
+        // Calculate candidate budget: protect active candidate slots currently in view
+        var validCandidates = 0
+        for (i in 0 until candidateCount) {
+            if (!isLandmark(candIds[i])) validCandidates++
+        }
+        val candBudget = minOf(validCandidates, maxVerts)
+        val lmBudget = maxVerts - candBudget
+
+        if (verifiedLandmarkCount <= lmBudget) {
+            // All landmarks fit within budget without voxel decimation
+            visualVoxelSizeM = INITIAL_VISUAL_VOXEL_SIZE_M
+            for (i in 0 until verifiedLandmarkCount) {
+                if (count >= lmBudget) break
+
+                if (enableNormalCulling) {
+                    val vx = camX - landmarkX[i]
+                    val vy = camY - landmarkY[i]
+                    val vz = camZ - landmarkZ[i]
+                    val dot = vx * landmarkNormX[i] + vy * landmarkNormY[i] + vz * landmarkNormZ[i]
+                    if (dot < -0.05f) continue
+                }
+
+                out[count * 4] = landmarkX[i]
+                out[count * 4 + 1] = landmarkY[i]
+                out[count * 4 + 2] = landmarkZ[i]
+                val ageNs = nowNs - landmarkPromoteTimeNs[i]
+                val sparkleVal = if (ageNs in 0L..sparkleDurationNs) {
+                    1.0f + (1.0f - ageNs.toFloat() / sparkleDurationNs)
+                } else {
+                    1.0f
+                }
+                out[count * 4 + 3] = sparkleVal
+                count++
+            }
+        } else {
+            // Verified landmark count exceeds landmark budget:
+            // Apply dynamic visual voxel grid to uniformly decimate landmarks for display.
+            // Points are NOT deleted from memory or scan, only culled from the live viewport.
+            var v = visualVoxelSizeM
+            var selectedCount = 0
+            var attempts = 0
+
+            while (attempts < 8) {
+                selectedCount = 0
+                exportEpoch++
+                if (exportEpoch == Int.MAX_VALUE) {
+                    exportEpoch = 1
+                    exportGridEpochs.fill(0)
+                }
+
+                // 1. Always prioritize sparkling landmarks so promotion animations are never lost
+                for (i in 0 until verifiedLandmarkCount) {
+                    val ageNs = nowNs - landmarkPromoteTimeNs[i]
+                    if (ageNs in 0L..sparkleDurationNs) {
+                        if (selectedCount < selectedLandmarkIndices.size) {
+                            selectedLandmarkIndices[selectedCount++] = i
+                        }
+                        val cx = kotlin.math.floor(landmarkX[i] / v).toInt()
+                        val cy = kotlin.math.floor(landmarkY[i] / v).toInt()
+                        val cz = kotlin.math.floor(landmarkZ[i] / v).toInt()
+                        tryClaimExportCell(cellKey(cx, cy, cz))
+                    }
+                }
+
+                // 2. Select landmarks uniformly via voxel grid (newest to oldest)
+                for (i in (verifiedLandmarkCount - 1) downTo 0) {
+                    val ageNs = nowNs - landmarkPromoteTimeNs[i]
+                    if (ageNs in 0L..sparkleDurationNs) continue // already included
+
+                    if (enableNormalCulling) {
+                        val vx = camX - landmarkX[i]
+                        val vy = camY - landmarkY[i]
+                        val vz = camZ - landmarkZ[i]
+                        val dot = vx * landmarkNormX[i] + vy * landmarkNormY[i] + vz * landmarkNormZ[i]
+                        if (dot < -0.05f) continue
+                    }
+
+                    val cx = kotlin.math.floor(landmarkX[i] / v).toInt()
+                    val cy = kotlin.math.floor(landmarkY[i] / v).toInt()
+                    val cz = kotlin.math.floor(landmarkZ[i] / v).toInt()
+                    if (tryClaimExportCell(cellKey(cx, cy, cz))) {
+                        if (selectedCount < selectedLandmarkIndices.size) {
+                            selectedLandmarkIndices[selectedCount++] = i
+                        }
+                        if (selectedCount > lmBudget) break
+                    }
+                }
+
+                if (selectedCount <= lmBudget) {
+                    break
+                }
+
+                // Landmark budget exceeded: increase voxel size dynamically to free up space
+                v = maxOf(v * 1.35f, v + 0.02f)
+                attempts++
             }
 
-            out[count * 4] = landmarkX[i]
-            out[count * 4 + 1] = landmarkY[i]
-            out[count * 4 + 2] = landmarkZ[i]
-            val ageNs = nowNs - landmarkPromoteTimeNs[i]
-            val sparkleVal = if (ageNs in 0L..sparkleDurationNs) {
-                1.0f + (1.0f - ageNs.toFloat() / sparkleDurationNs) // 1.0 .. 2.0 (sparkle boost)
-            } else {
-                1.0f // Steady Emerald Gem
+            visualVoxelSizeM = v
+
+            val numToWrite = minOf(selectedCount, lmBudget)
+            for (k in 0 until numToWrite) {
+                val i = selectedLandmarkIndices[k]
+                out[count * 4] = landmarkX[i]
+                out[count * 4 + 1] = landmarkY[i]
+                out[count * 4 + 2] = landmarkZ[i]
+                val ageNs = nowNs - landmarkPromoteTimeNs[i]
+                val sparkleVal = if (ageNs in 0L..sparkleDurationNs) {
+                    1.0f + (1.0f - ageNs.toFloat() / sparkleDurationNs)
+                } else {
+                    1.0f
+                }
+                out[count * 4 + 3] = sparkleVal
+                count++
             }
-            out[count * 4 + 3] = sparkleVal
-            count++
         }
 
         // 2. Currently Visible Candidates (Amber = 0.0f)
@@ -622,12 +747,12 @@ class FeatureParallaxTracker(
         rebuildSpatialGrid()
     }
 
-    fun getLandmarkData(outX: FloatArray, outY: FloatArray, outZ: FloatArray): Int {
+    fun getLandmarkData(outX: FloatArray, outY: FloatArray, outZ: FloatArray): Int = synchronized(landmarkLock) {
         val count = minOf(verifiedLandmarkCount, outX.size, outY.size, outZ.size)
         System.arraycopy(landmarkX, 0, outX, 0, count)
         System.arraycopy(landmarkY, 0, outY, 0, count)
         System.arraycopy(landmarkZ, 0, outZ, 0, count)
-        return count
+        count
     }
 
     /**
@@ -706,23 +831,26 @@ class FeatureParallaxTracker(
         }
 
         val maxDistSq = maxDistM * maxDistM
-        for (i in 0 until verifiedLandmarkCount) {
-            val x = landmarkX[i]
-            val y = landmarkY[i]
-            val z = landmarkZ[i]
+        synchronized(landmarkLock) {
+            val count = verifiedLandmarkCount
+            for (i in 0 until count) {
+                val x = landmarkX[i]
+                val y = landmarkY[i]
+                val z = landmarkZ[i]
 
-            if (hasCam) {
-                val dx = maxOf(0f, maxOf(camMinX - x, x - camMaxX))
-                val dz = maxOf(0f, maxOf(camMinZ - z, z - camMaxZ))
-                if (dx * dx + dz * dz > maxDistSq) {
-                    continue // Landmark is outside the active room envelope (window, hallway, reflection)
+                if (hasCam) {
+                    val dx = maxOf(0f, maxOf(camMinX - x, x - camMaxX))
+                    val dz = maxOf(0f, maxOf(camMinZ - z, z - camMaxZ))
+                    if (dx * dx + dz * dz > maxDistSq) {
+                        continue // Landmark is outside the active room envelope (window, hallway, reflection)
+                    }
                 }
-            }
 
-            inlierX[inlierCount] = x
-            inlierZ[inlierCount++] = z
-            if (y < minY) minY = y
-            if (y > maxY) maxY = y
+                inlierX[inlierCount] = x
+                inlierZ[inlierCount++] = z
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
+            }
         }
 
         if (inlierCount == 0) {
@@ -844,9 +972,9 @@ class FeatureParallaxTracker(
         camMinX: Float, camMaxX: Float,
         camMinY: Float = Float.MAX_VALUE, camMaxY: Float = -Float.MAX_VALUE,
         camMinZ: Float, camMaxZ: Float,
-    ): Int {
+    ): Int = synchronized(landmarkLock) {
         val hasCam = camMinX <= camMaxX && camMinZ <= camMaxZ
-        if (!hasCam || verifiedLandmarkCount == 0) return 0
+        if (!hasCam || verifiedLandmarkCount == 0) return@synchronized 0
 
         val maxDistSq = dynamicMaxDistanceM * dynamicMaxDistanceM
         val hasY = camMinY <= camMaxY
@@ -899,11 +1027,11 @@ class FeatureParallaxTracker(
             rebuildSpatialGrid()
         }
 
-        return pruned
+        pruned
     }
 
     fun setTargetLandmarks(newTarget: Int) {
-        targetLandmarkCount = newTarget.coerceIn(MIN_ROOM_LANDMARKS, 30000)
+        targetLandmarkCount = newTarget.coerceIn(MIN_ROOM_LANDMARKS, MAX_LANDMARKS)
     }
 
     fun updateTargetLandmarks(newTarget: Int) {
@@ -914,7 +1042,7 @@ class FeatureParallaxTracker(
         targetLandmarkCount = baseTarget
     }
 
-    fun reset() {
+    fun reset() = synchronized(landmarkLock) {
         verifiedLandmarkCount = 0
         candidateCount = 0
         candHashKeys.fill(EMPTY_KEY)
@@ -928,6 +1056,9 @@ class FeatureParallaxTracker(
         hasComputedMedian = false
         runningMedianDistanceM = 2.0f
         dynamicMaxDistanceM = 12.0f
+        exportEpoch = 1
+        exportGridEpochs.fill(0)
+        visualVoxelSizeM = INITIAL_VISUAL_VOXEL_SIZE_M
     }
 
     private fun findCandSlot(id: Int): Int {
@@ -955,6 +1086,10 @@ class FeatureParallaxTracker(
     }
 
     companion object {
+        const val MAX_LANDMARKS = 60000
+        const val MAX_CANDIDATES = 4096
+        const val INITIAL_VISUAL_VOXEL_SIZE_M = 0.05f
+
         private const val EMPTY_KEY = -1
         private const val EMPTY_GRID_KEY = Long.MIN_VALUE
 

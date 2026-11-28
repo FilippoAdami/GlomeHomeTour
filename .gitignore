@@ -62,6 +62,7 @@ backend/04_3DGS_to_mesh/env/
 backend/04_3DGS_to_mesh/env_seesr/
 backend/04_3DGS_to_mesh/models/
 backend/04_3DGS_to_mesh/vendor/
+backend/scene_3_scans/
 
 # AR/3D binary assets & point clouds
 *.usdz

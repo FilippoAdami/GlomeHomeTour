@@ -17,6 +17,12 @@ import androidx.appcompat.app.AppCompatActivity
 
 import android.content.ClipData
 import android.content.res.ColorStateList
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.workDataOf
 
 /**
  * One property: its labelled room scans, and the way into a new capture.
@@ -33,8 +39,14 @@ class PropertyDetailActivity : AppCompatActivity() {
     private lateinit var propertyBatchProgressLayout: LinearLayout
     private lateinit var propertyBatchProgress: ProgressBar
     private lateinit var propertyBatchProgressText: TextView
+    private lateinit var pipelineCardLayout: LinearLayout
+    private lateinit var pipelineStatusBadge: TextView
+    private lateinit var pipelineCurrentStage: TextView
+    private lateinit var pipelineProgressBar: ProgressBar
+
     private val store by lazy { PropertyStore(this) }
     private val propertyId by lazy { intent.getStringExtra(PropertyStore.EXTRA_PROPERTY_ID) }
+    private val pipelineTracker by lazy { PipelineTracker(this) }
     private var isBatchProcessing = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,6 +59,10 @@ class PropertyDetailActivity : AppCompatActivity() {
         propertyBatchProgressLayout = findViewById(R.id.propertyBatchProgressLayout)
         propertyBatchProgress = findViewById(R.id.propertyBatchProgress)
         propertyBatchProgressText = findViewById(R.id.propertyBatchProgressText)
+        pipelineCardLayout = findViewById(R.id.pipelineCardLayout)
+        pipelineStatusBadge = findViewById(R.id.pipelineStatusBadge)
+        pipelineCurrentStage = findViewById(R.id.pipelineCurrentStage)
+        pipelineProgressBar = findViewById(R.id.pipelineProgressBar)
 
         findViewById<TextView>(R.id.closeButton).setOnClickListener { finish() }
         findViewById<Button>(R.id.addRoomButton).setOnClickListener { promptRoomLabel() }
@@ -84,6 +100,58 @@ class PropertyDetailActivity : AppCompatActivity() {
             setVisible(!property.agentNote.isNullOrBlank())
         }
         reload()
+
+        val serverId = property.serverPropertyId
+        if (!serverId.isNullOrBlank()) {
+            pipelineCardLayout.visibility = View.VISIBLE
+            val currentStatus = property.pipelineStatus ?: "processing"
+            pipelineStatusBadge.text = currentStatus.uppercase()
+            pipelineStatusBadge.setTextColor(if (currentStatus == "ready") color(R.color.action_ready) else color(R.color.amber))
+            pipelineCurrentStage.text = property.pipelineStage ?: "Running 3D reconstruction..."
+            pipelineProgressBar.visibility = if (currentStatus == "ready") View.GONE else View.VISIBLE
+
+            pipelineTracker.startPolling(serverId, 4000L, object : PipelineTracker.Callback {
+                override fun onProgress(job: PipelineTracker.JobInfo) {
+                    val activeStage = job.stages.firstOrNull { it.status == "running" }
+                        ?: job.stages.lastOrNull { it.status == "done" }
+                    val stageName = activeStage?.displayName ?: "Reconstructing 3D radiance fields..."
+                    pipelineStatusBadge.text = job.status.uppercase()
+                    pipelineCurrentStage.text = stageName
+                    pipelineProgressBar.visibility = View.VISIBLE
+                    property.pipelineStatus = job.status
+                    property.pipelineStage = stageName
+                    store.updateProperty(property)
+                }
+
+                override fun onComplete(job: PipelineTracker.JobInfo) {
+                    pipelineStatusBadge.text = "COMPLETE"
+                    pipelineStatusBadge.setTextColor(color(R.color.action_ready))
+                    pipelineCurrentStage.text = "3D Walkthrough ready to view & share"
+                    pipelineProgressBar.visibility = View.GONE
+                    property.isProcessed = true
+                    property.pipelineStatus = "ready"
+                    property.pipelineStage = "Ready"
+                    store.updateProperty(property)
+                    reload()
+                }
+
+                override fun onError(error: String) {
+                    pipelineStatusBadge.text = "ERROR"
+                    pipelineStatusBadge.setTextColor(color(R.color.danger))
+                    pipelineCurrentStage.text = error
+                    pipelineProgressBar.visibility = View.GONE
+                    property.pipelineStatus = "error"
+                    store.updateProperty(property)
+                }
+            })
+        } else {
+            pipelineCardLayout.visibility = View.GONE
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        pipelineTracker.stopPolling()
     }
 
     private fun reload() {
@@ -94,14 +162,15 @@ class PropertyDetailActivity : AppCompatActivity() {
         for (room in rooms) listContainer.addView(buildRow(room))
 
         val propertyActionLayout = findViewById<LinearLayout>(R.id.propertyActionLayout)
-        if (rooms.isEmpty()) {
+        val isReady = property?.pipelineStatus == "ready" || property?.isProcessed == true
+        if (rooms.isEmpty() && !isReady) {
             propertyActionLayout.visibility = android.view.View.GONE
         } else {
             propertyActionLayout.visibility = android.view.View.VISIBLE
             val unprocessed = rooms.distinctBy { it.sessionName }.filter { !ScanProcessor.isProcessed(this, it.sessionName) }
             val hasCheckpointAny = unprocessed.any { ScanProcessor.hasCheckpoint(this, it.sessionName) }
 
-            if (unprocessed.isEmpty()) {
+            if (unprocessed.isEmpty() || isReady) {
                 if (property != null && !property.isProcessed) {
                     property.isProcessed = true
                     store.updateProperty(property)
@@ -112,13 +181,16 @@ class PropertyDetailActivity : AppCompatActivity() {
                     setTextColor(color(R.color.action_ready))
                     isClickable = false
                     isEnabled = false
+                    visibility = if (rooms.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
                 }
                 sharePropertyButton.apply {
                     backgroundTintList = ColorStateList.valueOf(color(R.color.action))
                     setTextColor(color(R.color.text_primary))
                     isEnabled = !isBatchProcessing
+                    visibility = android.view.View.VISIBLE
                 }
             } else {
+
                 processPropertyButton.apply {
                     text = if (hasCheckpointAny) "Resume Processing" else "Process Property"
                     backgroundTintList = ColorStateList.valueOf(color(R.color.action))
@@ -138,6 +210,7 @@ class PropertyDetailActivity : AppCompatActivity() {
     private fun startBatchProcessing() {
         if (isBatchProcessing) return
         val id = propertyId ?: return
+        store.syncPropertyRooms(this, id)
         val property = store.property(id) ?: return
         val rooms = store.rooms(id)
         if (rooms.isEmpty()) {
@@ -209,53 +282,19 @@ class PropertyDetailActivity : AppCompatActivity() {
 
     private fun startShareProperty() {
         val id = propertyId ?: return
+        store.syncPropertyRooms(this, id)
         val property = store.property(id) ?: return
         val rooms = store.rooms(id)
-        if (rooms.isEmpty()) {
-            Toast.makeText(this, "No rooms to share", Toast.LENGTH_SHORT).show()
+
+        val isReady = property.pipelineStatus == "ready" || property.isProcessed
+        if (rooms.isEmpty() && !isReady) {
+            Toast.makeText(this, "No scans to share", Toast.LENGTH_SHORT).show()
             return
         }
-        val unprocessed = rooms.distinctBy { it.sessionName }.filter { !ScanProcessor.isProcessed(this, it.sessionName) }
-        if (unprocessed.isNotEmpty()) {
-            AlertDialog.Builder(this)
-                .setTitle("Processing required")
-                .setMessage("${unprocessed.size} room(s) must be processed before sharing the property scan. Process them now?")
-                .setPositiveButton("Process all") { _, _ -> startBatchProcessing() }
-                .setNegativeButton("Cancel", null)
-                .show()
-            return
+        ShareTourDialog.show(this, property) {
+            reload()
         }
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Preparing Property Scan")
-            .setMessage("Packaging rooms and generating certificate…")
-            .setCancelable(false)
-            .show()
-
-        Thread {
-            val resultUri = ScanProcessor.packagePropertyScan(this, property, rooms) { percent ->
-                runOnUiThread {
-                    dialog.setMessage("Packaging property scan: $percent%")
-                }
-            }
-            runOnUiThread {
-                dialog.dismiss()
-                if (resultUri != null) {
-                    val cleanAddress = property.address.replace(Regex("[^a-zA-Z0-9_-]"), "_").trim('_').ifEmpty { "property" }
-                    val zipName = "${cleanAddress}_scan.zip"
-                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = "application/zip"
-                        putExtra(Intent.EXTRA_STREAM, resultUri)
-                        putExtra(Intent.EXTRA_SUBJECT, zipName)
-                        clipData = ClipData.newRawUri(zipName, resultUri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    startActivity(Intent.createChooser(shareIntent, "Share $zipName"))
-                } else {
-                    Toast.makeText(this, "Failed to create property scan package", Toast.LENGTH_LONG).show()
-                }
-            }
-        }.start()
     }
 
     private fun showProcessConfirmationDialog(room: PropertyStore.RoomScan, onProceed: () -> Unit) {
@@ -379,6 +418,7 @@ class PropertyDetailActivity : AppCompatActivity() {
                     .putExtra(PropertyStore.EXTRA_ROOM_LABEL, room.label)
                     .putExtra(CaptureActivity.EXTRA_ALIGN_TO_SCAN_FOLDER, room.scanFolder)
                     .putExtra(CaptureActivity.EXTRA_ALIGN_TO_SESSION, room.sessionName)
+                    .putExtra(CaptureActivity.EXTRA_IS_ADDING_COVERAGE, true)
             )
         }
 
@@ -445,11 +485,13 @@ class PropertyDetailActivity : AppCompatActivity() {
 
     private fun promptRoomLabel() {
         val id = propertyId ?: return
+        store.syncPropertyRooms(this, id)
         val existingRooms = store.rooms(id)
-        val existing = existingRooms.size
+        val nextRoomNum = store.nextDefaultRoomNumber(id)
+        val defaultName = "Room $nextRoomNum"
         val label = EditText(this).apply {
             hint = "Room name"
-            setText("Room ${existing + 1}")
+            setText(defaultName)
             setSelection(text.length)
         }
         AlertDialog.Builder(this)
@@ -459,7 +501,7 @@ class PropertyDetailActivity : AppCompatActivity() {
                 addView(label)
             })
             .setPositiveButton("Start scan") { _, _ ->
-                val text = label.text.toString().trim().ifEmpty { "Room ${existing + 1}" }
+                val text = label.text.toString().trim().ifEmpty { defaultName }
                 if (existingRooms.isNotEmpty()) {
                     val lastRoom = existingRooms.last()
                     AlertDialog.Builder(this)
@@ -496,116 +538,90 @@ class PropertyDetailActivity : AppCompatActivity() {
 
     private fun startUploadFlow() {
         val id = propertyId ?: return
-        if (store.property(id) == null) return
+        val property = store.property(id) ?: return
         val rooms = store.rooms(id)
         if (rooms.isEmpty()) {
             AlertDialog.Builder(this)
                 .setTitle("No scans available")
-                .setMessage("Please scan at least one room before uploading to Glome Web.")
+                .setMessage("Please scan at least one room before uploading to Glome Cloud.")
                 .setPositiveButton("OK", null)
                 .show()
             return
         }
 
-        // Locate scan zip file for first room or composite
-        val room = rooms.first()
-        val zipFile = ScanProcessor.findZipFile(this, room.sessionName)
-        if (zipFile == null || !zipFile.isFile) {
+        if (!GlomeAuthManager.isAuthenticated(this)) {
             AlertDialog.Builder(this)
-                .setTitle("Processing required")
-                .setMessage("Room \"${room.label}\" has not been processed yet. Please tap Process before uploading.")
-                .setPositiveButton("OK", null)
-                .show()
-            return
-        }
-
-        val token = GlomeUploader.savedAuthToken(this)
-        if (token != null) {
-            uploadRoom(room, zipFile, token)
-        } else {
-            val email = EditText(this).apply { hint = "Email"; inputType = android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS }
-            val password = EditText(this).apply {
-                hint = "Password"
-                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-            }
-            val fields = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(24), dp(8), dp(24), 0)
-                addView(email)
-                addView(password)
-            }
-            AlertDialog.Builder(this)
-                .setTitle("Sign in to Glome")
-                .setView(fields)
-                .setPositiveButton("Sign in") { _, _ ->
-                    val signInDialog = AlertDialog.Builder(this)
-                        .setMessage("Signing in…")
-                        .setCancelable(false)
-                        .show()
-                    GlomeUploader.signIn(this, email.text.toString(), password.text.toString(),
-                        object : GlomeUploader.SignInCallback {
-                            override fun onSuccess(token: String) {
-                                signInDialog.dismiss()
-                                uploadRoom(room, zipFile, token)
-                            }
-                            override fun onError(error: String) {
-                                signInDialog.dismiss()
-                                AlertDialog.Builder(this@PropertyDetailActivity).setTitle("Sign in failed")
-                                    .setMessage(error).setPositiveButton("OK", null).show()
-                            }
-                        })
+                .setTitle("Sign In Required")
+                .setMessage("Please sign in to your Glome brokerage workspace to upload property scans.")
+                .setPositiveButton("Sign In") { _, _ ->
+                    startActivity(Intent(this, AccountActivity::class.java))
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
+            return
         }
-    }
 
-    private fun uploadRoom(room: PropertyStore.RoomScan, zipFile: java.io.File, token: String) {
-        val property = propertyId?.let { store.property(it) } ?: return
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Uploading to Glome Web")
-            .setMessage("Connecting to server...")
+            .setTitle("Preparing Property Scan Package")
+            .setMessage("Certifying rooms and building upload archive…")
             .setCancelable(false)
             .show()
-        GlomeUploader.uploadScan(
-            context = this,
-            zipFile = zipFile,
-            propertyAddress = property.address,
-            authToken = token,
-            callback = object : GlomeUploader.UploadCallback {
-                override fun onProgress(percentage: Int) {
-                    dialog.setMessage("Uploading ${room.label}: $percentage%")
-                }
 
-                override fun onSuccess(propertyId: String) {
-                    dialog.dismiss()
-                    property.serverPropertyId = propertyId
-                    property.uploadStatus = PropertyStore.UploadStatus.UPLOADED
-                    store.updateProperty(property)
-                    findViewById<Button>(R.id.viewTourButton).visibility = android.view.View.VISIBLE
-                    AlertDialog.Builder(this@PropertyDetailActivity)
-                        .setTitle("Upload Complete!")
-                        .setMessage("Your scan is processing. Use ‘View mesh and Gaussian splat’ here when the reconstruction is ready.")
-                        .setPositiveButton("View") { _, _ ->
-                            startActivity(Intent(this@PropertyDetailActivity, TourViewerActivity::class.java)
-                                .putExtra(TourViewerActivity.EXTRA_PROPERTY_ID, propertyId))
-                            reload()
-                        }
-                        .setNegativeButton("OK") { _, _ -> reload() }
-                        .show()
-                }
-
-                override fun onError(error: String) {
-                    dialog.dismiss()
-                    AlertDialog.Builder(this@PropertyDetailActivity)
-                        .setTitle("Upload Failed")
-                        .setMessage("Error: $error\n\nEnsure the Glome server is running on the local network.")
-                        .setPositiveButton("OK", null)
-                        .show()
+        Thread {
+            val resultUri = ScanProcessor.packagePropertyScan(this, property, rooms) { percent ->
+                runOnUiThread {
+                    dialog.setMessage("Preparing scan package: $percent%")
                 }
             }
-        )
+            runOnUiThread {
+                dialog.dismiss()
+                if (resultUri != null) {
+                    val cleanAddress = property.address.replace(Regex("[^a-zA-Z0-9_-]"), "_").trim('_').ifEmpty { "property" }
+                    val zipName = "${cleanAddress}_scan.zip"
+                    val zipFile = java.io.File(filesDir, zipName).takeIf { it.exists() }
+                        ?: ScanProcessor.findZipFile(this, rooms.first().sessionName)
+
+                    if (zipFile != null && zipFile.exists()) {
+                        val token = GlomeAuthManager.authToken(this)
+                        val workRequest = OneTimeWorkRequestBuilder<ScanUploadWorker>()
+                            .setInputData(
+                                workDataOf(
+                                    ScanUploadWorker.KEY_PROPERTY_ID to property.id,
+                                    ScanUploadWorker.KEY_ZIP_PATH to zipFile.absolutePath,
+                                    ScanUploadWorker.KEY_ADDRESS to property.address,
+                                    ScanUploadWorker.KEY_AUTH_TOKEN to token
+                                )
+                            )
+                            .setConstraints(
+                                Constraints.Builder()
+                                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                                    .build()
+                            )
+                            .build()
+
+                        WorkManager.getInstance(this).enqueueUniqueWork(
+                            "upload_${property.id}",
+                            ExistingWorkPolicy.REPLACE,
+                            workRequest
+                        )
+
+                        property.uploadStatus = PropertyStore.UploadStatus.UPLOADING
+                        property.pipelineStatus = "uploading"
+                        property.pipelineStage = "Uploading to Cloud..."
+                        store.updateProperty(property)
+                        reload()
+                        Toast.makeText(this, "Upload queued in background. You will receive a notification when complete.", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, "Scan archive file could not be located", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    Toast.makeText(this, "Failed to create property scan package", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
+
+
 
     private fun color(id: Int) = getColor(id)
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

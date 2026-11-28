@@ -444,7 +444,7 @@ class CoverageWorker(voxelSizeM: Float = DEFAULT_VOXEL_SIZE_M) {
         const val COVERAGE_LIGHT_BLUE: Byte = 3
 
         const val COVERAGE_COLUMN_SIZE_M = 0.5f
-        private const val MAX_COVERAGE_LANDMARKS = 35000
+        private const val MAX_COVERAGE_LANDMARKS = FeatureParallaxTracker.MAX_LANDMARKS
         private const val MIN_FRUSTUM_DISTANCE_SQ = 0.09f
         private const val MAX_FRUSTUM_DISTANCE_SQ = 64f
         private const val MIN_FRUSTUM_RANGE_M = 0.3f

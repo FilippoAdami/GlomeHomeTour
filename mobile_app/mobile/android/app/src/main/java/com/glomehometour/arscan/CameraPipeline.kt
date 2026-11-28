@@ -204,6 +204,8 @@ class CameraPipeline(
     @Volatile var latestAfState: Int = 0
     @Volatile var latestAfMode: Int = 0
     @Volatile var latestFocalLengthMm: Float = 0f
+    @Volatile var latestExposureTimeNs: Long = DEFAULT_SHUTTER_NS
+    @Volatile var latestIsoSensitivity: Int = DEFAULT_ISO
 
     /**
      * Static per-physical-camera lens distortion, read once in `start()`. Android's
@@ -228,6 +230,8 @@ class CameraPipeline(
             latestAfState = result.get(CaptureResult.CONTROL_AF_STATE) ?: 0
             latestAfMode = result.get(CaptureResult.CONTROL_AF_MODE) ?: 0
             latestFocalLengthMm = result.get(CaptureResult.LENS_FOCAL_LENGTH) ?: 0f
+            result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { latestExposureTimeNs = it }
+            result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { latestIsoSensitivity = it }
             // Only meaningful while the ISP's AWB is the one choosing; once frozen these just
             // echo back what we set, and overwriting them with our own values is harmless.
             result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { latestAwbGains = it }

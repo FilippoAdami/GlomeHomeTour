@@ -199,6 +199,103 @@ def test_self_check_reads_inputs_without_creating_model(tmp_path, capsys):
     assert not model.exists() and _upstream_bytes(tmp_path) == before
 
 
+def test_validated_recovery_cameras_extend_training_and_use_sidecar_depth(tmp_path):
+    scan = _scan(tmp_path)
+    recovered_name = "frame 0002.png"
+    Image.new("RGB", (7, 5)).save(scan / "images" / recovered_name)
+    recovery_dir = scan / "depth/frame_recovery/run/recovered_frames"
+    recovery_dir.mkdir(parents=True)
+    sidecar = recovery_dir / "frame 0002.npz"
+    K = np.asarray([[6., 0, 3.], [0, 4., 2.], [0, 0, 1.]])
+    pose = np.eye(4)
+    pose[0, 3] = 2.5
+    np.savez_compressed(sidecar, image_name=np.asarray(recovered_name),
+                        camera_to_world_cv=pose, intrinsics=K,
+                        depth=np.full((5, 7), 2., dtype=np.float16),
+                        confidence=np.empty((0,), dtype=np.float16),
+                        confidence_available=np.asarray(False))
+    report_path = scan / "depth/frame_recovery/run/manifest.json"
+    report_path.write_text(json.dumps({
+        "complete": True,
+        "frames": [
+            {"image_name": "frame 0001.png", "original_status": "depth_rejected",
+             "exclusion_reason": "local_depth_alignment", "pose_valid": False},
+            {"image_name": recovered_name, "original_status": "colmap_unregistered",
+             "pose_valid": True, "depth_valid": True, "color_training_eligible": True,
+             "recovered_data": str(sidecar.relative_to(scan / "depth"))},
+        ],
+    }))
+    (scan / "depth/frame_recovery_active.json").write_text(json.dumps({
+        "manifest": str(report_path.relative_to(scan / "depth")),
+    }))
+
+    cameras = trainer.add_validated_recovery_cameras(scan, trainer.load_cameras(scan))
+
+    assert [camera["image_path"].name for camera in cameras] == [recovered_name]
+    assert cameras[0]["recovered_frame"] and cameras[0]["viewmat"][0, 3] == -2.5
+    assert trainer._training_inputs(scan, cameras, True, True, True).is_file()
+    depth = trainer._map_tensor(scan / "depth/depth_maps", cameras[0], 1, torch.device("cpu"))
+    assert depth.shape == (5, 7, 1) and torch.all(depth == 2)
+    assert trainer._map_tensor(scan / "depth/normal_maps", cameras[0], 3, torch.device("cpu")) is None
+
+
+def test_unvalidated_depth_rejected_camera_is_removed_even_without_recovery_manifest(tmp_path):
+    scan = _scan(tmp_path)
+    (scan / "depth/depth_alignment.json").write_text(json.dumps({
+        "depth_rejected": ["frame 0001.png"],
+    }))
+
+    cameras = trainer.add_validated_recovery_cameras(scan, trainer.load_cameras(scan))
+
+    assert cameras == []
+
+
+def test_pose_only_recovery_keeps_color_camera_without_depth_or_normal_supervision(tmp_path):
+    scan = _scan(tmp_path)
+    recovered_name = "frame 0002.png"
+    Image.new("RGB", (7, 5)).save(scan / "images" / recovered_name)
+    recovery_dir = scan / "depth/frame_recovery/run/recovered_frames"
+    recovery_dir.mkdir(parents=True)
+    sidecar = recovery_dir / "frame 0002.npz"
+    pose = np.eye(4)
+    pose[1, 3] = 1.25
+    intrinsics = np.asarray([[6., 0, 3.], [0, 4., 2.], [0, 0, 1.]])
+    np.savez_compressed(
+        sidecar,
+        image_name=np.asarray(recovered_name),
+        camera_to_world_cv=pose,
+        intrinsics=intrinsics,
+        depth=np.empty((0,), dtype=np.float16),
+        confidence=np.empty((0,), dtype=np.float16),
+        confidence_available=np.asarray(False),
+    )
+    report_path = scan / "depth/frame_recovery/run/manifest.json"
+    report_path.write_text(json.dumps({
+        "complete": True,
+        "frames": [{
+            "image_name": recovered_name,
+            "original_status": "colmap_unregistered",
+            "recovery_status": "pose_valid_depth_rejected",
+            "pose_valid": True,
+            "depth_valid": False,
+            "color_training_eligible": True,
+            "recovered_data": str(sidecar.relative_to(scan / "depth")),
+        }],
+    }))
+    (scan / "depth/frame_recovery_active.json").write_text(json.dumps({
+        "manifest": str(report_path.relative_to(scan / "depth")),
+    }))
+
+    cameras = trainer.add_validated_recovery_cameras(scan, trainer.load_cameras(scan))
+
+    assert [camera["image_path"].name for camera in cameras] == ["frame 0001.png", recovered_name]
+    recovered = cameras[-1]
+    assert recovered["recovered_frame"] and not recovered["depth_supervision_available"]
+    assert not recovered["normal_supervision_available"]
+    assert recovered["depth_map_path"] is None and recovered["normal_map_path"] is None
+    assert trainer._training_inputs(scan, cameras, True, True, True).is_file()
+
+
 def test_multiple_scans_resume_and_retry_only_failed_scan(tmp_path, monkeypatch):
     (tmp_path / "pipeline_stats.json").write_text('{"depth": {}}')
     for name in ("scan_10", "scan_2"):
@@ -232,3 +329,30 @@ def test_multiple_scans_resume_and_retry_only_failed_scan(tmp_path, monkeypatch)
     assert not (tmp_path / "03_FastGS_DNSplatter").exists()
     assert not (tmp_path / "train_log.txt").exists()
     assert not (tmp_path / "train_stats.json").exists()
+
+
+def test_exposure_metadata_loading_and_normalization(tmp_path):
+    scan = _scan(tmp_path, ("frame_0001.png", "frame_0002.png"))
+    # Frame 1: 1/100s, ISO 100 -> exp = 0.01 * 100 = 1.0
+    # Frame 2: 1/50s, ISO 200 -> exp = 0.02 * 200 = 4.0
+    # Median = 2.5
+    # Ratio 1 = 1.0 / 2.5 = 0.4 (darker frame -> will be brightened to match median)
+    # Ratio 2 = 4.0 / 2.5 = 1.6 (brighter frame -> will be dimmed to match median)
+    exposure_meta = {
+        "frames": [
+            {"file_path": "images/frame_0001.png", "exposure_time_ns": 10_000_000, "iso": 100},
+            {"file_path": "images/frame_0002.png", "exposure_time_ns": 20_000_000, "iso": 200},
+        ]
+    }
+    (scan / "exposure_metadata.json").write_text(json.dumps(exposure_meta))
+    cameras = trainer.load_cameras(scan, normalize_exposure=True)
+    c1 = next(c for c in cameras if c["image_name"] == "frame_0001.png")
+    c2 = next(c for c in cameras if c["image_name"] == "frame_0002.png")
+    np.testing.assert_allclose(c1["exposure_ratio"], 0.4)
+    np.testing.assert_allclose(c2["exposure_ratio"], 1.6)
+
+    # Test tensor normalization
+    t1 = trainer._image_tensor(c1, torch.device("cpu"))
+    t2 = trainer._image_tensor(c2, torch.device("cpu"))
+    assert t1.shape == (5, 7, 3)
+    assert t2.shape == (5, 7, 3)

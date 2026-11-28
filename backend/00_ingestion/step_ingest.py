@@ -31,8 +31,8 @@ def _publish(output_root: Path, workspace: Path) -> None:
     backup.mkdir()
     package_names = {
         "00_ingestion", "images", "transforms.json", "trajectory.csv", "coverage_summary.json",
-        "focus_metadata.json", "certificate.json", "lidar_data", "source_assets", "colmap_model",
-        "ingestion_results.json",
+        "focus_metadata.json", "exposure_metadata.json", "alignment_metadata.json", "certificate.json", "lidar_data", "source_assets", "colmap_model",
+        "ingestion_results.json", "pointcloud.ply",
     }
     existing_package = {path.name for path in workspace.iterdir()
                         if path.name in package_names or re.fullmatch(r"scan_\d+", path.name)}
@@ -77,10 +77,13 @@ def _clear_extract_stats(workspace: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", help="Capture ZIP or extracted folder")
+    parser.add_argument("--workspace", default=None,
+                        help="Workspace directory (default: current_scene)")
+    parser.add_argument("--force", action="store_true", help="Force re-ingestion")
     args = parser.parse_args(argv)
 
     source = Path(args.source).expanduser().absolute()
-    workspace = DEFAULT_WORKSPACE
+    workspace = Path(args.workspace).expanduser().resolve() if args.workspace else DEFAULT_WORKSPACE
     result_file = workspace / "ingestion_results.json"
     workspace.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=".ingestion-", dir=workspace))

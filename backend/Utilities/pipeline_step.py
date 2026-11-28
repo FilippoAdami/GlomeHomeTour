@@ -169,7 +169,10 @@ class StepContext:
         else:
             self.note("")
             self.note(f"OK in {elapsed:.1f}s")
-            update_pipeline_stats(self.workspace, self.name, elapsed, frames_processed, t_per_frame)
+            extra = {k: v for k, v in self.metrics.items()
+                     if k not in ("total_time", "frames_processed", "time_per_frame", "elapsed_s", "timings_s")}
+            update_pipeline_stats(self.workspace, self.name, elapsed, frames_processed, t_per_frame,
+                                  extra_metrics=extra if extra else None)
 
         if self.write_artifacts:
             (self.artifacts_dir / f"{self.name}_stats.json").write_text(

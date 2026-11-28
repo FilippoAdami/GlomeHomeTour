@@ -245,9 +245,11 @@ def main(argv=None):
 
         # Load matching RGB image if available
         rgb_path = images_dir / img_name
+        orig_w, orig_h = None, None
         if rgb_path.is_file():
             img_bgr = cv2.imread(str(rgb_path))
             if img_bgr is not None:
+                orig_h, orig_w = img_bgr.shape[:2]
                 img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
                 if img_rgb.shape[:2] != (h, w):
                     img_rgb = cv2.resize(img_rgb, (w, h), interpolation=cv2.INTER_LINEAR)
@@ -255,6 +257,17 @@ def main(argv=None):
                 img_rgb = np.full((h, w, 3), 180, dtype=np.uint8)
         else:
             img_rgb = np.full((h, w, 3), 180, dtype=np.uint8)
+
+        if orig_w is None:
+            orig_w = int(round(cx * 2.0))
+            orig_h = int(round(cy * 2.0))
+        if orig_w > 0 and orig_h > 0 and (orig_w != w or orig_h != h):
+            sx = w / float(orig_w)
+            sy = h / float(orig_h)
+            fx *= sx
+            fy *= sy
+            cx *= sx
+            cy *= sy
 
         # Unproject pixel grid
         y_sub, x_sub = np.mgrid[0:h:stride, 0:w:stride]

@@ -7,7 +7,7 @@ import { Minimap } from '../components/Minimap';
 import { SemanticObjectSidebar } from '../components/SemanticObjectSidebar';
 
 export default function ViewerPage() {
-  const { propertyId } = useParams<{ propertyId: string }>();
+  const { propertyId, shareId } = useParams<{ propertyId?: string; shareId?: string }>();
   const [property, setProperty] = useState<Property | null>(null);
   const [categories, setCategories] = useState<SemanticCategory[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
@@ -16,12 +16,14 @@ export default function ViewerPage() {
   const [cameraPos, setCameraPos] = useState({ x: 0, y: 1.6, z: 3, rotation: 0 });
 
   useEffect(() => {
-    if (!propertyId) return;
+    if (!propertyId && !shareId) return;
 
-    Promise.all([
-      api.getProperty(propertyId),
-      api.getPropertyObjects(propertyId).catch(() => ({ categories: [] })),
-    ])
+    const fetchProp = shareId ? api.getTour(shareId) : api.getProperty(propertyId!);
+    const fetchObjs = shareId
+      ? api.getTourObjects(shareId).catch(() => ({ categories: [] }))
+      : api.getPropertyObjects(propertyId!).catch(() => ({ categories: [] }));
+
+    Promise.all([fetchProp, fetchObjs])
       .then(([p, objRes]) => {
         setProperty(p);
         setCategories(objRes.categories || []);
@@ -31,7 +33,7 @@ export default function ViewerPage() {
         console.error(err);
         setLoading(false);
       });
-  }, [propertyId]);
+  }, [propertyId, shareId]);
 
   if (loading) {
     return (
@@ -45,8 +47,8 @@ export default function ViewerPage() {
     return (
       <div className="w-screen h-screen flex flex-col items-center justify-center bg-slate-950 text-white">
         <p className="text-xl mb-4">Property tour not found</p>
-        <Link to="/dashboard" className="btn-primary text-sm">
-          Return to Dashboard
+        <Link to={shareId ? "/" : "/dashboard"} className="btn-primary text-sm">
+          {shareId ? "Return to Glome" : "Return to Dashboard"}
         </Link>
       </div>
     );
@@ -58,11 +60,12 @@ export default function ViewerPage() {
       <div className="absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-6 py-4 bg-gradient-to-b from-slate-950/90 to-transparent pointer-events-none">
         <div className="flex items-center gap-4 pointer-events-auto">
           <Link
-            to={`/properties/${property.id}`}
+            to={shareId ? "/" : `/properties/${property.id}`}
             className="px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700/60 text-xs font-semibold text-white transition-colors"
           >
-            ← Back
+            ← {shareId ? "Glome" : "Back"}
           </Link>
+
           <div>
             <h1 className="text-white font-bold text-sm tracking-wide">{property.address}</h1>
             <p className="text-slate-400 text-xs">Glome Interactive 3D Tour</p>

@@ -582,6 +582,8 @@ def _verify_certificate(certificate_path: Path, scan_roots: list[Path]) -> tuple
     required_manifests = {"transforms.json", "trajectory.csv", "coverage_summary.json"}
     cert_root = certificate_path.parent
     room_inputs: dict[Path, int] = {}
+    coverage_room_inputs: dict[Path, int] = {}
+    traj_room_inputs: dict[Path, int] = {}
     room_retained: dict[Path, int] = {}
     total_retained = 0
     total_input = 0
@@ -602,7 +604,17 @@ def _verify_certificate(certificate_path: Path, scan_roots: list[Path]) -> tuple
             prefix = ""
         if len(scan_roots) == 1 and f"{prefix}/transforms.json" not in manifest_hashes:
             prefix = ""
-        for name in required_manifests | ({"focus_metadata.json"} if (scene_root / "focus_metadata.json").is_file() else set()):
+        optional_names = set()
+        if (scene_root / "focus_metadata.json").is_file():
+            optional_names.add("focus_metadata.json")
+        if (scene_root / "exposure_metadata.json").is_file():
+            optional_names.add("exposure_metadata.json")
+        if (scene_root / "alignment_metadata.json").is_file():
+            optional_names.add("alignment_metadata.json")
+        pointcloud_key = f"{prefix}/pointcloud.ply" if prefix else "pointcloud.ply"
+        if (scene_root / "pointcloud.ply").is_file() and pointcloud_key in manifest_hashes:
+            optional_names.add("pointcloud.ply")
+        for name in required_manifests | optional_names:
             key = f"{prefix}/{name}" if prefix else name
             expected_manifest_files[key] = scene_root / name
         _, image_sources = _resolve_images(
@@ -617,8 +629,32 @@ def _verify_certificate(certificate_path: Path, scan_roots: list[Path]) -> tuple
         coverage = _read_json(scene_root / "coverage_summary.json", "coverage_summary.json")
         exported = coverage.get("frames", {}).get("exported")
         room_input = int(exported) if isinstance(exported, (int, float)) and exported >= retained else retained
-        room_inputs[scene_root] = room_input
-        total_input += room_input
+        coverage_room_inputs[scene_root] = room_input
+        traj_input = room_input
+        traj_path = scene_root / "trajectory.csv"
+        if traj_path.is_file():
+            try:
+                with traj_path.open("r", encoding="utf-8", newline="") as stream:
+                    reader = csv.DictReader(stream)
+                    if reader.fieldnames and "exported" in reader.fieldnames:
+                        traj_exported = sum(1 for row in reader if row.get("exported") == "1")
+                        if traj_exported >= retained:
+                            traj_input = traj_exported
+            except (OSError, csv.Error):
+                pass
+        traj_room_inputs[scene_root] = traj_input
+
+    coverage_total = sum(coverage_room_inputs.values())
+    traj_total = sum(traj_room_inputs.values())
+    if coverage_total == counts["total_input_frames"]:
+        room_inputs = coverage_room_inputs
+        total_input = coverage_total
+    elif traj_total == counts["total_input_frames"]:
+        room_inputs = traj_room_inputs
+        total_input = traj_total
+    else:
+        room_inputs = coverage_room_inputs
+        total_input = coverage_total
 
     if set(manifest_hashes) != set(expected_manifest_files):
         raise IngestionError("INVALID_CERTIFICATE", "Certificate manifest list does not match the scan folders")
@@ -753,7 +789,7 @@ def _prepare_arcore_package(
     if orientation != 1:
         _rotate_intrinsics(transforms, orientation)
 
-    for name in ("trajectory.csv", "coverage_summary.json", "focus_metadata.json"):
+    for name in ("trajectory.csv", "coverage_summary.json", "focus_metadata.json", "exposure_metadata.json", "alignment_metadata.json"):
         src = scene_root / name
         if src.is_file():
             if name == "trajectory.csv" and orientation != 1:
@@ -901,7 +937,7 @@ def _copy_auxiliary_metadata(scene_root: Path, stage_dir: Path,
             dest = lidar_dir / relative
             _safe_copy(path, dest)
             lidar_assets.append(dest.relative_to(stage_dir).as_posix())
-        elif path.name not in {"transforms.json", "trajectory.csv", "coverage_summary.json", "focus_metadata.json", "certificate.json"}:
+        elif path.name not in {"transforms.json", "trajectory.csv", "coverage_summary.json", "focus_metadata.json", "exposure_metadata.json", "alignment_metadata.json", "certificate.json"}:
             _safe_copy(path, stage_dir / "source_assets" / relative)
     return sorted(lidar_assets)
 
@@ -951,6 +987,23 @@ def _filter_focus_metadata(source: Path, target: Path, retained_paths: set[str],
     target.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+def _filter_exposure_metadata(source: Path, target: Path, retained_paths: set[str], retained_times: set[int]) -> None:
+    data = _read_json(source, "exposure_metadata.json")
+    if isinstance(data.get("frames"), list):
+        def retained(frame: Any) -> bool:
+            if not isinstance(frame, dict):
+                return False
+            if "file_path" in frame:
+                return frame["file_path"] in retained_paths
+            try:
+                return int(frame["timestamp_ns"]) in retained_times
+            except (KeyError, ValueError, TypeError) as exc:
+                raise IngestionError("INVALID_METADATA", "exposure_metadata.json contains a malformed frame") from exc
+
+        data["frames"] = [frame for frame in data["frames"] if retained(frame)]
+    target.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
 def _validate_transforms(transforms: dict[str, Any]) -> None:
     schema_path = find_schemas_dir() / "transforms.schema.json"
     try:
@@ -986,7 +1039,7 @@ def _copy_standard_arcore_metadata(scene_root: Path, stage_dir: Path, transforms
     working_root = normalized_root or scene_root
     # App-certified captures are immutable pass-through inputs; preserve manifest bytes exactly.
     if certificate is not None:
-        for name in ("transforms.json", "trajectory.csv", "coverage_summary.json", "focus_metadata.json"):
+        for name in ("transforms.json", "trajectory.csv", "coverage_summary.json", "focus_metadata.json", "exposure_metadata.json", "alignment_metadata.json", "pointcloud.ply"):
             source = scene_root / name
             if source.is_file():
                 _safe_copy(source, stage_dir / name)
@@ -1010,6 +1063,10 @@ def _copy_standard_arcore_metadata(scene_root: Path, stage_dir: Path, transforms
     if focus_source.is_file():
         _filter_focus_metadata(focus_source, stage_dir / "focus_metadata.json",
                                {frame["file_path"] for frame in selected_frames}, retained_times)
+    exposure_source = working_root / "exposure_metadata.json"
+    if exposure_source.is_file():
+        _filter_exposure_metadata(exposure_source, stage_dir / "exposure_metadata.json",
+                                  {frame["file_path"] for frame in selected_frames}, retained_times)
 
 
 def _write_results(output_root: Path, result: dict[str, Any], started: float) -> None:

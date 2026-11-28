@@ -19,9 +19,9 @@ backend/
 ├── 00_ingestion/           # Ingestion (quality gate, blur/exposure filter, VIO sync)
 │                            #   moved directly on-device in mobile app; retained for standalone tools
 ├── 01_poses_refinment/      # Step 1: Image-only COLMAP structure-from-motion (spatial candidate pairing),
-│                            #   metric scale calibration -> sparse/ reconstruction
-├── 02_depth_estimation/      # Step 2: Depth Anything 3 + StableNormal inference + surfel-cloud
-│                            #   initialization from refined poses/images
+│                            #   metric scale calibration -> sparse/ baseline (preserves 100% of images)
+├── 02_depth_estimation/      # Step 2: Registered-only sliding-window depth estimation, validation,
+│                            #   and dense cloud generation; optional post-Phase-2 recovery is diagnostic
 ├── 03_FastGS_DNSplatter/    # Step 3: gsplat training with depth and normal supervision
 │   ├── scene/                #   shared COLMAP readers for stages 01 and 02
 │   ├── gsplat_train.py       #   training and checkpoint export
@@ -219,14 +219,55 @@ Most steps write `<name>_log.txt` and `<name>_stats.json` alongside `pipeline_st
 
 ## 8. Execution & Verification
 
-### Running Stage 1 (COLMAP pose refinement)
-Requires a system COLMAP binary on `PATH`, and `03_FastGS_DNSplatter/` on `PYTHONPATH`:
+### Running Pipeline Stages Separately (from `~/GlomeHomeTour`)
+
+Each stage can be executed as a standalone script against the active workspace:
 
 ```bash
-PYTHONPATH=backend/03_FastGS_DNSplatter backend/.venv/bin/python3 \
-    backend/01_poses_refinment/convert_transforms_to_colmap.py \
-    -s backend/scenes/<scene_name>/GS_input --refine_poses --diagnostics
+# Stage 0: Ingestion (Quality filter, blur rejection, VIO timestamp sync)
+backend/.venv/bin/python backend/00_ingestion/step_ingestion.py --workspace backend/current_scene
+
+# Stage 1: Pose Refinement & Baseline COLMAP (Hybrid Stratified Option 1 + Strategy 1)
+backend/.venv/bin/python backend/01_poses_refinment/step_colmap.py --workspace backend/current_scene --force
+
+# Stage 2: Registered-only multiview depth, normals, and dense cloud
+backend/.venv/bin/python backend/02_depth_estimation/step_depth.py --workspace backend/current_scene
+
+# Stage 3: 3D Gaussian Splatting Training (FastGS / DNSplatter)
+backend/.venv/bin/python backend/03_FastGS_DNSplatter/step_train.py --workspace backend/current_scene
+
+# Stage 4: Mesh Extraction (3DGS to Mesh)
+backend/.venv/bin/python backend/04_3DGS_to_mesh/step_mesh.py --workspace backend/current_scene
+
+# End-to-End Execution via Orchestrator:
+backend/.venv/bin/python backend/run_pipeline.py <path_to_zip_or_dir> --workspace backend/current_scene
 ```
+
+### Stage 1 (Phase 01) Architecture & Multi-Scan Optimization
+
+Phase 01 (`step_colmap.py`) uses a **Hybrid Stratified Matching Architecture** combining:
+1. **Tier-1 Fast GPU Sequential Matcher ($k=15$):** Establishes the dense temporal visual chain with zero PyTorch overhead.
+2. **Tier-2 DINOv2 Semantic Loop Closures with Anchor Subsampling ($S=2$):** Queries non-local loop closures between alternating anchor frames ($S=2$) and candidates using adaptive cosine similarity thresholds ($[0.35, 0.70]$), plus **Sequential Gap Rescue** ($k=8$, $<20$ inliers) for weak tracking segments.
+3. **GPU PyTorch LightGlue Matching:** Resolves deep transformer correspondence only on the stratified pairs, scaling quasi-linearly ($O(N)$).
+4. **Pass 2 Targeted Exhaustive Rescue:** Any frames missed in Pass 1 mapping ($\le \max(30, 5\%\text{ of scene})$) trigger an automatic targeted exhaustive LightGlue pass to maximize registered frames.
+5. **Tuned Global Bundle Adjustment:** Ratios set to `--Mapper.ba_global_frames_ratio 1.5`, `--Mapper.ba_global_points_ratio 1.5`, and `--Mapper.ba_global_max_refinements 1` (saving $>30\%$ mapping time without drift).
+6. **Trajectory Outlier Filter:** Prunes coordinate explosion/glitch frames (`COLMAP_MAX_TRAJECTORY_RADIUS=15.0m`, `COLMAP_MAX_CONSECUTIVE_STEP=5.0m`).
+
+#### Multi-Scan Lifecycle & Resource Management
+- **Batched Upfront Panoptic 2D:** When processing multiple scans, `step_panoptic2d.py` executes in two batched passes across all scans: Pass 1 loads SAM 2.1 once across all scans; Pass 2 loads DINOv2 once across all scans to generate embeddings. Neural weights are never reloaded per-scan.
+- **Resident GPU Matcher Cache:** PyTorch LightGlue weights remain resident in GPU VRAM across all scans in `step_colmap.py` (`_MATCHER_CACHE`) and are cleared only at stage completion.
+- **Pipelined GPU/CPU Execution:** A single-worker pipeline overlaps scan $i+1$'s GPU matching and mapping with scan $i$'s CPU-bound cloud filtering and transforms publishing.
+- **Granular Telemetry & Metric Ratios:**
+  - Machine-readable atomic timings (`feature_extraction_s`, `sequential_matching_s`, `dinov2_pairing_s`, `lightglue_matching_s`, `pass1_mapper_s`, `pass2_rescue_matching_s`, `pass2_mapper_s`, `calibration_cleanup_s`, `total_scan_s`) and grand total time across all scans (`total_time_all_scans`) are saved into both `<scan>/pipeline_stats.json` and `<workspace>/pipeline_stats.json`.
+  - Frame completeness metrics are tracked and logged: `registered_over_total` (`registered / total`) and `retained_over_registered` (`retained / registered`).
+
+### Stage 1 & Stage 2 Registered-only Reconstruction Baseline
+
+The production pipeline separates COLMAP registration from depth estimation and keeps both registered-only:
+1. **Stage 1 (`step_colmap.py`)**: Runs image-only COLMAP, keeps all source images in `images/`, and writes the sparse model and `transforms.json` for registered images only. The registered/unregistered partition is recorded and validated; unregistered images remain available for optional recovery experiments.
+2. **Stage 2 (`step_depth.py`)**: Requires a nonempty COLMAP sparse model and processes only images registered in that model. It runs DA3 multiview depth, normal estimation, alignment/cleanup, and dense registered-cloud generation. It excludes unregistered images and never fabricates or commits poses for them.
+
+Optional post-Phase-2 recovery tools are separate from the production entry points: LightGlue+DISK can match query images to registered COLMAP tracks for sparse 2D–3D PnP, and DA3-BASE can produce pose-free window hypotheses aligned by registered anchors. Their manifests and candidate depths remain diagnostic until independent holdout validation and a separate promotion decision.
 
 ### Running gsplat training and mesh extraction
 

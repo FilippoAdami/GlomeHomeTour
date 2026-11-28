@@ -1,0 +1,4 @@
+# Optional isolated frame-recovery experiment. Install without resolving deps:
+#   .venv/bin/pip install --no-deps -r requirements-recovery.txt
+# This pins source while preserving the project's ROCm PyTorch/Kornia runtime.
+git+https://github.com/cvg/LightGlue.git@5a650c444718caffc2669dc0094cde908f42dd73#egg=lightglue

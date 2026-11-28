@@ -323,6 +323,29 @@ def get_property(prop_id: str, current_user: dict = Depends(get_current_user)):
     }
 
 
+@app.get("/api/properties/{prop_id}/public")
+def get_public_property(prop_id: str):
+    conn = get_connection()
+    p = conn.execute("SELECT * FROM properties WHERE id = ?", (prop_id,)).fetchone()
+    conn.close()
+    if not p:
+        raise HTTPException(status_code=404, detail="Property not found")
+    return {
+        "id": p["id"],
+        "orgId": p["org_id"],
+        "uploadedBy": p["uploaded_by"],
+        "address": p["address"],
+        "status": p["status"],
+        "archivePath": p["archive_path"],
+        "meshUrl": p["mesh_url"],
+        "splatUrl": p["splat_url"],
+        "floorPlanUrl": p["floor_plan_url"],
+        "manifestUrl": p["manifest_url"],
+        "createdAt": p["created_at"]
+    }
+
+
+
 def run_pipeline_task(property_id: str, archive_path: str):
     """Background task running the real Glome reconstruction pipeline."""
     from .pipeline_runner import execute_pipeline
@@ -386,6 +409,36 @@ def create_share(prop_id: str, current_user: dict = Depends(get_current_user)):
     return {"shareId": share_id}
 
 
+@app.get("/api/tour/{share_id}")
+def get_tour_by_share_id(share_id: str):
+    conn = get_connection()
+    row = conn.execute("""
+        SELECT p.id, p.org_id, p.uploaded_by, p.address, p.status, p.archive_path, p.mesh_url, p.splat_url, p.floor_plan_url, p.manifest_url, p.created_at
+        FROM share_links s
+        JOIN properties p ON s.property_id = p.id
+        WHERE s.id = ?
+    """, (share_id,)).fetchone()
+    conn.close()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Shared tour not found")
+
+    return {
+        "id": row["id"],
+        "orgId": row["org_id"],
+        "uploadedBy": row["uploaded_by"],
+        "address": row["address"],
+        "status": row["status"],
+        "archivePath": row["archive_path"],
+        "meshUrl": row["mesh_url"],
+        "splatUrl": row["splat_url"],
+        "floorPlanUrl": row["floor_plan_url"],
+        "manifestUrl": row["manifest_url"],
+        "createdAt": row["created_at"]
+    }
+
+
+
 @app.get("/api/properties/{prop_id}/pipeline")
 def get_property_pipeline(prop_id: str, current_user: dict = Depends(get_current_user)):
     conn = get_connection()
@@ -415,14 +468,12 @@ def get_property_pipeline(prop_id: str, current_user: dict = Depends(get_current
     }
 
 
-@app.get("/api/properties/{prop_id}/objects")
-def get_property_objects(prop_id: str, current_user: dict = Depends(get_current_user)):
-    # Curated semantic objects detected in the bedroom scene
-    # When fully integrated into the pipeline, this will read from objects_manifest.json
+def get_bedroom_objects():
     return {
         "categories": [
             {
                 "id": "bed",
+
                 "label": "Double Bed",
                 "icon": "🛏️",
                 "count": 1,
@@ -512,6 +563,22 @@ def get_property_objects(prop_id: str, current_user: dict = Depends(get_current_
     }
 
 
+@app.get("/api/properties/{prop_id}/objects")
+def get_property_objects(prop_id: str, current_user: dict = Depends(get_current_user)):
+    return get_bedroom_objects()
+
+
+@app.get("/api/tour/{share_id}/objects")
+def get_tour_objects(share_id: str):
+    conn = get_connection()
+    row = conn.execute("SELECT property_id FROM share_links WHERE id = ?", (share_id,)).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Shared tour not found")
+    return get_bedroom_objects()
+
+
 @app.get("/api/health")
+
 def health():
     return {"status": "ok", "service": "Glome Local API"}

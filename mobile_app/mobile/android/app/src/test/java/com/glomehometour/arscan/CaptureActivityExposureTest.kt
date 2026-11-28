@@ -37,4 +37,18 @@ class CaptureActivityExposureTest {
         // Red gain should be < 1.0 (to attenuate red), Blue gain should be > 1.0 (to boost blue)
         assertTrue(gains[0] < gains[3])
     }
+
+    @Test
+    fun `tip banner appears at beginning of acquisition but not between rooms`() {
+        // At start of acquisition cycle (first room, not yet shown): banner must appear
+        assertTrue(CaptureActivity.shouldShowTipBanner(roomIndex = 0, tipBannerShownForAcquisition = false))
+
+        // Once dismissed in the first room: banner must not appear again
+        org.junit.Assert.assertFalse(CaptureActivity.shouldShowTipBanner(roomIndex = 0, tipBannerShownForAcquisition = true))
+
+        // Between different rooms in the same cycle (roomIndex > 0): banner must never appear
+        org.junit.Assert.assertFalse(CaptureActivity.shouldShowTipBanner(roomIndex = 1, tipBannerShownForAcquisition = true))
+        org.junit.Assert.assertFalse(CaptureActivity.shouldShowTipBanner(roomIndex = 1, tipBannerShownForAcquisition = false))
+        org.junit.Assert.assertFalse(CaptureActivity.shouldShowTipBanner(roomIndex = 2, tipBannerShownForAcquisition = true))
+    }
 }

@@ -769,6 +769,10 @@ def filter_multiview_consistency(
         other_kf = keyframes[j]
         d_map = depth_maps[j]
         dh, dw = d_map.shape[:2]
+        sx = dw / float(intrinsics.w) if intrinsics.w > 0 else 1.0
+        sy = dh / float(intrinsics.h) if intrinsics.h > 0 else 1.0
+        fx_j, fy_j = fx * sx, fy * sy
+        cx_j, cy_j = cx * sx, cy * sy
 
         c2w = other_kf.transform_matrix
         r_cw = c2w[:3, :3]
@@ -781,8 +785,8 @@ def filter_multiview_consistency(
         proj_z = -pts_cam[:, 2]
         in_front = proj_z > 0.2
 
-        u = (fx * (pts_cam[:, 0] / np.maximum(proj_z, 1e-4)) + cx).astype(np.int32)
-        v = (-fy * (pts_cam[:, 1] / np.maximum(proj_z, 1e-4)) + cy).astype(np.int32)
+        u = (fx_j * (pts_cam[:, 0] / np.maximum(proj_z, 1e-4)) + cx_j).astype(np.int32)
+        v = (-fy_j * (pts_cam[:, 1] / np.maximum(proj_z, 1e-4)) + cy_j).astype(np.int32)
 
         # Stay slightly away from extreme image boundary to avoid edge sampling distortion
         valid_uv = in_front & (u >= 2) & (u < dw - 2) & (v >= 2) & (v < dh - 2)
@@ -798,6 +802,8 @@ def filter_multiview_consistency(
         valid_carving_obs = valid_obs
         if normal_maps is not None and j < len(normal_maps) and normal_maps[j] is not None:
             n_map_j = normal_maps[j]
+            if n_map_j.shape[:2] != (dh, dw):
+                n_map_j = cv2.resize(n_map_j, (dw, dh), interpolation=cv2.INTER_NEAREST)
             norm_lengths = np.zeros(n_pts, dtype=np.float32)
             norm_lengths[valid_uv] = np.linalg.norm(n_map_j[v[valid_uv], u[valid_uv]], axis=-1)
             valid_carving_obs = valid_obs & (norm_lengths > 0.5)
@@ -904,6 +910,10 @@ def global_cross_view_freespace_carving(
         kf = keyframes[j]
         d_map = depth_maps[j]
         dh, dw = d_map.shape[:2]
+        sx = dw / float(intrinsics.w) if intrinsics.w > 0 else 1.0
+        sy = dh / float(intrinsics.h) if intrinsics.h > 0 else 1.0
+        fx_j, fy_j = fx * sx, fy * sy
+        cx_j, cy_j = cx * sx, cy * sy
 
         c2w = kf.transform_matrix
         r_cw = c2w[:3, :3]
@@ -914,8 +924,8 @@ def global_cross_view_freespace_carving(
         proj_z = -pts_cam[:, 2]
         in_front = proj_z > 0.2
 
-        u = (fx * (pts_cam[:, 0] / np.maximum(proj_z, 1e-4)) + cx).astype(np.int32)
-        v = (-fy * (pts_cam[:, 1] / np.maximum(proj_z, 1e-4)) + cy).astype(np.int32)
+        u = (fx_j * (pts_cam[:, 0] / np.maximum(proj_z, 1e-4)) + cx_j).astype(np.int32)
+        v = (-fy_j * (pts_cam[:, 1] / np.maximum(proj_z, 1e-4)) + cy_j).astype(np.int32)
 
         valid_uv = in_front & (u >= 4) & (u < dw - 4) & (v >= 4) & (v < dh - 4)
         if not np.any(valid_uv):
@@ -1028,10 +1038,16 @@ def regularize_surface_normals_multiview(
         if not np.any(match):
             continue
 
-        if normals_cam_maps is not None and j < len(normals_cam_maps) and normals_cam_maps[j] is not None:
-            n_cam_j = normals_cam_maps[j][v[match], u[match]]
-        elif normals_cam_getter is not None:
-            n_cam_j = normals_cam_getter(j)[v[match], u[match]]
+        if normals_cam_getter is not None:
+            n_raw = normals_cam_getter(j)
+            if n_raw.shape[:2] != (dh, dw):
+                n_raw = cv2.resize(n_raw, (dw, dh), interpolation=cv2.INTER_NEAREST)
+            n_cam_j = n_raw[v[match], u[match]]
+        elif normals_cam_maps is not None and j < len(normals_cam_maps) and normals_cam_maps[j] is not None:
+            n_raw = normals_cam_maps[j]
+            if n_raw.shape[:2] != (dh, dw):
+                n_raw = cv2.resize(n_raw, (dw, dh), interpolation=cv2.INTER_NEAREST)
+            n_cam_j = n_raw[v[match], u[match]]
         else:
             n_cam_j = compute_surface_normals(d_map, intrinsics)[v[match], u[match]]
 
@@ -1088,7 +1104,7 @@ class SurfelCloudInitializer:
         min_surfels: int = 50_000,
         max_surfels: int = 800_000,
         default_opacity: float = 0.90,
-        voxel_downsample_m: float = 0.02,  # 2.0 cm grid for crisp continuous surfaces
+        voxel_downsample_m: float = 0.015,  # 1.5 cm grid for crisp continuous surfaces
         max_depth_m: Optional[float] = None, # If None, dynamically estimated from confident depths
         min_consensus: int = 0,              # Disabled by default (prevents cutting real points with slight depth disagreement)
         max_depth_gradient: float = 0.0,     # Disabled by default (prevents puncturing slanted floors/beds)
@@ -1123,6 +1139,7 @@ class SurfelCloudInitializer:
         hybrid_energy_threshold: float = 0.08,
         hybrid_coarse_stride: int = 3,
         hybrid_fine_stride: int = 1,
+        normal_device: str | None = None,
     ):
         self.target_surfels = target_surfels
         self.min_surfels = min_surfels
@@ -1163,6 +1180,7 @@ class SurfelCloudInitializer:
         self.hybrid_energy_threshold = hybrid_energy_threshold
         self.hybrid_coarse_stride = hybrid_coarse_stride
         self.hybrid_fine_stride = hybrid_fine_stride
+        self.normal_device = normal_device
 
     def initialize_from_keyframes(
         self,
@@ -1170,6 +1188,7 @@ class SurfelCloudInitializer:
         depth_maps: Sequence[np.ndarray],
         intrinsics: CameraIntrinsics,
         sparse_points_3d: Optional[np.ndarray] = None,
+        sparse_colors_rgb: Optional[np.ndarray] = None,
         conf_maps: Optional[Sequence[Optional[np.ndarray]]] = None,
         normal_maps: Optional[Sequence[Optional[np.ndarray]]] = None,
         min_conf: float = 0.5,
@@ -1205,15 +1224,21 @@ class SurfelCloudInitializer:
         cos_min = math.cos(math.radians(self.max_grazing_angle_deg)) if self.max_grazing_angle_deg > 0 else 0.0
 
         def get_normals_cam(k_idx: int) -> np.ndarray:
+            target_h, target_w = depth_maps[k_idx].shape[:2]
             if normal_maps is not None and k_idx < len(normal_maps) and normal_maps[k_idx] is not None:
-                return normal_maps[k_idx]
-            return compute_surface_normals(depth_maps[k_idx], intrinsics)
+                nmap = normal_maps[k_idx]
+                if nmap.shape[:2] != (target_h, target_w):
+                    nmap = cv2.resize(nmap, (target_w, target_h), interpolation=cv2.INTER_NEAREST)
+                return nmap
+            return compute_surface_normals(depth_maps[k_idx], intrinsics, device=self.normal_device)
 
         def _process_frame(idx: int):
             kf = keyframes[idx]
             depth = depth_maps[idx]
             h, w = depth.shape[:2]
             normals_cam = get_normals_cam(idx)
+            if normals_cam.shape[:2] != (h, w):
+                normals_cam = cv2.resize(normals_cam, (w, h), interpolation=cv2.INTER_NEAREST)
 
             img_rgb = kf.load_image_rgb()
             if img_rgb.shape[:2] != (h, w):
@@ -1273,8 +1298,12 @@ class SurfelCloudInitializer:
             scales_valid = scales_flat[valid_mask]
 
             # 3D points in camera coordinates (ARCore/OpenGL convention: +X right, +Y up, -Z forward)
-            x_cam = (x_valid - cx) * d_valid / fx
-            y_cam = -(y_valid - cy) * d_valid / fy
+            sx = w / float(intrinsics.w) if intrinsics.w > 0 else 1.0
+            sy = h / float(intrinsics.h) if intrinsics.h > 0 else 1.0
+            fx_f, fy_f = fx * sx, fy * sy
+            cx_f, cy_f = cx * sx, cy * sy
+            x_cam = (x_valid - cx_f) * d_valid / fx_f
+            y_cam = -(y_valid - cy_f) * d_valid / fy_f
             z_cam = -d_valid
             pts_cam = np.stack([x_cam, y_cam, z_cam], axis=-1)  # (M, 3)
 
@@ -1367,14 +1396,20 @@ class SurfelCloudInitializer:
         cat_colors = np.concatenate(all_colors, axis=0).astype(np.float32)
         cat_scales = np.concatenate(all_rel_scales, axis=0).astype(np.float32)
 
-        # Include sparse VIO/SfM points if provided
-        if sparse_points_3d is not None and len(sparse_points_3d) > 0:
+        # Include sparse VIO/SfM points ONLY if genuine RGB colors are supplied
+        if (
+            sparse_points_3d is not None
+            and len(sparse_points_3d) > 0
+            and sparse_colors_rgb is not None
+            and len(sparse_colors_rgb) == len(sparse_points_3d)
+        ):
             sparse_pts = sparse_points_3d.astype(np.float32)
             n_sparse = len(sparse_pts)
-            # Default upward normal for sparse points without known surface
             sparse_norms = np.zeros((n_sparse, 3), dtype=np.float32)
             sparse_norms[:, 2] = 1.0
-            sparse_colors = np.ones((n_sparse, 3), dtype=np.float32) * 0.7
+            sparse_colors = sparse_colors_rgb.astype(np.float32)
+            if sparse_colors.max() > 1.0:
+                sparse_colors = sparse_colors / 255.0
             sparse_rel_scales = np.ones(n_sparse, dtype=np.float32)
 
             cat_positions = np.vstack([cat_positions, sparse_pts])

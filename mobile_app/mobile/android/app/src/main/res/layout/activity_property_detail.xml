@@ -142,6 +142,64 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
+        <!-- Live Cloud Reconstruction Pipeline Card -->
+        <LinearLayout
+            android:id="@+id/pipelineCardLayout"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="@color/card"
+            android:padding="12dp"
+            android:layout_marginBottom="8dp"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:layout_marginBottom="4dp">
+
+                <TextView
+                    android:id="@+id/pipelineTitle"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="3D Reconstruction Pipeline"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/pipelineStatusBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="PROCESSING"
+                    android:textColor="@color/amber"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
+                    android:background="#26F59E0B"
+                    android:paddingHorizontal="6dp"
+                    android:paddingVertical="2dp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/pipelineCurrentStage"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="FastGS Radiance Field Training..."
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp"
+                android:layout_marginBottom="6dp" />
+
+            <ProgressBar
+                android:id="@+id/pipelineProgressBar"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:indeterminate="true" />
+        </LinearLayout>
+
         <Button
             android:id="@+id/uploadPropertyButton"
             android:layout_width="match_parent"

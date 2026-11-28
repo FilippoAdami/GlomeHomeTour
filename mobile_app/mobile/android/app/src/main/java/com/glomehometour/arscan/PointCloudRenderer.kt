@@ -34,6 +34,7 @@ class PointCloudRenderer : GLSurfaceView.Renderer {
     // Geometry data
     private var pointVbo = 0
     private var trajVbo = 0
+    private var colorVbo = 0
     private var pointCount = 0
     private var trajCount = 0
 
@@ -75,6 +76,7 @@ class PointCloudRenderer : GLSurfaceView.Renderer {
     // Display controls
     var showTrajectory: Boolean = true
     var pointScale: Float = 72.0f // Thick point size default
+    var colorMode: Int = 0 // 0 = Height Ramp Spectrum, 1 = Real RGB Colors
     var gyroYawOffset: Float = 0f // Degrees horizontal steering offset
     val currentLookDir = floatArrayOf(0f, 0f, -1f)
     val currentUpDir = floatArrayOf(0f, 1f, 0f)
@@ -87,6 +89,7 @@ class PointCloudRenderer : GLSurfaceView.Renderer {
     private var surfaceHeight = 1
 
     private val pendingPoints = java.util.concurrent.atomic.AtomicReference<FloatBuffer?>(null)
+    private val pendingColors = java.util.concurrent.atomic.AtomicReference<FloatBuffer?>(null)
     private val pendingTraj = java.util.concurrent.atomic.AtomicReference<FloatBuffer?>(null)
 
     companion object {
@@ -96,12 +99,15 @@ class PointCloudRenderer : GLSurfaceView.Renderer {
             uniform float u_MaxY;
             uniform float u_PointScale;
             attribute vec3 a_Position;
+            attribute vec3 a_Color;
             varying float v_NormalizedHeight;
+            varying vec3 v_Color;
 
             void main() {
                 gl_Position = u_MVP * vec4(a_Position, 1.0);
                 float span = max(u_MaxY - u_MinY, 0.05);
                 v_NormalizedHeight = clamp((a_Position.y - u_MinY) / span, 0.0, 1.0);
+                v_Color = a_Color;
                 float dist = max(gl_Position.w, 0.3);
                 gl_PointSize = clamp(u_PointScale / dist, 6.0, 96.0);
             }
@@ -109,7 +115,9 @@ class PointCloudRenderer : GLSurfaceView.Renderer {
 
         private const val POINT_FRAGMENT_SHADER = """
             precision mediump float;
+            uniform int u_ColorMode;
             varying float v_NormalizedHeight;
+            varying vec3 v_Color;
 
             vec3 heightColor(float t) {
                 vec3 c0 = vec3(0.08, 0.20, 0.65); // Deep navy (floor)
@@ -130,7 +138,8 @@ class PointCloudRenderer : GLSurfaceView.Renderer {
                 if (distSq > 0.25) discard;
                 // Thicker solid core with smooth anti-aliased edge
                 float alpha = 1.0 - smoothstep(0.04, 0.25, distSq);
-                gl_FragColor = vec4(heightColor(v_NormalizedHeight), alpha);
+                vec3 col = (u_ColorMode == 1) ? v_Color : heightColor(v_NormalizedHeight);
+                gl_FragColor = vec4(col, alpha);
             }
         """
 
@@ -160,10 +169,24 @@ class PointCloudRenderer : GLSurfaceView.Renderer {
         this.maxZ = maxZ
     }
 
+    fun toggleColorMode(): Int {
+        colorMode = if (colorMode == 0) 1 else 0
+        return colorMode
+    }
+
     /**
      * Uploads point cloud data in background and prepares for GPU upload.
      */
-    fun setPointCloud(points: FloatArray, count: Int, minY: Float, maxY: Float, cx: Float, cy: Float, cz: Float) {
+    fun setPointCloud(
+        points: FloatArray,
+        count: Int,
+        minY: Float,
+        maxY: Float,
+        cx: Float,
+        cy: Float,
+        cz: Float,
+        colors: FloatArray? = null
+    ) {
         this.minY = minY
         this.maxY = maxY
         this.centerX = cx
@@ -186,6 +209,17 @@ class PointCloudRenderer : GLSurfaceView.Renderer {
         buf.position(0)
         pointCount = count
         pendingPoints.set(buf)
+
+        val cBuf = ByteBuffer.allocateDirect(count * 3 * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+        if (colors != null && colors.size >= count * 3) {
+            cBuf.put(colors, 0, count * 3)
+        } else {
+            for (i in 0 until count * 3) cBuf.put(0.7f)
+        }
+        cBuf.position(0)
+        pendingColors.set(cBuf)
     }
 
     /**
@@ -232,10 +266,11 @@ class PointCloudRenderer : GLSurfaceView.Renderer {
         pointProgram = createProgram(POINT_VERTEX_SHADER, POINT_FRAGMENT_SHADER)
         trajProgram = createProgram(TRAJ_VERTEX_SHADER, TRAJ_FRAGMENT_SHADER)
 
-        val buffers = IntArray(2)
-        GLES20.glGenBuffers(2, buffers, 0)
+        val buffers = IntArray(3)
+        GLES20.glGenBuffers(3, buffers, 0)
         pointVbo = buffers[0]
         trajVbo = buffers[1]
+        colorVbo = buffers[2]
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -252,6 +287,12 @@ class PointCloudRenderer : GLSurfaceView.Renderer {
         if (pBuf != null) {
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, pointVbo)
             GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, pointCount * 3 * 4, pBuf, GLES20.GL_STATIC_DRAW)
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+        }
+        val cBuf = pendingColors.getAndSet(null)
+        if (cBuf != null) {
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, colorVbo)
+            GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, pointCount * 3 * 4, cBuf, GLES20.GL_STATIC_DRAW)
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
         }
         val tBuf = pendingTraj.getAndSet(null)
@@ -288,15 +329,24 @@ class PointCloudRenderer : GLSurfaceView.Renderer {
             GLES20.glUniform1f(GLES20.glGetUniformLocation(pointProgram, "u_MinY"), minY)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(pointProgram, "u_MaxY"), maxY)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(pointProgram, "u_PointScale"), pointScale)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(pointProgram, "u_ColorMode"), colorMode)
 
             val posLoc = GLES20.glGetAttribLocation(pointProgram, "a_Position")
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, pointVbo)
             GLES20.glEnableVertexAttribArray(posLoc)
             GLES20.glVertexAttribPointer(posLoc, 3, GLES20.GL_FLOAT, false, 12, 0)
 
+            val colLoc = GLES20.glGetAttribLocation(pointProgram, "a_Color")
+            if (colLoc >= 0 && colorVbo != 0) {
+                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, colorVbo)
+                GLES20.glEnableVertexAttribArray(colLoc)
+                GLES20.glVertexAttribPointer(colLoc, 3, GLES20.GL_FLOAT, false, 12, 0)
+            }
+
             GLES20.glDrawArrays(GLES20.GL_POINTS, 0, pointCount)
 
             GLES20.glDisableVertexAttribArray(posLoc)
+            if (colLoc >= 0) GLES20.glDisableVertexAttribArray(colLoc)
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
         }
 

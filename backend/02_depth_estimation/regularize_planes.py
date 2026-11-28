@@ -881,15 +881,7 @@ def fill_planes(vert, xyz, members, spacing, cell, close, max_hole, min_infill_d
         # 4. Create new vertices for the empty areas
         nn_sample = nn_idx[empty_mask]
         new = vert[idx[nn_sample]].copy()
-
-        # Compute the exact average RGB color of the original plane inliers
-        if "red" in new.dtype.names and "green" in new.dtype.names and "blue" in new.dtype.names:
-            avg_r = np.uint8(np.clip(np.round(np.mean(vert["red"][idx].astype(np.float64))), 0, 255))
-            avg_g = np.uint8(np.clip(np.round(np.mean(vert["green"][idx].astype(np.float64))), 0, 255))
-            avg_b = np.uint8(np.clip(np.round(np.mean(vert["blue"][idx].astype(np.float64))), 0, 255))
-            new["red"] = avg_r
-            new["green"] = avg_g
-            new["blue"] = avg_b
+        # Infill points preserve the authentic local RGB color of their nearest inlier neighbor
 
         # 3D coordinates on the target plane
         pts_3d = c + L_empty[:, :1] * u + L_empty[:, 1:] * v

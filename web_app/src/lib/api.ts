@@ -247,4 +247,18 @@ export const api = {
   async getPropertyObjects(propertyId: string): Promise<{ categories: SemanticCategory[] }> {
     return request(`/api/properties/${propertyId}/objects`);
   },
+
+  async getTour(shareId: string): Promise<Property> {
+    return request(`/api/tour/${shareId}`);
+  },
+
+  async getTourObjects(shareId: string): Promise<{ categories: SemanticCategory[] }> {
+    return request(`/api/tour/${shareId}/objects`);
+  },
+
+  async getPublicProperty(propertyId: string): Promise<Property> {
+    return request(`/api/properties/${propertyId}/public`);
+  },
 };
+
+

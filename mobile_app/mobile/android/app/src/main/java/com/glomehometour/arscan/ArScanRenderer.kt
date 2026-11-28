@@ -129,6 +129,9 @@ class ArScanRenderer(
      * diagnostic HUD rather than silently retargeting at 30 (Phase_1.md §10 item 1). */
     @Volatile var sustained60Fps = true
 
+    /** User's lens preference for scanning on devices supporting multiple back cameras. */
+    @Volatile var preferredLens: CameraLensPreference = CameraLensPreference.DEFAULT
+
     /** See [resumeSession]: false between session creation/pause and the camera actually opening. */
     @Volatile private var sessionResumed = false
         private set
@@ -355,9 +358,13 @@ class ArScanRenderer(
             } else {
                 sustained60Fps = true
             }
-            val wideId = widestFovCameraId(configs.map { it.cameraId }.distinct())
-            android.util.Log.i("AR-Scan", "Selected wideId: $wideId, sustained60Fps: $sustained60Fps")
-            val candidates = if (wideId != null) configs.filter { it.cameraId == wideId } else configs
+            val distinctCameraIds = configs.map { it.cameraId }.distinct()
+            ArCameraHelper.markArCoreMultiCameraSupport(context, distinctCameraIds.size >= 2)
+
+            val chosenCameraId = ArCameraHelper.resolveCameraId(manager, distinctCameraIds, preferredLens)
+            android.util.Log.i("AR-Scan", "Camera selection: preferredLens=$preferredLens, distinctIds=$distinctCameraIds, chosenId=$chosenCameraId, sustained60Fps=$sustained60Fps")
+
+            val candidates = if (chosenCameraId != null) configs.filter { it.cameraId == chosenCameraId } else configs
             val best = candidates
                 .maxByOrNull { it.imageSize.width.toLong() * it.imageSize.height }
             if (best != null) {
@@ -372,31 +379,10 @@ class ArScanRenderer(
         }
     }
 
-    /** Widest-FOV back-facing camera ID among the ones ARCore actually offered a config for.
-     * FOV from real `CameraCharacteristics` (focal length vs. sensor width), not an assumption --
-     * see `selectCameraConfig`'s comment for why the previous "ARCore already defaults to
-     * ultra-wide" belief didn't hold up on-device. Returns null (keep ARCore's own pick) when
-     * there's only one ID to choose from or characteristics can't be read for any of them. */
+    /** Widest-FOV back-facing camera ID among the ones ARCore actually offered a config for. */
     private fun widestFovCameraId(ids: List<String>): String? {
-        if (ids.size < 2) return null
-        val manager = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
-        return ids.mapNotNull { id ->
-            try {
-                val chars = manager.getCameraCharacteristics(id)
-                if (chars.get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) !=
-                    android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
-                ) return@mapNotNull null
-                val focalLength = chars.get(android.hardware.camera2.CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                    ?.minOrNull() ?: return@mapNotNull null
-                val sensorWidth = chars.get(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-                    ?.width ?: return@mapNotNull null
-                val fovDeg = 2.0 * Math.toDegrees(kotlin.math.atan((sensorWidth / (2f * focalLength)).toDouble()))
-                android.util.Log.i("AR-Scan", "widestFovCameraId candidate: id=$id, fovDeg=$fovDeg")
-                id to fovDeg
-            } catch (e: Exception) {
-                null
-            }
-        }.maxByOrNull { it.second }?.first
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as? android.hardware.camera2.CameraManager ?: return null
+        return ArCameraHelper.resolveCameraId(manager, ids, CameraLensPreference.ULTRAWIDE)
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -826,7 +812,7 @@ class ArScanRenderer(
          * headroom before VoxelGrid.meshTriangles starts truncating. */
         const val MAX_OVERLAY_TRIANGLES = 120_000
         private const val MAX_PLANE_VERTS = 8192
-        const val MAX_POINT_SPRITES = 8192
+        const val MAX_POINT_SPRITES = FeatureParallaxTracker.MAX_LANDMARKS
 
         private const val NEAR_M = 0.1f
         private const val FAR_M = 30f

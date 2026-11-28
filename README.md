@@ -211,7 +211,10 @@ Standardizing on a guided video walkthrough allows clear feature separation base
 - **FastGS + DN-Splatter Geometric Supervision Pipeline (`backend/03_FastGS_DNSplatter/`):**
   - High-speed 3D Gaussian Splatting training with multiview-aware tile & sample selection, accelerating radiance field convergence.
   - Joint DAv3 metric depth supervision and StableNormal unit surface normal supervision (`--depth_supervision`, `--normal_supervision`, `--depth_loss pearson`), eliminating floaters and enforcing crisp planar surface geometry.
-  - Initialized directly from the refined DA3 dense surfel cloud (`points3D_depth.ply` $\to$ `sparse/0/points3D.ply`).
+- **Registered-only reconstruction baseline (`backend/01_poses_refinment/`, `backend/02_depth_estimation/`):**
+  - Phase 1 runs image-only COLMAP, keeps every source frame on disk, and writes COLMAP/transforms metadata only for registered images. Unregistered images are recorded separately for diagnostics.
+  - Phase 2 estimates and aligns depth/normals only for the nonempty COLMAP model, then builds the registered-only dense cloud. Cache manifests validate inputs and outputs before reuse.
+  - Production Phase 1/2 do not invoke RoMa or synthesize poses for unregistered frames. Optional post-Phase-2 recovery experiments use Apache-2.0 LightGlue+DISK PnP and pose-free DA3-BASE windows; results stay diagnostic and are not consumed by production without separate validation and promotion.
 - **Export & Verification:**
   - Fully verified on real-world capture packages: exports clean, colored 3D Gaussian Splatting models and surfels into standard interchange formats with 100% compliant shared schema contracts.
 

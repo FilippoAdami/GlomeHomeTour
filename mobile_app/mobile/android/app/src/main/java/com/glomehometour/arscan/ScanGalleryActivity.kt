@@ -411,6 +411,7 @@ class ScanGalleryActivity : AppCompatActivity() {
                     .putExtra(PropertyStore.EXTRA_ROOM_LABEL, room.label)
                     .putExtra(CaptureActivity.EXTRA_ALIGN_TO_SCAN_FOLDER, room.scanFolder)
                     .putExtra(CaptureActivity.EXTRA_ALIGN_TO_SESSION, room.sessionName)
+                    .putExtra(CaptureActivity.EXTRA_IS_ADDING_COVERAGE, true)
             )
         }
 

@@ -33,6 +33,9 @@ class HomeActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.galleryButton).setOnClickListener {
             startActivity(Intent(this, ScanGalleryActivity::class.java))
         }
+        findViewById<TextView>(R.id.accountButton).setOnClickListener {
+            startActivity(Intent(this, AccountActivity::class.java))
+        }
         findViewById<TextView>(R.id.settingsButton).setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
@@ -42,6 +45,7 @@ class HomeActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         reload()
+        syncCloudProperties()
     }
 
     private fun reload() {
@@ -74,6 +78,22 @@ class HomeActivity : AppCompatActivity() {
         subtitleView.text = "$roomsStr · Created $dateStr"
 
         when {
+            property.uploadStatus == PropertyStore.UploadStatus.UPLOADING -> {
+                statusBadge.text = "UPLOADING"
+                statusBadge.setTextColor(color(R.color.cyan))
+            }
+            property.pipelineStatus == "processing" -> {
+                statusBadge.text = "PROCESSING"
+                statusBadge.setTextColor(color(R.color.amber))
+            }
+            property.pipelineStatus == "error" -> {
+                statusBadge.text = "ERROR"
+                statusBadge.setTextColor(color(R.color.danger))
+            }
+            property.isProcessed || property.pipelineStatus == "ready" -> {
+                statusBadge.text = "READY TO SHARE"
+                statusBadge.setTextColor(color(R.color.action_ready))
+            }
             roomCount == 0 -> {
                 statusBadge.text = "EMPTY"
                 statusBadge.setTextColor(color(R.color.text_faint))
@@ -108,11 +128,13 @@ class HomeActivity : AppCompatActivity() {
     }
 
     private fun promptAddRoom(property: PropertyStore.Property) {
+        store.syncPropertyRooms(this, property.id)
         val existingRooms = store.rooms(property.id)
-        val existing = existingRooms.size
+        val nextNum = store.nextDefaultRoomNumber(property.id)
+        val defaultName = "Room $nextNum"
         val label = EditText(this).apply {
             hint = "Room name"
-            setText("Room ${existing + 1}")
+            setText(defaultName)
             setSelection(text.length)
         }
         AlertDialog.Builder(this)
@@ -122,7 +144,7 @@ class HomeActivity : AppCompatActivity() {
                 addView(label)
             })
             .setPositiveButton("Start scan") { _, _ ->
-                val text = label.text.toString().trim().ifEmpty { "Room ${existing + 1}" }
+                val text = label.text.toString().trim().ifEmpty { defaultName }
                 val intent = Intent(this, CaptureActivity::class.java)
                     .putExtra(PropertyStore.EXTRA_PROPERTY_ID, property.id)
                     .putExtra(PropertyStore.EXTRA_ROOM_LABEL, text)
@@ -187,6 +209,62 @@ class HomeActivity : AppCompatActivity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun syncCloudProperties() {
+        val token = GlomeAuthManager.authToken(this) ?: return
+        val baseUrl = GlomeUploader.serverBaseUrl(this)
+        Thread {
+            try {
+                val conn = java.net.URL("$baseUrl/api/properties").openConnection() as java.net.HttpURLConnection
+                conn.requestMethod = "GET"
+                conn.connectTimeout = 6000
+                conn.readTimeout = 6000
+                conn.setRequestProperty("Authorization", "Bearer $token")
+                if (conn.responseCode in 200..299) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText().trim() }
+                    val arr = if (body.startsWith("[")) {
+                        org.json.JSONArray(body)
+                    } else {
+                        org.json.JSONObject(body).optJSONArray("properties")
+                    }
+                    if (arr != null && arr.length() > 0) {
+
+                        var updated = false
+                        val localProps = store.properties().toMutableList()
+                        for (i in 0 until arr.length()) {
+                            val pObj = arr.getJSONObject(i)
+                            val serverId = pObj.getString("id")
+                            val address = pObj.optString("address", "Property")
+                            val status = pObj.optString("status", "uploading")
+                            val existing = localProps.firstOrNull { it.serverPropertyId == serverId || (it.serverPropertyId == null && it.address == address) }
+                            if (existing != null) {
+                                if (existing.serverPropertyId != serverId || existing.pipelineStatus != status) {
+                                    existing.serverPropertyId = serverId
+                                    existing.pipelineStatus = status
+                                    if (status == "ready") existing.isProcessed = true
+                                    store.updateProperty(existing)
+                                    updated = true
+                                }
+                            } else {
+                                val newProp = store.addProperty(address, null)
+                                newProp.serverPropertyId = serverId
+                                newProp.uploadStatus = PropertyStore.UploadStatus.UPLOADED
+                                newProp.pipelineStatus = status
+                                if (status == "ready") newProp.isProcessed = true
+                                store.updateProperty(newProp)
+                                updated = true
+                            }
+                        }
+                        if (updated) {
+                            runOnUiThread { reload() }
+                        }
+                    }
+                }
+                conn.disconnect()
+            } catch (_: Exception) {
+            }
+        }.start()
     }
 
     private fun color(id: Int) = getColor(id)

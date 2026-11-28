@@ -49,6 +49,7 @@ def subprocess_env(env: dict[str, str] | None = None) -> dict[str, str]:
         new_ld = [d for d in rocm_dirs if d not in existing_ld.split(os.pathsep)]
         if new_ld:
             env["LD_LIBRARY_PATH"] = os.pathsep.join(new_ld + ([existing_ld] if existing_ld else []))
+    env.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
     return env
 
 

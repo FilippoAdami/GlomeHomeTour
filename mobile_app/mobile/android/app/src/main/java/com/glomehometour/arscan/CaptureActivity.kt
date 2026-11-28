@@ -69,18 +69,20 @@ class CaptureActivity : AppCompatActivity() {
     private var isObjectCentricMode = false
     private var roomPathLengthM = 0f
     private val lastPathPos = FloatArray(3)
-    private val scratchLmX = FloatArray(35000)
-    private val scratchLmY = FloatArray(35000)
-    private val scratchLmZ = FloatArray(35000)
-    private val coverageLmX = FloatArray(35000)
-    private val coverageLmY = FloatArray(35000)
-    private val coverageLmZ = FloatArray(35000)
+    private val scratchLmX = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
+    private val scratchLmY = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
+    private val scratchLmZ = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
+    private val coverageLmX = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
+    private val coverageLmY = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
+    private val coverageLmZ = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
     private lateinit var restartButton: Button
     private lateinit var secondaryButton: Button
     private lateinit var alignmentOverlay: FrameLayout
     private lateinit var alignmentGhostImage: ImageView
     private var alignToSession: String? = null
     private var alignToScanFolder = "scan_0"
+    private var isAddingCoverage = false
+    private var pointColorsScratch = ByteArray(4096 * 3)
     private var lastFinishedSessionName: String? = null
 
     private lateinit var root: FrameLayout
@@ -113,6 +115,9 @@ class CaptureActivity : AppCompatActivity() {
     private lateinit var instructionBody: TextView
     private lateinit var primaryButton: Button
     private lateinit var hintText: TextView
+    private lateinit var tipBannerOverlay: View
+    private lateinit var tipBannerCloseButton: View
+    private var tipBannerShownForAcquisition = false
     /** The layout's own bottom padding, kept so the inset listener can add the gesture-bar height
      * to it instead of replacing it. */
     private var bottomPadBase = 0
@@ -196,6 +201,7 @@ class CaptureActivity : AppCompatActivity() {
     private var droppedTransition = 0L
     private var droppedMotion = 0L
     private var trackingLosses = 0
+    private var currentChunkId = 0
     private var wasTracking = false
 
     // Kinematics (SPEC §2.4), all render thread.
@@ -252,21 +258,10 @@ class CaptureActivity : AppCompatActivity() {
 
     private fun updateCompassHeading() {
         if (!SensorManager.getRotationMatrix(compassRotationMatrix, null, gravityVec, magneticVec)) return
-        // The camera optical axis is -Z in device coordinates (pointing out the back of the phone).
-        // Row 2 of compassRotationMatrix (R[6], R[7], R[8]) represents the device +Z axis (screen normal)
-        // in world coordinates [East, North, Up].
-        // Therefore, the camera optical axis in world coordinates is -[R[6], R[7], R[8]]:
-        // - East component = -R[6]
-        // - North component = -R[7]
-        // Standard Android SensorManager.getOrientation() tracks the top of the phone (+Y device axis).
-        // When holding the phone nearly vertical (~90 deg), slight tilts (>90 deg vs <90 deg) cause the top of the phone
-        // to flip between tilting forward and backward, producing a 180 deg compass jump (gimbal flip).
-        // By deriving heading directly from the camera optical axis (-Z), the horizontal azimuth is continuous,
-        // stable, and correctly reflects the camera line of sight regardless of vertical tilt.
-        val camEast = -compassRotationMatrix[6]
-        val camNorth = -compassRotationMatrix[7]
-        val deg = Math.toDegrees(kotlin.math.atan2(camEast.toDouble(), camNorth.toDouble())).toFloat()
-        compassHeadingDeg = (deg + 360f) % 360f
+        val heading = CompassUtils.computeOpticalAxisHeading(compassRotationMatrix)
+        if (heading != null) {
+            compassHeadingDeg = heading
+        }
     }
 
     /** README §4/§5: fixed-ratio decimation of the post-illumination-gate stream, not a
@@ -307,6 +302,7 @@ class CaptureActivity : AppCompatActivity() {
     private var camMaxZ = -Float.MAX_VALUE
     private var lastDimensionCheckNanos = 0L
     private var lastLandmarkCoverageUpdateNanos = 0L
+    private var lastExposureAdjustmentNanos = 0L
     private var currentDimensions: FeatureParallaxTracker.ScanDimensions? = null
 
     // Tracking recovery & relocalization state. The actual point-matching/RANSAC search
@@ -319,9 +315,9 @@ class CaptureActivity : AppCompatActivity() {
     private var consecutiveLostFrames = 0
     private val trackingLostCamPos = FloatArray(3)
     private var trackingLossWarningShown = false
-    private val scratchLandmarkX = FloatArray(35000)
-    private val scratchLandmarkY = FloatArray(35000)
-    private val scratchLandmarkZ = FloatArray(35000)
+    private val scratchLandmarkX = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
+    private val scratchLandmarkY = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
+    private val scratchLandmarkZ = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS)
     private val relocIdCurX = FloatArray(64)
     private val relocIdCurY = FloatArray(64)
     private val relocIdCurZ = FloatArray(64)
@@ -361,11 +357,42 @@ class CaptureActivity : AppCompatActivity() {
     private var currentIso = CameraPipeline.DEFAULT_ISO
     private var currentShutterNs = CameraPipeline.DEFAULT_SHUTTER_NS
 
+    private var currentCameraLens = CameraLensPreference.MAIN
+
+    private fun promptCameraChoiceIfNeeded(onReady: () -> Unit) {
+        if (!ArCameraHelper.isMultiCameraCapable(this)) {
+            currentCameraLens = CameraLensPreference.MAIN
+            onReady()
+            return
+        }
+
+        val lastChosen = ArCameraHelper.getLastChosenLens(this)
+        val options = arrayOf(
+            "Main Camera (Higher Quality)\nHigh resolution & sharp detail. Narrower field of view (stricter parallax, slightly slower scan).",
+            "Ultra-Wide Camera (Faster Capture)\nWide field of view & wider parallax (faster coverage with fewer frames). Lower sensor resolution.",
+        )
+        val defaultIdx = if (lastChosen == CameraLensPreference.ULTRAWIDE) 1 else 0
+
+        AlertDialog.Builder(this)
+            .setTitle("Choose Camera")
+            .setSingleChoiceItems(options, defaultIdx) { dialog, which ->
+                currentCameraLens = if (which == 1) CameraLensPreference.ULTRAWIDE else CameraLensPreference.MAIN
+                ArCameraHelper.setLastChosenLens(this, currentCameraLens)
+                dialog.dismiss()
+                onReady()
+            }
+            .setCancelable(false)
+            .show()
+    }
+
     private val requestPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
-        if (granted[Manifest.permission.CAMERA] == true) startTracking()
-        else fatal("Camera access needed", "Allow camera access for Glome AR-Scan in Settings, then reopen the app.")
+        if (granted[Manifest.permission.CAMERA] == true) {
+            promptCameraChoiceIfNeeded { startTracking() }
+        } else {
+            fatal("Camera access needed", "Allow camera access for Glome AR-Scan in Settings, then reopen the app.")
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -374,10 +401,11 @@ class CaptureActivity : AppCompatActivity() {
         Tunables.load(this)
         propertyId = intent.getStringExtra(PropertyStore.EXTRA_PROPERTY_ID)
         val initialLabel = intent.getStringExtra(PropertyStore.EXTRA_ROOM_LABEL)
-        currentRoomName = initialLabel?.takeIf { it.isNotBlank() } ?: "Room 1"
+        val nextNum = propertyStore.nextDefaultRoomNumber(propertyId)
+        currentRoomName = initialLabel?.takeIf { it.isNotBlank() } ?: "Room $nextNum"
         roomLabel = currentRoomName
         roomLabelsByIndex[0] = currentRoomName
-        upcomingRoomName = "Room 2"
+        upcomingRoomName = "Room ${nextNum + 1}"
         installCameraRaceGuard()
         setContentView(R.layout.activity_main)
         root = findViewById(R.id.root)
@@ -415,7 +443,14 @@ class CaptureActivity : AppCompatActivity() {
         alignmentGhostImage = findViewById(R.id.alignmentGhostImage)
         alignToSession = intent.getStringExtra(EXTRA_ALIGN_TO_SESSION)
         alignToScanFolder = intent.getStringExtra(EXTRA_ALIGN_TO_SCAN_FOLDER) ?: "scan_0"
+        isAddingCoverage = intent.getBooleanExtra(EXTRA_IS_ADDING_COVERAGE, false)
         hintText = findViewById(R.id.hintText)
+        tipBannerOverlay = findViewById(R.id.tipBannerOverlay)
+        tipBannerCloseButton = findViewById(R.id.tipBannerCloseButton)
+        tipBannerCloseButton.setOnClickListener {
+            tipBannerOverlay.visibility = View.GONE
+            tipBannerShownForAcquisition = true
+        }
         bottomPadBase = bottomColumn.paddingBottom
         applyInsets()
 
@@ -494,7 +529,7 @@ class CaptureActivity : AppCompatActivity() {
             override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
                 wbBias = (progress - 50) / 50f
                 if (fromUser) freezeAutoWhiteBalance()
-                if (state == State.PREFLIGHT && preflightStep == 1) previewWhiteBalance()
+                if (state == State.PREFLIGHT) previewWhiteBalance()
             }
             override fun onStartTrackingTouch(seekBar: SeekBar) {}
             override fun onStopTrackingTouch(seekBar: SeekBar) {}
@@ -505,7 +540,7 @@ class CaptureActivity : AppCompatActivity() {
             override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
                 wbTintBias = (progress - 50) / 50f
                 if (fromUser) freezeAutoWhiteBalance()
-                if (state == State.PREFLIGHT && preflightStep == 1) previewWhiteBalance()
+                if (state == State.PREFLIGHT) previewWhiteBalance()
             }
             override fun onStartTrackingTouch(seekBar: SeekBar) {}
             override fun onStopTrackingTouch(seekBar: SeekBar) {}
@@ -623,6 +658,7 @@ class CaptureActivity : AppCompatActivity() {
             },
             onUntrackedImage = { image -> onMeteringImage(image) },
         )
+        r.preferredLens = currentCameraLens
         view.setRenderer(r)
         view.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
         root.addView(view, 0, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -657,6 +693,7 @@ class CaptureActivity : AppCompatActivity() {
                             event.x / view.width.toFloat(), event.y / view.height.toFloat(),
                             view.width, view.height, view.display?.rotation ?: android.view.Surface.ROTATION_0,
                         )
+                        lastExposureAdjustmentNanos = 0L
                     }
                 }
             }
@@ -664,23 +701,46 @@ class CaptureActivity : AppCompatActivity() {
         }
     }
 
+    @Volatile private var lastAlignmentReference: ScanProcessor.RetainedFrame? = null
+
     private fun enterAlignmentMode(sessionName: String, scanFolder: String = "scan_0") {
+        Log.i(TAG, "enterAlignmentMode: entering alignment mode for session='$sessionName', folder='$scanFolder'")
+        state = State.ALIGNMENT
+        alignmentOverlay.setVisible(true)
+        alignmentGhostImage.setImageDrawable(null)
         Thread {
-            val bmp = ScanProcessor.getLastFrameBitmap(this, sessionName, scanFolder)
-            if (bmp != null) {
-                val cutout = ScanProcessor.createCenterCutout(bmp, 0.20f)
-                runOnUiThread {
-                    alignmentGhostImage.setImageBitmap(cutout)
-                    alignmentOverlay.setVisible(true)
-                    state = State.ALIGNMENT
+            try {
+                val retained = ScanProcessor.getLastRetainedFrame(this, sessionName, scanFolder)
+                Log.i(TAG, "enterAlignmentMode: getLastRetainedFrame result: bmp=${retained?.bitmap != null}, path=${retained?.filePath}, hasPose=${retained?.transformMatrix != null}")
+                lastAlignmentReference = retained
+                val bmp = retained?.bitmap
+                if (bmp != null) {
+                    val cutout = ScanProcessor.createCenterCutout(bmp, 0.20f)
+                    runOnUiThread {
+                        alignmentGhostImage.setImageBitmap(cutout)
+                        alignmentOverlay.setVisible(true)
+                        state = State.ALIGNMENT
+                    }
+                } else {
+                    runOnUiThread {
+                        Toast.makeText(
+                            this,
+                            "Could not load reference frame from previous room.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        alignmentOverlay.setVisible(false)
+                        state = State.IDLE
+                    }
                 }
-            } else {
+            } catch (e: Exception) {
+                Log.e(TAG, "enterAlignmentMode: exception loading reference frame", e)
                 runOnUiThread {
                     Toast.makeText(
                         this,
-                        "Could not load reference frame from previous room.",
+                        "Could not load reference frame: ${e.message}",
                         Toast.LENGTH_SHORT
                     ).show()
+                    alignmentOverlay.setVisible(false)
                     state = State.IDLE
                 }
             }
@@ -706,13 +766,17 @@ class CaptureActivity : AppCompatActivity() {
         pending = null
         when (action) {
             Pending.START -> {
+                runOnUiThread { alignmentOverlay.setVisible(false) }
+                lastAlignmentReference = null
                 if (state == State.DONE) {
+                    val nextNum = propertyStore.nextDefaultRoomNumber(propertyId)
                     roomIndex = 0
+                    tipBannerShownForAcquisition = false
                     currentRoomName = upcomingRoomName
                     roomLabel = currentRoomName
                     roomLabelsByIndex.clear()
                     roomLabelsByIndex[0] = currentRoomName
-                    upcomingRoomName = "Room 2"
+                    upcomingRoomName = "Room ${nextNum + 1}"
                 }
                 beginPreflight()
             }
@@ -729,8 +793,12 @@ class CaptureActivity : AppCompatActivity() {
             // Unlike coverage, both conditions mean data that genuinely cannot be reconstructed
             // from (not merely "could be better"), so this blocks like loop closure does.
             Pending.FINISH -> {
-                val closed = if (isObjectCentricMode) true else (isLoopClosedLatched || distance(translation, startPosition) <= LOOP_CLOSURE_RADIUS_M)
-                val issues = validationIssues(worker?.stats?.gridFull ?: false, writer?.keyframeCount ?: 0)
+                val hDist = horizontalDistance(translation, startPosition)
+                val vDist = kotlin.math.abs(translation[1] - startPosition[1])
+                val inDoorway = hDist <= LOOP_CLOSURE_RADIUS_M && vDist <= LOOP_CLOSURE_VERTICAL_TOLERANCE_M
+                val closed = if (isObjectCentricMode || isAddingCoverage || trackingLosses > 0) true else (isLoopClosedLatched || inDoorway)
+                val minFrames = if (isAddingCoverage) 1 else MIN_KEYFRAMES_FOR_EXPORT
+                val issues = validationIssues(worker?.stats?.gridFull ?: false, writer?.keyframeCount ?: 0, minFrames)
                 if (closed && issues.isEmpty()) finishSession()
             }
             Pending.NEXT_ROOM -> {
@@ -742,12 +810,54 @@ class CaptureActivity : AppCompatActivity() {
             }
             Pending.SET_POSITION -> {
                 runOnUiThread { alignmentOverlay.setVisible(false) }
-                val activePose = currentPose ?: lastKnownPose ?: Pose.makeTranslation(0f, 0f, 0f)
+                val ref = lastAlignmentReference
+                val refMat = ref?.transformMatrix
+                val curPose = currentPose ?: lastKnownPose
+                val activePose = if (refMat != null) {
+                    val tx = refMat[3]
+                    val ty = refMat[7]
+                    val tz = refMat[11]
+                    val rotMat = floatArrayOf(
+                        refMat[0], refMat[1], refMat[2],
+                        refMat[4], refMat[5], refMat[6],
+                        refMat[8], refMat[9], refMat[10]
+                    )
+                    val quat = ChunkRealignmentEngine.rotationMatrixToQuaternion(rotMat)
+                    Pose(floatArrayOf(tx, ty, tz), quat)
+                } else {
+                    curPose ?: Pose.makeTranslation(0f, 0f, 0f)
+                }
                 beginSession(activePose)
                 miniMapView.post {
                     miniMapView.addDoorway(startPosition[0], startPosition[2])
                 }
-                state = State.TRANSITION
+                if (ref != null && refMat != null) {
+                    val curMat = if (curPose != null) {
+                        val cTrans = FloatArray(3)
+                        val cQuat = FloatArray(4)
+                        curPose.getTranslation(cTrans, 0)
+                        curPose.getRotationQuaternion(cQuat, 0)
+                        DatasetFormat.cameraToWorld(cTrans[0], cTrans[1], cTrans[2], cQuat[0], cQuat[1], cQuat[2], cQuat[3])
+                    } else null
+
+                    val relMat = if (curMat != null) {
+                        ChunkRealignmentEngine.multiply4x4(refMat, ChunkRealignmentEngine.invertRigidTransform(curMat))
+                    } else null
+
+                    writer?.recordAlignment(
+                        DatasetWriter.AlignmentInfo(
+                            referenceSession = ref.sessionName,
+                            referenceScanFolder = ref.scanFolder,
+                            referenceFramePath = ref.filePath,
+                            referenceFrameIndex = ref.frameIndex,
+                            referenceTransformMatrix = refMat,
+                            currentPoseMatrix = curMat,
+                            relativeTransform = relMat,
+                        )
+                    )
+                }
+                lastAlignmentReference = null
+                beginPreflight()
             }
             Pending.ADD_CONNECTED_ROOM -> {
                 val session = lastFinishedSessionName ?: writer?.sessionName
@@ -849,6 +959,7 @@ class CaptureActivity : AppCompatActivity() {
         framesSeen = 0
         droppedDark = 0; droppedBlown = 0; droppedTransition = 0; droppedMotion = 0
         trackingLosses = 0
+        currentChunkId = 0
         gatePassedCounter = 0L
 
         needsRelocalizationCheck = false
@@ -916,7 +1027,9 @@ class CaptureActivity : AppCompatActivity() {
         currentRoomName = upcomingRoomName
         roomLabel = currentRoomName
         roomLabelsByIndex[roomIndex] = currentRoomName
-        upcomingRoomName = "Room ${roomIndex + 2}"
+        val nextNum = propertyStore.nextDefaultRoomNumber(propertyId)
+        val roomSuffix = maxOf(nextNum, roomIndex + 2)
+        upcomingRoomName = "Room $roomSuffix"
         activePose.getTranslation(startPosition, 0)
         activePose.getTranslation(lastPathPos, 0)
         floorY = activePose.ty() - PHONE_HEIGHT_M
@@ -989,7 +1102,11 @@ class CaptureActivity : AppCompatActivity() {
         autoWbLocked = false
         autoWbGains[0] = 1f; autoWbGains[1] = 1f; autoWbGains[2] = 1f
         renderer?.resumeAutoWhiteBalance()
-        runOnUiThread { wbSlider.progress = 50; wbTintSlider.progress = 50 }
+        runOnUiThread {
+            wbSlider.progress = 50
+            wbTintSlider.progress = 50
+            tipBannerOverlay.visibility = if (shouldShowTipBanner(roomIndex, tipBannerShownForAcquisition)) View.VISIBLE else View.GONE
+        }
         // Start from a high-brightness indoor baseline: ISO 800, 1/60s shutter (16.6ms) for bright, clear tracking
         currentIso = 800
         currentShutterNs = 16_666_666L
@@ -997,36 +1114,21 @@ class CaptureActivity : AppCompatActivity() {
     }
 
     /**
-     * Pre-flight professional calibration flow (README §6):
-     * Step 0: 5-second dynamic multi-angle lighting sweep (auto ISO/shutter metering + initial auto-WB estimate).
-     * Step 1: Professional White Balance fine-tuning with reticle & pre-centered auto gains.
-     * Step 2: Camera Angle / Horizon guide (5–20° tilt) -> tap Start 3D Capture to begin session.
+     * Pre-flight White Balance calibration:
+     * - Immediate entry to Color Balance (lighting calibration countdown removed).
+     * - Tapping start locks color and immediately launches scanning.
      */
     private fun advancePreflight(pose: Pose?) {
-        when (preflightStep) {
-            0 -> {
-                // Step 0 -> Step 1 (White Balance fine-tuning with reticle)
-                preflightStep = 1
-                // The sweep is over: freeze what the ISP's AWB settled on. Centre (= no trim) is
-                // that estimate, so the sliders only move if the operator disagrees with it.
-                wbBias = 0f
-                wbTintBias = 0f
-                runOnUiThread { wbSlider.progress = 50; wbTintSlider.progress = 50 }
-                freezeAutoWhiteBalance()
-            }
-            1 -> {
-                // Step 1 -> Step 2 (Camera Angle check)
-                preflightStep = 2
-            }
-            else -> {
-                // Step 2 -> Begin 3D capture session
-                val activePose = pose ?: lastKnownPose ?: Pose.makeTranslation(0f, 0f, 0f)
-                if (writer != null) {
-                    resumeScanningNewRoom(activePose)
-                } else {
-                    beginSession(activePose)
-                }
-            }
+        freezeAutoWhiteBalance()
+        runOnUiThread {
+            tipBannerOverlay.visibility = View.GONE
+        }
+        tipBannerShownForAcquisition = true
+        val activePose = pose ?: lastKnownPose ?: Pose.makeTranslation(0f, 0f, 0f)
+        if (writer != null) {
+            resumeScanningNewRoom(activePose)
+        } else {
+            beginSession(activePose)
         }
     }
 
@@ -1062,6 +1164,7 @@ class CaptureActivity : AppCompatActivity() {
         framesSeen = 0
         droppedDark = 0; droppedBlown = 0; droppedTransition = 0; droppedMotion = 0
         trackingLosses = 0
+        currentChunkId = 0
         gatePassedCounter = 0L
         finishedPath = null
         saveFailed = false
@@ -1092,6 +1195,7 @@ class CaptureActivity : AppCompatActivity() {
         lastFinishedSessionName = w.sessionName
         val savedRoomName = currentRoomName
         val savedPropertyId = propertyId
+        val savedRoomIndex = roomIndex
         val g = worker
         val r = renderer
         val stats = g?.stats
@@ -1117,55 +1221,80 @@ class CaptureActivity : AppCompatActivity() {
                 else -> "arcore_point_cloud"
             },
         )
-        pointCloudAccumulator.clipToTrajectory()
-        val plyBytes = java.io.ByteArrayOutputStream().use { out ->
-            pointCloudAccumulator.writeBinaryPly(out)
-            out.toByteArray()
-        }
-        w.finish(
-            r?.focalX ?: 0f, r?.focalY ?: 0f, r?.principalX ?: 0f, r?.principalY ?: 0f,
-            r?.imageWidth ?: 0, r?.imageHeight ?: 0, summary,
-            k1 = r?.pipeline?.lensDistortionK1, k2 = r?.pipeline?.lensDistortionK2,
-            pointCloudPly = plyBytes,
-        ) { path, success ->
-            if (success) {
-                if (!nextRoom) finishedPath = path
-                android.util.Log.i(TAG, "dataset written to $path")
-            } else {
-                android.util.Log.e(TAG, "dataset save failed for ${w.sessionName}")
-                if (!nextRoom) saveFailed = true
+        val accumulatorSnapshot = pointCloudAccumulator.snapshot()
+        val writerToFinish = w
+        val focalX = r?.focalX ?: 0f
+        val focalY = r?.focalY ?: 0f
+        val principalX = r?.principalX ?: 0f
+        val principalY = r?.principalY ?: 0f
+        val imageW = r?.imageWidth ?: 0
+        val imageH = r?.imageHeight ?: 0
+        val k1 = r?.pipeline?.lensDistortionK1
+        val k2 = r?.pipeline?.lensDistortionK2
+
+        Thread {
+            accumulatorSnapshot.clipToTrajectory()
+            val plyBytes = java.io.ByteArrayOutputStream().use { out ->
+                accumulatorSnapshot.writeBinaryPly(out)
+                out.toByteArray()
             }
-            // Keep each asynchronously saved session bound to the room name/property captured here.
-            var linkFailed = false
-            if (success && savedPropertyId != null) {
-                try {
-                    propertyStore.recordRoomScan(
-                        propertyId = savedPropertyId,
-                        label = savedRoomName,
-                        sessionName = w.sessionName,
-                        coveragePercent = (stats?.coverage ?: 0f) * 100f,
-                    )
-                } catch (e: Exception) {
-                    linkFailed = true
-                    android.util.Log.e(TAG, "could not link ${w.sessionName} to property $savedPropertyId", e)
+            writerToFinish.finish(
+                focalX, focalY, principalX, principalY,
+                imageW, imageH, summary,
+                k1 = k1, k2 = k2,
+                pointCloudPly = plyBytes,
+            ) { path, success ->
+                if (success) {
+                    if (!nextRoom) finishedPath = path
+                    android.util.Log.i(TAG, "dataset written to $path")
+                } else {
+                    android.util.Log.e(TAG, "dataset save failed for ${writerToFinish.sessionName}")
+                    if (!nextRoom) saveFailed = true
+                }
+                // Keep each asynchronously saved session bound to the room name/property captured here.
+                var linkFailed = false
+                if (success && savedPropertyId != null) {
+                    try {
+                        propertyStore.recordRoomScan(
+                            propertyId = savedPropertyId,
+                            label = savedRoomName,
+                            sessionName = writerToFinish.sessionName,
+                            coveragePercent = (stats?.coverage ?: 0f) * 100f,
+                            scanFolder = "scan_$savedRoomIndex",
+                        )
+                    } catch (e: Exception) {
+                        linkFailed = true
+                        android.util.Log.e(TAG, "could not link ${writerToFinish.sessionName} to property $savedPropertyId", e)
+                    }
+                }
+                if (!nextRoom) roomLinkFailed = linkFailed
+                writerToFinish.shutdown()
+                runOnUiThread {
+                    if (nextRoom && (!success || linkFailed)) {
+                        val message = if (success) "Room saved, but could not be linked to the property." else
+                            "This room could not be saved. Continue with the next room or retry."
+                        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                    } else if (!nextRoom) {
+                        updateUi(null)
+                    }
                 }
             }
-            if (!nextRoom) roomLinkFailed = linkFailed
-            w.shutdown()
-            runOnUiThread {
-                if (nextRoom && (!success || linkFailed)) {
-                    val message = if (success) "Room saved, but could not be linked to the property." else
-                        "This room could not be saved. Continue with the next room or retry."
-                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-                } else if (!nextRoom) {
-                    updateUi(null)
-                }
-            }
-        }
+        }.start()
         writer = null
         state = if (nextRoom) State.TRANSITION else State.DONE
+        if (!nextRoom) {
+            tipBannerShownForAcquisition = false
+        }
         renderer?.guidanceTarget = null
         renderer?.occlusionTarget = null
+        if (nextRoom) {
+            val nextNum = propertyStore.nextDefaultRoomNumber(propertyId)
+            val roomSuffix = maxOf(nextNum, roomIndex + 2)
+            upcomingRoomName = "Room $roomSuffix"
+            runOnUiThread {
+                promptRenameRoom()
+            }
+        }
     }
 
     // ---- per-frame (render thread) ----
@@ -1179,7 +1308,9 @@ class CaptureActivity : AppCompatActivity() {
     }
 
     private fun onFrame(sample: ArScanRenderer.Sample?) {
-        frameCounter++
+        val frameImage = sample?.image
+        try {
+            frameCounter++
         val scanning = state == State.SCANNING && !interrupted
         // ISO metering (README §4) runs from the moment the camera opens (IDLE, before the
         // operator has tapped anything) through all of pre-flight, so it has the most time to
@@ -1200,33 +1331,41 @@ class CaptureActivity : AppCompatActivity() {
 
         if (sample == null) {
             consecutiveLostFrames++
-            if (wasTracking && state == State.SCANNING && consecutiveLostFrames >= 5) {
+            if (wasTracking && state == State.SCANNING && consecutiveLostFrames >= 15) {
                 if (!isTrackingLost) {
                     trackingLosses++
                     isTrackingLost = true
                     trackingLostCamPos[0] = translation[0]
                     trackingLostCamPos[1] = translation[1]
                     trackingLostCamPos[2] = translation[2]
-                    needsRelocalizationCheck = true
+                    writer?.recordTrackingLoss(System.nanoTime(), trackingLostCamPos)
                 }
+                wasTracking = false
             }
-            wasTracking = false
             prevForward = null
             prevPosition = null
             postUi(null)
             return
         }
+
+        val wasTrackingBefore = wasTracking
+        val recoveredFromLoss = isTrackingLost || !wasTrackingBefore
         consecutiveLostFrames = 0
         val pose = sample.pose
         pose.getTranslation(translation, 0)
-        if (!wasTracking && state == State.SCANNING) {
+
+        if (recoveredFromLoss && state == State.SCANNING) {
             isTrackingLost = false
+            currentChunkId++
+            writer?.recordTrackingRecovery(System.nanoTime(), translation)
             needsRelocalizationCheck = true
             lastRelocalizationNanos = System.nanoTime()
             lastPathPos[0] = translation[0]
             lastPathPos[1] = translation[1]
             lastPathPos[2] = translation[2]
+            pointCloudAccumulator.reanchorTrajectory(translation[0], translation[1], translation[2])
         }
+
         if (needsRelocalizationCheck && lastRelocalizationNanos > 0L &&
             System.nanoTime() - lastRelocalizationNanos >= RELOCALIZATION_CHECK_NANOS
         ) {
@@ -1241,22 +1380,25 @@ class CaptureActivity : AppCompatActivity() {
 
         // Feed sparse feature points to parallax tracker continuously (live viewport feedback & triangulation)
         if (sample.points != null && sample.pointIds != null && sample.numPoints > 0) {
-            // Note: ARCore's internal SLAM maintains the world coordinate frame across tracking pauses.
-            // Verified landmarks must NOT be mutated with unconstrained 3-point RANSAC transforms, as false-positive
-            // triangle matches in furnished rooms scramble the map and cause existing points to jump/tilt.
-
             val dxP = translation[0] - lastPathPos[0]
             val dyP = translation[1] - lastPathPos[1]
             val dzP = translation[2] - lastPathPos[2]
             val stepM = sqrt(dxP * dxP + dyP * dyP + dzP * dzP)
-            val plausiblePose = needsRelocalizationCheck || stepM <= MAX_ROOM_POSE_STEP_M
-            if (needsRelocalizationCheck) {
+
+            val isPoseJump = stepM > MAX_ROOM_POSE_STEP_M
+            val plausiblePose = !isPoseJump
+
+            if (isPoseJump || needsRelocalizationCheck) {
+                // If ARCore shifted coordinate frame or relocalized, re-anchor to new position
+                // so subsequent frames measure from here, preventing permanent latch-up.
                 lastPathPos[0] = translation[0]
                 lastPathPos[1] = translation[1]
                 lastPathPos[2] = translation[2]
                 pointCloudAccumulator.reanchorTrajectory(translation[0], translation[1], translation[2])
-            } else if (stepM in 0.01f..MAX_ROOM_POSE_STEP_M) {
-                roomPathLengthM += stepM
+            } else {
+                if (stepM >= 0.01f) {
+                    roomPathLengthM += stepM
+                }
                 lastPathPos[0] = translation[0]
                 lastPathPos[1] = translation[1]
                 lastPathPos[2] = translation[2]
@@ -1268,7 +1410,7 @@ class CaptureActivity : AppCompatActivity() {
                 isObjectCentricMode = true
             }
 
-            val isFastMotion = tooFastForCapture()
+            val isFastMotion = tooFastForTracking()
             val allowNewLandmarks = !isFastMotion && consecutiveLostFrames == 0 && state == State.SCANNING &&
                 !needsRelocalizationCheck && plausiblePose
             val updateStartNs = System.nanoTime()
@@ -1282,7 +1424,33 @@ class CaptureActivity : AppCompatActivity() {
 
             if (state == State.SCANNING) {
                 if (plausiblePose && !needsRelocalizationCheck) {
-                    pointCloudAccumulator.addPointsFromBuffer(sample.points, sample.numPoints)
+                    if (sample.points != null && sample.numPoints > 0) {
+                        val sampledColors = if (frameImage != null) {
+                            if (pointColorsScratch.size < sample.numPoints * 3) {
+                                pointColorsScratch = ByteArray(sample.numPoints * 3 * 2)
+                            }
+                            samplePointRgbColors(
+                                sample.points,
+                                sample.numPoints,
+                                sample.pose,
+                                frameImage,
+                                renderer?.focalX ?: 0f,
+                                renderer?.focalY ?: 0f,
+                                renderer?.principalX ?: 0f,
+                                renderer?.principalY ?: 0f,
+                                pointColorsScratch
+                            )
+                            pointColorsScratch
+                        } else {
+                            null
+                        }
+                        pointCloudAccumulator.addPointsFromBuffer(
+                            sample.points,
+                            sample.numPoints,
+                            colors = sampledColors,
+                            chunkId = currentChunkId
+                        )
+                    }
                     pointCloudAccumulator.addTrajectoryPoint(translation[0], translation[1], translation[2])
 
                     if (translation[0] < camMinX) camMinX = translation[0]
@@ -1322,7 +1490,7 @@ class CaptureActivity : AppCompatActivity() {
                     // - Very good quality: ~500 points / m² (3.33x base target)
                     // - Excellent quality: 750 points / m² (5x base target)
                     val computedTarget = if (dims.floorAreaSqm > 0.5f) {
-                        kotlin.math.round(dims.floorAreaSqm * 150f).toInt().coerceIn(FeatureParallaxTracker.MIN_ROOM_LANDMARKS, 30000)
+                        kotlin.math.round(dims.floorAreaSqm * 150f).toInt().coerceIn(FeatureParallaxTracker.MIN_ROOM_LANDMARKS, FeatureParallaxTracker.MAX_LANDMARKS)
                     } else {
                         FeatureParallaxTracker.MIN_ROOM_LANDMARKS
                     }
@@ -1373,6 +1541,11 @@ class CaptureActivity : AppCompatActivity() {
                     PhotometricGate.Verdict.BLOWN -> droppedBlown++
                     PhotometricGate.Verdict.TRANSITION -> droppedTransition++
                     else -> Unit
+                }
+                val nowNs = sample.timestampNs
+                if (nowNs - lastExposureAdjustmentNanos >= EXPOSURE_ADJUSTMENT_INTERVAL_NS) {
+                    lastExposureAdjustmentNanos = nowNs
+                    adjustExposureFromLuma(mean)
                 }
                 // Once scan has started, never drop frames for dark areas (user already verified lights)
                 if (verdict == PhotometricGate.Verdict.OK || verdict == PhotometricGate.Verdict.DARK) {
@@ -1425,7 +1598,16 @@ class CaptureActivity : AppCompatActivity() {
         }
 
         postUi(sample)
+    } finally {
+        if (frameImage != null) {
+            try {
+                frameImage.close()
+            } catch (_: Exception) {
+                // Idempotent close
+            }
+        }
     }
+}
 
     /** Rebuilding the whole HUD 30 times a second is UI-thread work nobody can read that fast;
      * 6 Hz costs a banner up to 160 ms of latency and buys back the posts. Button taps get a
@@ -1470,6 +1652,87 @@ class CaptureActivity : AppCompatActivity() {
         prevPositionNanos = now
     }
 
+    private fun samplePointRgbColors(
+        samplePoints: FloatArray,
+        numPoints: Int,
+        pose: Pose,
+        image: android.media.Image?,
+        focalX: Float,
+        focalY: Float,
+        principalX: Float,
+        principalY: Float,
+        outColors: ByteArray
+    ) {
+        if (image == null || focalX <= 0f || focalY <= 0f) {
+            outColors.fill(180.toByte(), 0, numPoints * 3)
+            return
+        }
+
+        try {
+            val yPlane = image.planes[0]
+            val uPlane = image.planes[1]
+            val vPlane = image.planes[2]
+            val yBuf = yPlane.buffer
+            val uBuf = uPlane.buffer
+            val vBuf = vPlane.buffer
+            val yRowStride = yPlane.rowStride
+            val yPixStride = yPlane.pixelStride
+            val uvRowStride = uPlane.rowStride
+            val uvPixStride = uPlane.pixelStride
+            val imgW = image.width
+            val imgH = image.height
+
+            val invPose = pose.inverse()
+            val ptIn = FloatArray(3)
+            val ptCam = FloatArray(3)
+
+            for (i in 0 until numPoints) {
+                val base = i * 4
+                val colBase = i * 3
+                ptIn[0] = samplePoints[base]
+                ptIn[1] = samplePoints[base + 1]
+                ptIn[2] = samplePoints[base + 2]
+                invPose.transformPoint(ptIn, 0, ptCam, 0)
+
+                // In ARCore camera coordinates: -Z is forward, X is right, Y is up
+                val camZ = -ptCam[2]
+                if (camZ <= 0.1f) {
+                    outColors[colBase] = 180.toByte()
+                    outColors[colBase + 1] = 180.toByte()
+                    outColors[colBase + 2] = 180.toByte()
+                    continue
+                }
+
+                val u = (principalX + focalX * (ptCam[0] / camZ)).toInt()
+                val v = (principalY - focalY * (ptCam[1] / camZ)).toInt()
+
+                if (u in 0 until imgW && v in 0 until imgH) {
+                    val yIdx = v * yRowStride + u * yPixStride
+                    val uvIdx = (v / 2) * uvRowStride + (u / 2) * uvPixStride
+                    if (yIdx < yBuf.limit() && uvIdx < uBuf.limit() && uvIdx < vBuf.limit()) {
+                        val yVal = yBuf.get(yIdx).toInt() and 0xFF
+                        val uVal = (uBuf.get(uvIdx).toInt() and 0xFF) - 128
+                        val vVal = (vBuf.get(uvIdx).toInt() and 0xFF) - 128
+
+                        val r = (yVal + 1.370705f * vVal).toInt().coerceIn(0, 255)
+                        val g = (yVal - 0.337633f * uVal - 0.698001f * vVal).toInt().coerceIn(0, 255)
+                        val b = (yVal + 1.732446f * uVal).toInt().coerceIn(0, 255)
+
+                        outColors[colBase] = r.toByte()
+                        outColors[colBase + 1] = g.toByte()
+                        outColors[colBase + 2] = b.toByte()
+                        continue
+                    }
+                }
+                outColors[colBase] = 180.toByte()
+                outColors[colBase + 1] = 180.toByte()
+                outColors[colBase + 2] = 180.toByte()
+            }
+        } catch (_: Exception) {
+            outColors.fill(180.toByte(), 0, numPoints * 3)
+        }
+    }
+
     /** README §6 step 2's live WB preview. U/V (Cb/Cr) planes of a YUV_420_888 image sit at 128
      * for a neutral grey subject regardless of white balance, so their means alone give the red/
      * blue imbalance to correct -- reuses `Luma.mean`'s generic strided-byte-average, it isn't
@@ -1479,12 +1742,12 @@ class CaptureActivity : AppCompatActivity() {
      * exposure is exactly what can keep it from ever getting there. */
     private fun onMeteringImage(image: android.media.Image) {
         if (state != State.IDLE && state != State.PREFLIGHT && state != State.ALIGNMENT) return
-        // Auto-meter exposure during IDLE, ALIGNMENT, and Step 0
-        if (state == State.IDLE || state == State.ALIGNMENT || (state == State.PREFLIGHT && preflightStep == 0)) {
+        // Auto-meter exposure during IDLE, ALIGNMENT, and PREFLIGHT
+        if (state == State.IDLE || state == State.ALIGNMENT || state == State.PREFLIGHT) {
             sampleExposurePreview(image)
         }
-        // Sample white balance in Step 0 (continuous auto estimate) and Step 1 (reticle sampling)
-        if (state == State.PREFLIGHT && (preflightStep == 0 || preflightStep == 1)) {
+        // Sample white balance in PREFLIGHT (reticle sampling)
+        if (state == State.PREFLIGHT) {
             sampleWhiteBalancePreview(image)
         }
     }
@@ -1583,6 +1846,10 @@ class CaptureActivity : AppCompatActivity() {
     private fun sampleExposurePreview(image: android.media.Image) {
         val y = image.planes[0]
         val meanLuma = Luma.mean(y.buffer, image.width, image.height, y.rowStride, y.pixelStride)
+        adjustExposureFromLuma(meanLuma)
+    }
+
+    private fun adjustExposureFromLuma(meanLuma: Float) {
         val exposure = meteredExposure(meanLuma, currentIso, currentShutterNs)
         if (exposure.iso != currentIso || exposure.shutterNs != currentShutterNs) {
             currentIso = exposure.iso
@@ -1596,6 +1863,12 @@ class CaptureActivity : AppCompatActivity() {
         instantSpeedMetresPerSec > MAX_INSTANT_KEYFRAME_SPEED_MS ||
         angularRateDegPerSec > MAX_KEYFRAME_RATE_DEG_S ||
         speedMetresPerSec > MAX_KEYFRAME_SPEED_MS
+
+    private fun tooFastForTracking(): Boolean =
+        instantAngularRateDegPerSec > MAX_INSTANT_TRACKING_RATE_DEG_S ||
+        instantSpeedMetresPerSec > MAX_INSTANT_TRACKING_SPEED_MS ||
+        angularRateDegPerSec > MAX_TRACKING_RATE_DEG_S ||
+        speedMetresPerSec > MAX_TRACKING_SPEED_MS
 
     /**
      * Keyframe selection (README §4/§5): fixed-ratio decimation of the stream, keeping 1 of
@@ -1615,6 +1888,8 @@ class CaptureActivity : AppCompatActivity() {
         val w = writer ?: return false
         val r = renderer
         val p = r?.pipeline
+        val exposureNs = p?.latestExposureTimeNs ?: currentShutterNs
+        val iso = p?.latestIsoSensitivity ?: currentIso
         return w.addKeyframe(
             image, timestampNs,
             DatasetFormat.cameraToWorld(
@@ -1628,6 +1903,9 @@ class CaptureActivity : AppCompatActivity() {
             p?.latestFocalLengthMm ?: 0f,
             compassHeadingDeg,
             numPoints = numPoints,
+            chunkId = currentChunkId,
+            exposureTimeNs = exposureNs,
+            isoSensitivity = iso,
         )
     }
 
@@ -1638,14 +1916,18 @@ class CaptureActivity : AppCompatActivity() {
         val stats = worker?.stats
         // CLAUDE.md's enforced entry-door loop closure: the only hard requirement to finish.
         // Coverage stays advisory (see the Pending.FINISH comment in applyPending).
-        val distanceToStart = distance(translation, startPosition)
-        if (distanceToStart <= LOOP_CLOSURE_RADIUS_M) {
+        val hDist = horizontalDistance(translation, startPosition)
+        val distanceToStart = hDist
+        val vDist = kotlin.math.abs(translation[1] - startPosition[1])
+        val inDoorway = hDist <= LOOP_CLOSURE_RADIUS_M && vDist <= LOOP_CLOSURE_VERTICAL_TOLERANCE_M
+        if (inDoorway) {
             isLoopClosedLatched = true
-        } else if (distanceToStart > LOOP_CLOSURE_UNLATCH_RADIUS_M) {
+        } else if (hDist > LOOP_CLOSURE_UNLATCH_RADIUS_M || vDist > 2.5f) {
             isLoopClosedLatched = false
         }
-        val loopClosed = if (isObjectCentricMode) true else (isLoopClosedLatched || distanceToStart <= LOOP_CLOSURE_RADIUS_M)
-        val issues = validationIssues(stats?.gridFull ?: false, writer?.keyframeCount ?: 0)
+        val loopClosed = if (isObjectCentricMode || isAddingCoverage || trackingLosses > 0) true else (isLoopClosedLatched || inDoorway)
+        val minFrames = if (isAddingCoverage) 1 else MIN_KEYFRAMES_FOR_EXPORT
+        val issues = validationIssues(stats?.gridFull ?: false, writer?.keyframeCount ?: 0, minFrames)
         val scanning = (state == State.SCANNING || state == State.TRANSITION) && !interrupted
         val tracking = sample != null
         val fatal = fatalTitle != null
@@ -1691,15 +1973,14 @@ class CaptureActivity : AppCompatActivity() {
         val showMiniMap = scanning
         miniMapView.setVisible(showMiniMap)
         if (showMiniMap) {
-            val qx = quaternion[0]; val qy = quaternion[1]; val qz = quaternion[2]; val qw = quaternion[3]
-            val fwdX = -2f * (qx * qz + qw * qy)
-            val fwdZ = -(1f - 2f * (qx * qx + qy * qy))
-            val arcoreBearingDeg = (Math.toDegrees(kotlin.math.atan2(fwdX.toDouble(), -fwdZ.toDouble())).toFloat() + 360f) % 360f
+            val arcoreBearingDeg = CompassUtils.computeArcoreBearingFromQuaternion(
+                quaternion[0], quaternion[1], quaternion[2], quaternion[3]
+            )
 
             if (!compassLocked) {
                 val compass = compassHeadingDeg
                 if (compass != null) {
-                    val offsetDeg = (compass - arcoreBearingDeg + 360f) % 360f
+                    val offsetDeg = CompassUtils.computeNorthOffsetDeg(compass, arcoreBearingDeg)
                     miniMapView.setNorthOffsetDeg(offsetDeg)
                     compassLocked = true
                 }
@@ -1765,9 +2046,9 @@ class CaptureActivity : AppCompatActivity() {
         warnBanner.setVisible(warning != null)
 
         // ---- pre-flight controls ----
-        val showReticle = !fatal && state == State.PREFLIGHT && preflightStep == 1
-        val showWbCard = !fatal && state == State.PREFLIGHT && preflightStep == 1
-        val showTiltCard = !fatal && state == State.PREFLIGHT && preflightStep == 2
+        val showReticle = !fatal && state == State.PREFLIGHT
+        val showWbCard = !fatal && state == State.PREFLIGHT
+        val showTiltCard = false
         reticle.setVisible(showReticle)
         wbCard.setVisible(showWbCard)
         tiltCard.setVisible(showTiltCard)
@@ -1808,9 +2089,14 @@ class CaptureActivity : AppCompatActivity() {
             }
             state == State.ALIGNMENT -> {
                 title = "Align with Previous Room"
-                body = "Point camera at doorway where previous room scan ended. Match ghost frame with surroundings, then tap 'Set position'."
-                label = "Set position"
-                enabled = true
+                val hasRef = lastAlignmentReference?.bitmap != null
+                body = if (hasRef) {
+                    "Point camera at doorway where previous room scan ended. Match ghost frame with surroundings, then tap 'Set position'."
+                } else {
+                    "Loading doorway reference frame from previous room…"
+                }
+                label = if (hasRef) "Set position" else "Loading…"
+                enabled = hasRef
                 if (!tracking) hint = trackingAdvice(r?.trackingState)
                 secondaryButton.setVisible(true)
                 secondaryButton.isEnabled = true
@@ -1824,39 +2110,11 @@ class CaptureActivity : AppCompatActivity() {
                 label = "Start scan"
                 if (!tracking) hint = trackingAdvice(r?.trackingState)
             }
-            state == State.PREFLIGHT && preflightStep == 0 -> {
-                val elapsedCalibS = (System.nanoTime() - calibrationStartNanos) / 1e9f
-                val remainingS = (5.0f - elapsedCalibS).coerceAtLeast(0f)
-                val isCalibDone = elapsedCalibS >= 5.0f
-                if (!isCalibDone) {
-                    title = "⚡ Calibrating Lighting ($currentRoomName · %.0fs)".format(remainingS)
-                    body = "Slowly pan the phone across $currentRoomName for 5 seconds. The optimal ISO and shutter speed are being calibrated to maximize brightness."
-                    label = "Calibrating (%.0fs)…".format(remainingS)
-                    enabled = false
-                } else if (roomLinkFailed) {
-                    title = "Scan saved; property link failed"
-                    body = "The scan is on this device, but it could not be added to the property. It remains available under Unassigned."
-                    label = "Start new scan"
-                    enabled = true
-                    secondaryButton.setVisible(false)
-                    secondaryButton.isEnabled = false
-                } else {
-                    title = "✓ Lighting Calibrated ($currentRoomName)"
-                    body = "Exposure optimized for clear visibility. Tap Next to review color balance."
-                    label = "Next: Color Balance"
-                    enabled = true
-                }
-            }
-            state == State.PREFLIGHT && preflightStep == 1 -> {
-                title = "$currentRoomName · Step 1 of 2 · Color Balance"
-                body = "Colour is balanced for this room's light and now held steady. Check it looks right — nudge the sliders if it doesn't — then tap Lock Color."
-                label = "Lock Color"
-                enabled = true
-            }
             state == State.PREFLIGHT -> {
-                title = "$currentRoomName · Step 2 of 2 · Camera Angle"
-                body = "Tilt the phone down until the dot sits in the green band (5–20°). Hold this angle to capture floors and room geometry."
-                label = "Start 3D Capture ($currentRoomName)"
+                title = if (roomIndex > 0) "$currentRoomName · Color Balance" else "Color Balance"
+                body = "Colour is balanced for this room's light and now held steady. Check it looks right — nudge the sliders if needed — then tap ${if (roomIndex > 0) "Start $currentRoomName" else "Start scan"}."
+                label = if (roomIndex > 0) "Start $currentRoomName" else "Start scan"
+                enabled = true
                 if (!tracking) {
                     hint = trackingAdvice(r?.trackingState)
                 }
@@ -1869,10 +2127,10 @@ class CaptureActivity : AppCompatActivity() {
             state == State.SCANNING -> {
                 val count = parallaxTracker.verifiedLandmarkCount
                 val target = parallaxTracker.targetLandmarkCount // 150 pts/m², min 500
-                val minReady = count >= target                   // Base: 150 pts/m² (min 500)
-                val goodReady = count >= (target * 2)            // Good: 300 pts/m² (2x target)
-                val veryGoodReady = count >= (target * 3.33f).toInt() // Very Good: ~500 pts/m²
-                val excellentReady = count >= (target * 5)       // Excellent: 750 pts/m² (5x target)
+                val minReady = if (isAddingCoverage) (writer?.keyframeCount ?: 0) > 0 else (count >= target)
+                val goodReady = if (isAddingCoverage) (writer?.keyframeCount ?: 0) >= 15 else (count >= (target * 2))
+                val veryGoodReady = if (isAddingCoverage) (writer?.keyframeCount ?: 0) >= 30 else (count >= (target * 3.33f).toInt())
+                val excellentReady = if (isAddingCoverage) (writer?.keyframeCount ?: 0) >= 50 else (count >= (target * 5))
 
                 // Physical tactile haptic pulses on milestone crossings:
                 if (count >= target && !hapticMilestoneTarget) {
@@ -1920,6 +2178,23 @@ class CaptureActivity : AppCompatActivity() {
                     // Exterior is strictly the final stage: Next room is disabled/hidden
                     secondaryButton.setVisible(false)
                     secondaryButton.isEnabled = false
+                } else if (isAddingCoverage) {
+                    val keyframes = writer?.keyframeCount ?: 0
+                    title = "📐 $currentRoomName: Extending Coverage"
+                    body = if (minReady) {
+                        "Capturing coverage frames (%,d keyframes, %,d pts). Tap Finish anytime to save extended coverage (no doorway return or point minimum required).".format(keyframes, count)
+                    } else {
+                        "Walk through unmapped areas of the room to add coverage frames."
+                    }
+                    label = "Finish & Save Coverage"
+                    enabled = minReady && issues.isEmpty()
+                    hint = when {
+                        !minReady -> "Walk through room to capture coverage frames"
+                        issues.isNotEmpty() -> issues.joinToString(" · ")
+                        else -> null
+                    }
+                    secondaryButton.setVisible(false)
+                    secondaryButton.isEnabled = false
                 } else {
                     when {
                         excellentReady && loopClosed -> {
@@ -1935,8 +2210,12 @@ class CaptureActivity : AppCompatActivity() {
                             body = "Solid coverage achieved (%,d landmarks)! Move to next room or keep orbiting for higher quality.".format(count)
                         }
                         minReady && loopClosed -> {
-                            title = "✓ $currentRoomName: Minimum Coverage Met"
-                            body = "Ready to proceed to next room or finish tour, or keep orbiting to reach %,d–%,d pts.".format(target * 2, target * 5)
+                            title = if (trackingLosses > 0) "⚠️ $currentRoomName: Ready to Finish Anywhere" else "✓ $currentRoomName: Minimum Coverage Met"
+                            body = if (trackingLosses > 0) {
+                                "Tracking was lost during scan. Doorway return waived — tap Finish tour anywhere to save room, or keep orbiting (%,d landmarks).".format(count)
+                            } else {
+                                "Ready to proceed to next room or finish tour, or keep orbiting to reach %,d–%,d pts.".format(target * 2, target * 5)
+                            }
                         }
                         excellentReady && !loopClosed -> {
                             title = "🎯 $currentRoomName: Excellent Coverage (%,d pts)".format(count)
@@ -1969,6 +2248,7 @@ class CaptureActivity : AppCompatActivity() {
                     hint = when {
                         !minReady -> "Capture at least %,d points in $currentRoomName · currently %,d/%,d".format(target, count, target)
                         !loopClosed -> "Return to starting doorway to seal loop · %.1f m away".format(distanceToStart)
+                        trackingLosses > 0 -> "Doorway return waived due to tracking loss"
                         issues.isNotEmpty() -> issues.joinToString(" · ")
                         else -> null
                     }
@@ -2105,6 +2385,9 @@ class CaptureActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        try {
+            relocThread.quitSafely()
+        } catch (_: Exception) {}
         renderer?.destroy()
         worker?.shutdown()
         writer?.shutdown()
@@ -2114,6 +2397,11 @@ class CaptureActivity : AppCompatActivity() {
         private const val TAG = "ArScan"
         const val EXTRA_ALIGN_TO_SESSION = "com.glomehometour.arscan.extra.ALIGN_TO_SESSION"
         const val EXTRA_ALIGN_TO_SCAN_FOLDER = "com.glomehometour.arscan.extra.ALIGN_TO_SCAN_FOLDER"
+        const val EXTRA_IS_ADDING_COVERAGE = "com.glomehometour.arscan.extra.IS_ADDING_COVERAGE"
+
+        /** Returns true only at the start of an acquisition cycle (first room) before the tip banner was shown. */
+        fun shouldShowTipBanner(roomIndex: Int, tipBannerShownForAcquisition: Boolean): Boolean =
+            roomIndex == 0 && !tipBannerShownForAcquisition
 
         /** camera2 refusing a change to a session it already closed -- see installCameraRaceGuard. */
         fun isClosedCaptureSessionRace(e: Throwable): Boolean =
@@ -2135,6 +2423,7 @@ class CaptureActivity : AppCompatActivity() {
          * knob. */
         const val LOOP_CLOSURE_RADIUS_M = 1.0f
         const val LOOP_CLOSURE_UNLATCH_RADIUS_M = 2.5f
+        const val LOOP_CLOSURE_VERTICAL_TOLERANCE_M = 1.8f
 
         /** CLAUDE.md's on-device pre-flight validation gate: below this many kept frames, the
          * dataset is too short to reconstruct anything useful from -- catches an accidental or
@@ -2166,6 +2455,12 @@ class CaptureActivity : AppCompatActivity() {
         const val MAX_INSTANT_KEYFRAME_SPEED_MS = 0.50f
         const val MAX_INSTANT_KEYFRAME_RATE_DEG_S = 36f
 
+        /** Feature tracking rejection limits: higher thresholds for live viewport point discovery */
+        const val MAX_TRACKING_RATE_DEG_S = 75f
+        const val MAX_TRACKING_SPEED_MS = 1.0f
+        const val MAX_INSTANT_TRACKING_RATE_DEG_S = 90f
+        const val MAX_INSTANT_TRACKING_SPEED_MS = 1.2f
+
         /** README §4/§5: keep 1 of every 6-10 gate-passed frames. 8 is the midpoint of that
          * range -- calibration knob, move within [6, 10] rather than outside it. */
         const val DECIMATION_STRIDE = 8L
@@ -2174,7 +2469,7 @@ class CaptureActivity : AppCompatActivity() {
         const val MIN_KINEMATIC_DT_S = 0.005f
         const val MAX_KINEMATIC_DT_S = 0.5f
         private const val MAX_ROOM_POSE_STEP_M = 0.5f
-        private const val RELOCALIZATION_CHECK_NANOS = 3_000_000_000L
+        private const val RELOCALIZATION_CHECK_NANOS = 800_000_000L
 
         private const val PHONE_HEIGHT_M = 1.35f
         private const val SMOOTH_ALPHA = 0.3f
@@ -2202,6 +2497,12 @@ class CaptureActivity : AppCompatActivity() {
             val dy = a[1] - b[1]
             val dz = a[2] - b[2]
             return sqrt(dx * dx + dy * dy + dz * dz)
+        }
+
+        fun horizontalDistance(a: FloatArray, b: FloatArray): Float {
+            val dx = a[0] - b[0]
+            val dz = a[2] - b[2]
+            return sqrt(dx * dx + dz * dz)
         }
 
         /** Angle between two orientations, degrees. |dot| because q and -q are the same
@@ -2308,6 +2609,9 @@ class CaptureActivity : AppCompatActivity() {
         /** Luma units of tolerance around `TARGET_LUMA` before metering moves at all. */
         private const val LUMA_DEADZONE = 8f
 
+        /** Minimum time between dynamic exposure adjustments during scanning (~6.6 Hz). */
+        const val EXPOSURE_ADJUSTMENT_INTERVAL_NS = 150_000_000L
+
         data class Exposure(val iso: Int, val shutterNs: Long)
 
         /** HUD-only: nearest whole-number denominator for a shutter time in ns, e.g. 1/125s. */
@@ -2320,12 +2624,12 @@ class CaptureActivity : AppCompatActivity() {
          * completeness/quality issues that block Finish outright, as opposed to
          * COMPLETION_FRACTION which only nudges. Both conditions here mean data that cannot be
          * reconstructed from, not merely "could be better". */
-        fun validationIssues(gridFull: Boolean, keyframeCount: Int): List<String> {
+        fun validationIssues(gridFull: Boolean, keyframeCount: Int, minKeyframes: Int = MIN_KEYFRAMES_FOR_EXPORT): List<String> {
             val issues = mutableListOf<String>()
             // Operator-facing copy: these are shown under the finish button as the reason it
             // isn't available, so they say what to do, not which data structure is unhappy.
             if (gridFull) issues += "The mapped area hit its limit — some of the home wasn't captured"
-            if (keyframeCount < MIN_KEYFRAMES_FOR_EXPORT) {
+            if (keyframeCount < minKeyframes) {
                 issues += "Only $keyframeCount frame(s) captured so far — keep walking"
             }
             return issues

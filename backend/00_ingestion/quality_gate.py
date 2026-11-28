@@ -132,6 +132,7 @@ class QualityGate:
         min_relative_sharpness_floor: float = 0.28, # relative sharpness floor on absolute detail
         max_consecutive_discard: int = 4,           # maximum consecutive dropped frames
         work_resolution: int = 960,                 # long edge used for scoring
+        protect_boundary_anchors: bool = False,     # preserve first and terminal frames as alignment anchors
     ):
         self.blur_threshold = blur_threshold
         self.relative_blur_threshold = relative_blur_threshold
@@ -144,6 +145,7 @@ class QualityGate:
         self.max_black_fraction = max_black_fraction
         self.min_texture = min_texture
         self.work_resolution = work_resolution
+        self.protect_boundary_anchors = protect_boundary_anchors
 
     # ------------------------------------------------------------------ scoring
 
@@ -280,7 +282,9 @@ class QualityGate:
             # Texture before blur: a blank wall has no detail to lose, so the blur
             # axes read it as motion blur. "Featureless" is the actionable reason.
             rejection_reason = None
-            if is_exposure_outlier:
+            if self.protect_boundary_anchors and len(keyframes) > 1 and idx in (0, len(keyframes) - 1):
+                pass
+            elif is_exposure_outlier:
                 rejection_reason = "exposure"
                 count_exposure += 1
             elif is_featureless:

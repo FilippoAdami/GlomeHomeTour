@@ -530,4 +530,287 @@ class FeatureParallaxTrackerTest {
         assertEquals(5, tracker.verifiedLandmarkCount)
         assertEquals(5, tracker.totalTrackedCount)
     }
+
+    @Test
+    fun `exportPointVertices past 8192 landmarks exports both green landmarks and orange candidates`() {
+        val tracker = FeatureParallaxTracker()
+        val totalLandmarks = 9000
+        val batchSize = 3000
+        var time = 1_000L
+        for (batch in 0 until (totalLandmarks / batchSize)) {
+            val batchPoints = FloatArray(batchSize * 4)
+            val batchIds = IntArray(batchSize)
+            val centerX = batch * 10.0f
+            for (i in 0 until batchSize) {
+                val globalIdx = batch * batchSize + i
+                val col = i % 60
+                val row = i / 60
+                batchPoints[i * 4] = centerX + (col - 30) * 0.04f
+                batchPoints[i * 4 + 1] = (row - 25) * 0.04f
+                batchPoints[i * 4 + 2] = 1.2f
+                batchPoints[i * 4 + 3] = 0.9f
+                batchIds[i] = globalIdx + 1
+            }
+            tracker.update(batchPoints, batchIds, batchSize, cameraX = centerX, cameraY = 0f, cameraZ = 0f, timestampNs = time)
+            time += 1_000L
+            tracker.update(batchPoints, batchIds, batchSize, cameraX = centerX + 1.2f, cameraY = 0f, cameraZ = 0f, timestampNs = time)
+            time += 1_000L
+        }
+        assertEquals(totalLandmarks, tracker.verifiedLandmarkCount)
+
+        // Add 5 fresh candidate points (ids 90001..90005)
+        val lastCamX = (totalLandmarks / batchSize - 1) * 10.0f + 1.2f
+        val candPts = floatArrayOf(
+            lastCamX, 0f, 1.5f, 0.9f,
+            lastCamX + 0.1f, 0f, 1.5f, 0.9f,
+            lastCamX + 0.2f, 0f, 1.5f, 0.9f,
+            lastCamX + 0.3f, 0f, 1.5f, 0.9f,
+            lastCamX + 0.4f, 0f, 1.5f, 0.9f
+        )
+        val candIds = intArrayOf(90001, 90002, 90003, 90004, 90005)
+        tracker.update(candPts, candIds, 5, cameraX = lastCamX, cameraY = 0f, cameraZ = 0f, timestampNs = time)
+
+        // Buffer sized for 60,000 vertices (ArScanRenderer.MAX_POINT_SPRITES)
+        val exportBuf = FloatArray(ArScanRenderer.MAX_POINT_SPRITES * 4)
+        val count = tracker.exportPointVertices(exportBuf, nowNs = time)
+
+        // All 9,000 landmarks + 5 candidates must be exported (total 9,005)
+        assertEquals(9005, count)
+
+        // Verify that candidates (verified = 0.0f, amber) are indeed present in the exported vertices
+        var amberFound = 0
+        var greenFound = 0
+        for (k in 0 until count) {
+            val verified = exportBuf[k * 4 + 3]
+            if (verified < 0.5f) {
+                amberFound++
+            } else {
+                greenFound++
+            }
+        }
+        assertEquals(5, amberFound)
+        assertEquals(9000, greenFound)
+    }
+
+    @Test
+    fun `visual voxel grid decimation uniformly downsamples green points when budget is exceeded without deleting from scan`() {
+        val tracker = FeatureParallaxTracker()
+        val n = 3000
+        val points = FloatArray(n * 4)
+        val ids = IntArray(n)
+        for (i in 0 until n) {
+            val col = i % 50
+            val row = i / 50
+            points[i * 4] = (col - 25) * 0.04f
+            points[i * 4 + 1] = (row - 30) * 0.04f
+            points[i * 4 + 2] = 2.0f
+            points[i * 4 + 3] = 0.9f
+            ids[i] = i + 1
+        }
+
+        tracker.update(points, ids, n, cameraX = 0f, cameraY = 0f, cameraZ = 0f, timestampNs = 1_000L)
+        tracker.update(points, ids, n, cameraX = 0.8f, cameraY = 0f, cameraZ = 0f, timestampNs = 2_000L)
+        assertEquals(n, tracker.verifiedLandmarkCount)
+
+        // Add 4 fresh candidates (ids 50001..50004)
+        val candPts = floatArrayOf(
+            0f, 0f, 1.5f, 0.9f,
+            0.1f, 0f, 1.5f, 0.9f,
+            0.2f, 0f, 1.5f, 0.9f,
+            0.3f, 0f, 1.5f, 0.9f
+        )
+        val candIds = intArrayOf(50001, 50002, 50003, 50004)
+        tracker.update(candPts, candIds, 4, cameraX = 0.8f, cameraY = 0f, cameraZ = 0f, timestampNs = 3_000L)
+
+        // Small buffer: capacity for only 400 vertices
+        val budgetVertices = 400
+        val smallBuf = FloatArray(budgetVertices * 4)
+        val count = tracker.exportPointVertices(smallBuf, nowNs = 3_000L)
+
+        // 1. Output must fit strictly within budget
+        assertTrue("Count ($count) must not exceed budget ($budgetVertices)", count <= budgetVertices)
+
+        // 2. Candidates (orange) must NOT be starved
+        var amberCount = 0
+        var greenCount = 0
+        for (k in 0 until count) {
+            val verified = smallBuf[k * 4 + 3]
+            if (verified < 0.5f) {
+                amberCount++
+            } else {
+                greenCount++
+            }
+        }
+        assertEquals(4, amberCount)
+        assertTrue("Expected downsampled green points, got $greenCount", greenCount in 50..budgetVertices - 4)
+
+        // 3. Landmarks are NOT deleted from the scan!
+        assertEquals("Points in scan must never be deleted by visualization decimation", 3000, tracker.verifiedLandmarkCount)
+
+        // 4. Voxel size dynamically increased to free up space
+        assertTrue(
+            "Voxel size should have dynamically expanded beyond initial size, was ${tracker.visualVoxelSizeM}",
+            tracker.visualVoxelSizeM > FeatureParallaxTracker.INITIAL_VISUAL_VOXEL_SIZE_M
+        )
+    }
+
+    @Test
+    fun `concurrent updates and reads do not throw ConcurrentModificationException`() {
+        val tracker = FeatureParallaxTracker()
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+
+        // Thread 1: Add landmarks via update
+        val writerThread = Thread {
+            var step = 0
+            while (running.get() && step < 50) {
+                try {
+                    val n = 10
+                    val pts = FloatArray(n * 4)
+                    val ids = IntArray(n)
+                    for (i in 0 until n) {
+                        pts[i * 4] = (step * 0.1f + i * 0.05f)
+                        pts[i * 4 + 1] = 0f
+                        pts[i * 4 + 2] = 2f
+                        pts[i * 4 + 3] = 0.9f
+                        ids[i] = step * 100 + i + 1
+                    }
+                    tracker.update(pts, ids, n, cameraX = 0f, cameraY = 0f, cameraZ = 0f, timestampNs = step * 2_000_000L)
+                    tracker.update(pts, ids, n, cameraX = 0.8f, cameraY = 0f, cameraZ = 0f, timestampNs = step * 2_000_000L + 1_000_000L)
+                    step++
+                    Thread.sleep(5)
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }
+        }
+
+        // Thread 2: Export vertices (GL thread)
+        val renderThread = Thread {
+            val buf = FloatArray(400)
+            while (running.get()) {
+                try {
+                    tracker.exportPointVertices(buf)
+                    Thread.sleep(1)
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }
+        }
+
+        // Thread 3: Compute dimensions & landmark reads (UI / Room transition thread)
+        val uiThread = Thread {
+            val ox = FloatArray(100)
+            val oy = FloatArray(100)
+            val oz = FloatArray(100)
+            while (running.get()) {
+                try {
+                    tracker.computeDimensions()
+                    tracker.getLandmarkData(ox, oy, oz)
+                    Thread.sleep(2)
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }
+        }
+
+        writerThread.start()
+        renderThread.start()
+        uiThread.start()
+
+        writerThread.join(3000)
+        running.set(false)
+        renderThread.join(1000)
+        uiThread.join(1000)
+
+        assertTrue("Expected 0 concurrent modification exceptions, but got: $errors", errors.isEmpty())
+        assertTrue(tracker.verifiedLandmarkCount > 0)
+    }
+
+    @Test
+    fun `landmark discovery resumes seamlessly after simulated tracking pause and recovery`() {
+        val tracker = FeatureParallaxTracker()
+
+        // 1. Initial observation at camera (0, 0, 0)
+        val pts1 = floatArrayOf(
+            0.0f, 0.0f, 2.0f, 0.9f,
+            0.5f, 0.0f, 2.0f, 0.9f
+        )
+        val ids = intArrayOf(101, 102)
+        tracker.update(pts1, ids, 2, cameraX = 0f, cameraY = 0f, cameraZ = 0f, timestampNs = 1_000_000L)
+        assertEquals(0, tracker.verifiedLandmarkCount)
+        assertEquals(2, tracker.activeCandidateCount)
+
+        // 2. Tracking pause / fast motion: allowNewLandmarks = false (e.g. 3 frames of tracking recovery)
+        tracker.update(pts1, ids, 2, cameraX = 0.1f, cameraY = 0f, cameraZ = 0f, timestampNs = 1_033_000L, allowNewLandmarks = false)
+        tracker.update(pts1, ids, 2, cameraX = 0.2f, cameraY = 0f, cameraZ = 0f, timestampNs = 1_066_000L, allowNewLandmarks = false)
+        assertEquals(0, tracker.verifiedLandmarkCount)
+        assertEquals(2, tracker.activeCandidateCount)
+
+        // 3. Tracking stabilized: allowNewLandmarks = true from a 0.4m baseline (plenty of parallax)
+        val pts2 = floatArrayOf(
+            0.0f, 0.0f, 2.0f, 0.9f,
+            0.5f, 0.0f, 2.0f, 0.9f
+        )
+        tracker.update(pts2, ids, 2, cameraX = 0.4f, cameraY = 0f, cameraZ = 0f, timestampNs = 1_100_000L, allowNewLandmarks = true)
+
+        // Both candidates must have successfully triangulated and promoted to verified landmarks
+        assertEquals(2, tracker.verifiedLandmarkCount)
+    }
+
+    @Test
+    fun `tracking past 1000 landmarks with multiple tracking loss interruptions preserves landmarks and continues exporting`() {
+        val tracker = FeatureParallaxTracker()
+        val side = 35 // 1225 points
+        val n = side * side
+        val points = FloatArray(n * 4)
+        val ids = IntArray(n)
+        for (row in 0 until side) {
+            for (col in 0 until side) {
+                val i = row * side + col
+                points[i * 4] = (col - side / 2) * 0.07f
+                points[i * 4 + 1] = (row - side / 2) * 0.07f
+                points[i * 4 + 2] = 2.5f
+                points[i * 4 + 3] = 0.9f
+                ids[i] = i + 1000
+            }
+        }
+
+        // Frame 1: Candidates registered
+        tracker.update(points, ids, n, cameraX = 0f, cameraY = 0f, cameraZ = 0f, timestampNs = 1_000_000L)
+        // Frame 2: Triangulate & promote with 1.2m baseline
+        tracker.update(points, ids, n, cameraX = 1.2f, cameraY = 0f, cameraZ = 0f, timestampNs = 2_000_000L)
+        assertEquals(n, tracker.verifiedLandmarkCount)
+
+        // Simulate 3 tracking loss / recovery interruptions in a row
+        for (loss in 1..3) {
+            val pauseTime = 2_000_000L + loss * 500_000_000L
+            // During tracking pause / recovery settling: allowNewLandmarks = false
+            tracker.update(FloatArray(0), IntArray(0), 0, cameraX = 1.2f, cameraY = 0f, cameraZ = 0f, timestampNs = pauseTime, allowNewLandmarks = false)
+            // After settling: allowNewLandmarks = true
+            tracker.update(points, ids, n, cameraX = 1.2f + loss * 0.05f, cameraY = 0f, cameraZ = 0f, timestampNs = pauseTime + 50_000_000L, allowNewLandmarks = true)
+        }
+
+        // All 1225 landmarks must remain intact!
+        assertEquals(n, tracker.verifiedLandmarkCount)
+
+        // Add 5 fresh candidates after the 3rd tracking interruption
+        val freshPts = floatArrayOf(
+            0.1f, 0.1f, 1.8f, 0.9f,
+            0.2f, 0.1f, 1.8f, 0.9f,
+            0.3f, 0.1f, 1.8f, 0.9f,
+            0.4f, 0.1f, 1.8f, 0.9f,
+            0.5f, 0.1f, 1.8f, 0.9f
+        )
+        val freshIds = intArrayOf(90001, 90002, 90003, 90004, 90005)
+        tracker.update(freshPts, freshIds, 5, cameraX = 1.35f, cameraY = 0f, cameraZ = 0f, timestampNs = 4_000_000_000L, allowNewLandmarks = true)
+
+        assertEquals(5, tracker.activeCandidateCount)
+
+        // Export to buffer
+        val exportBuf = FloatArray(FeatureParallaxTracker.MAX_LANDMARKS * 4)
+        val exported = tracker.exportPointVertices(exportBuf, nowNs = 4_000_000_000L)
+        assertTrue("Expected >= 1230 exported vertices (landmarks + candidates), got $exported", exported >= n + 5)
+    }
 }
+

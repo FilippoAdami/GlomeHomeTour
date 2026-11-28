@@ -593,7 +593,7 @@ def _load_image_embeddings(path: Path, images: list[Path]) -> tuple[np.ndarray, 
         return cache["embeddings"], paths
 
 
-def main(argv: list[str] | None = None) -> list[tuple[int, int]]:
+def main(argv: list[str] | None = None, model: Any | None = None) -> list[tuple[int, int]]:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mesh-frames-dir", type=Path, default=INPUT_DIRS["mesh"])
     parser.add_argument("--gs-frames-dir", type=Path, default=INPUT_DIRS["gs"])
@@ -707,8 +707,7 @@ def main(argv: list[str] | None = None) -> list[tuple[int, int]]:
         for name, paths in image_paths.items()
     }
 
-    model = None
-    if word_embeddings is None or any(data is None for data in image_data.values()):
+    if model is None and (word_embeddings is None or any(data is None for data in image_data.values())):
         model = load_embedding_model()
     if word_embeddings is None:
         embedded, _ = compute_class_embeddings(CATEGORY_WORDS, model, use_templates=False)

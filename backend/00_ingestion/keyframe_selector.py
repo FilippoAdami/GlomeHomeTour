@@ -296,6 +296,7 @@ class DynamicKeyframeSelector:
             "redundant_motion": 0,
             "redundant_covisibility": 0,
             "unavoidable_gap": 0,
+            "terminal_anchor": 0,
         }
 
         def pose(i: int) -> tuple[np.ndarray, np.ndarray]:
@@ -342,6 +343,11 @@ class DynamicKeyframeSelector:
                 reasons["unavoidable_gap"] += 1
             accept(idx, "sufficient_motion")
             last = idx
+
+        if selected_indices and selected_indices[-1] != n_total - 1:
+            if n_total - 1 in discarded_indices:
+                discarded_indices.remove(n_total - 1)
+            accept(n_total - 1, "terminal_anchor")
 
         ratio = len(selected_indices) / max(1, n_total)
         return KeyframeSelectionResult(

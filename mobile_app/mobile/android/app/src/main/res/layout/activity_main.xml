@@ -544,4 +544,68 @@
             android:text="" />
     </LinearLayout>
 
+    <!-- Centered tip banner: shown once at beginning of acquisition session -->
+    <FrameLayout
+        android:id="@+id/tipBannerOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clickable="true"
+        android:focusable="true"
+        android:background="#88000000"
+        android:elevation="25dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:id="@+id/tipBannerCard"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:layout_marginHorizontal="28dp"
+            android:background="@drawable/card"
+            android:orientation="vertical"
+            android:paddingHorizontal="20dp"
+            android:paddingVertical="18dp">
+
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
+
+                <TextView
+                    android:id="@+id/tipBannerTag"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="start|center_vertical"
+                    android:textColor="@color/amber"
+                    android:textSize="11sp"
+                    android:letterSpacing="0.08"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="TIP" />
+
+                <TextView
+                    android:id="@+id/tipBannerCloseButton"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:layout_gravity="end|center_vertical"
+                    android:background="@drawable/pill"
+                    android:gravity="center"
+                    android:textColor="@color/text_primary"
+                    android:textSize="16sp"
+                    android:fontFamily="sans-serif-medium"
+                    android:contentDescription="Close tip banner"
+                    android:text="✕" />
+            </FrameLayout>
+
+            <TextView
+                android:id="@+id/tipBannerText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:textColor="@color/text_primary"
+                android:textSize="16sp"
+                android:lineSpacingExtra="3dp"
+                android:fontFamily="sans-serif-medium"
+                android:text="Tap the screen during acquisition to recalibrate light and focus" />
+        </LinearLayout>
+    </FrameLayout>
+
 </FrameLayout>

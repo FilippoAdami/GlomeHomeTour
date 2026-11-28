@@ -20,8 +20,17 @@ import java.util.concurrent.Executors
 object GlomeUploader {
 
     private const val TAG = "GlomeUploader"
-    private const val DEFAULT_SERVER_URL = "http://10.0.2.2:8000" // Default for Android emulator to host machine
+    private val DEFAULT_SERVER_URL: String
+        get() {
+            val isEmulator = android.os.Build.FINGERPRINT.startsWith("generic") ||
+                android.os.Build.MODEL.contains("google_sdk") ||
+                android.os.Build.MODEL.contains("Emulator") ||
+                android.os.Build.HARDWARE.contains("goldfish") ||
+                android.os.Build.HARDWARE.contains("ranchu")
+            return if (isEmulator) "http://10.0.2.2:8000" else "http://localhost:8000"
+        }
     private const val PREFS = "glome_server"
+
     private const val SERVER_URL_KEY = "base_url"
     private const val TOKEN_KEY = "auth_token"
     private val executor = Executors.newSingleThreadExecutor()

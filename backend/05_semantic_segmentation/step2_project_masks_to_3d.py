@@ -972,6 +972,19 @@ def project_masks_to_3d(
     print(f"STEP 2 MASK PROJECTION COMPLETED SUCCESSFULLY IN {t_total:.2f}s!")
     print(f"=================================================================")
 
+    # Explicitly release GPU memory and large intermediate structures
+    import gc
+    del acc_weights, acc_weights_cpu, dominant_class_idx, cleaned_labels
+    if 't_has_votes' in locals():
+        del t_has_votes
+    if 'scene' in locals():
+        del scene
+    if 't_mesh' in locals():
+        del t_mesh
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
     return summary_data
 
 

@@ -28,7 +28,7 @@
             android:screenOrientation="portrait" />
         <activity
             android:name=".PropertyDetailActivity"
-            android:exported="false"
+            android:exported="true"
             android:screenOrientation="portrait" />
         <activity android:name=".TourViewerActivity" android:exported="false" />
         <activity
@@ -45,6 +45,12 @@
             android:exported="true"
             android:screenOrientation="portrait"
             android:theme="@style/Theme.GlomeArScan" />
+        <activity
+            android:name=".AccountActivity"
+            android:exported="true"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.GlomeArScan" />
+
 
         <provider
             android:name="androidx.core.content.FileProvider"
