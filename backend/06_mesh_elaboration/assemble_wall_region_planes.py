@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import sys
 from pathlib import Path
@@ -11,7 +10,10 @@ from pathlib import Path
 import numpy as np
 import open3d as o3d
 import trimesh
+from plyfile import PlyData
 from planar_pattern_regularization import regularize_planar_patches
+from shapely.geometry import LineString
+from shapely.ops import polygonize, unary_union
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fit_wall_planes as wall_fit  # noqa: E402
@@ -30,6 +32,19 @@ CORNER_EXTENSION_MIN_HEIGHT_COVERAGE = 0.50
 CORNER_EXTENSION_CELL_LENGTH_M = 0.10
 CORNER_EXTENSION_CELL_HEIGHT_M = 0.50
 CORNER_EXTENSION_NORMAL_COS = float(np.cos(np.deg2rad(35.0)))
+RECOVERY_MAX_CORNER_EXTENSION_M = 0.50
+
+
+class WallLoopError(ValueError):
+    """The fitted panels cannot be assembled into a supported side shell."""
+
+
+class WallWeldError(ValueError):
+    """The assembled panel mesh failed the side shell topology audit."""
+
+    def __init__(self, message: str, *, nonmanifold_edges: int = 0):
+        super().__init__(message)
+        self.nonmanifold_edges = nonmanifold_edges
 
 
 def _triangle_areas(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
@@ -363,7 +378,6 @@ def _add_parallel_carves(planes: list[dict], owner: np.ndarray, vertices: np.nda
                     loser_cut = (overlap[0], overlap[1], *cut_y)
                     cuts[loser_id].append(loser_cut)
                     loser.setdefault("carve_rects", []).append(loser_cut)
-                    winner["local_support_panel"] = True
                     overlaps.append((loser_cut, winner, loser, cut_y.copy()))
             for loser_id in (i, j):
                 if not cuts[loser_id]:
@@ -376,18 +390,27 @@ def _add_parallel_carves(planes: list[dict], owner: np.ndarray, vertices: np.nda
                         pieces = [piece for part in pieces for piece in _subtract_rect(part, cut)]
                     remaining.extend(pieces)
                 loser["trim_regions"] = remaining
-            for overlap, _, _, local_y in overlaps:
+            for overlap, overlap_winner, overlap_loser, local_y in overlaps:
+                if not overlap_loser["trim_regions"]:
+                    continue
+                overlap_winner["local_support_panel"] = True
+                carved_ids = overlap_winner.setdefault("local_support_carved_plane_ids", [])
+                loser_plane_id = int(overlap_loser["id"])
+                if loser_plane_id not in carved_ids:
+                    carved_ids.append(loser_plane_id)
                 if abs(first["offset_m"] - second["offset_m"]) > 1e-6:
                     for edge in (overlap[0], overlap[1]):
-                        connectors.append(_make_connector(
+                        connector = _make_connector(
                             first, second, edge, local_y, axes
-                        ))
+                        )
+                        connector["connected_plane_ids"] = [int(overlap_winner["id"]), loser_plane_id]
+                        connectors.append(connector)
                     color = list(map(int, (np.asarray(first["color_rgb"])
                                            + np.asarray(second["color_rgb"])) // 2))
                     for edge_index, y in enumerate(local_y):
                         if vertical_bounds[0] + 1e-6 < y < vertical_bounds[1] - 1e-6:
                             transitions.append({
-                                "plane_ids": [int(winner["id"]), int(loser["id"])],
+                                "plane_ids": [int(overlap_winner["id"]), loser_plane_id],
                                 "family": int(first["family"]),
                                 "offsets_m": [float(first["offset_m"]), float(second["offset_m"])],
                                 "span_m": [float(overlap[0]), float(overlap[1])],
@@ -400,6 +423,7 @@ def _add_parallel_carves(planes: list[dict], owner: np.ndarray, vertices: np.nda
 def _cross_section_cycles(
     planes: list[dict], vertical_bounds: tuple[float, float] | None = None,
     diagnostics_path: Path | None = None,
+    *, exterior_only: bool = False,
 ) -> tuple[list[dict], dict]:
     """Keep only panel intervals that belong to a closed loop at each height band."""
     events = sorted({float(y) for plane in planes for region in _plane_regions(plane)
@@ -463,8 +487,22 @@ def _cross_section_cycles(
                     seen.add(neighbor); stack.append(neighbor)
             if edge["b"] in seen:
                 cycle_edges.add(edge_id)
-                kept[edge["plane"]].append({"span_m": edge["span"], "bounds_y": [y0, y1]})
 
+        removed_partitions = 0
+        if exterior_only and cycle_edges:
+            lines = {i: LineString([edges[i]["a"], edges[i]["b"]]) for i in sorted(cycle_edges)}
+            cells = list(polygonize(list(lines.values())))
+            if any(cell.interiors for cell in cells):
+                raise WallLoopError("Nested wall loops cannot be treated as internal partitions")
+            footprint = unary_union(cells)
+            if footprint.geom_type != "Polygon" or footprint.interiors or not footprint.is_valid:
+                raise WallLoopError("Wall partitions do not have one simple exterior boundary")
+            exterior = {i for i, line in lines.items() if footprint.exterior.covers(line)}
+            removed_partitions = len(cycle_edges) - len(exterior)
+            cycle_edges = exterior
+        for edge_id in sorted(cycle_edges):
+            edge = edges[edge_id]
+            kept[edge["plane"]].append({"span_m": edge["span"], "bounds_y": [y0, y1]})
         # Every surviving connected component must contain a cycle; bridge edges were removed above.
         cyclic_nodes = {node for edge_id in cycle_edges
                         for node in (edges[edge_id]["a"], edges[edge_id]["b"])}
@@ -479,9 +517,14 @@ def _cross_section_cycles(
                     if edge_id in cycle_edges and neighbor in remaining:
                         remaining.remove(neighbor); stack.append(neighbor)
         cycle_rank = len(cycle_edges) - len(cyclic_nodes) + component_count
+        simple = component_count == 1 and all(
+            sum(edge_id in cycle_edges for _, edge_id in adjacency[node]) == 2
+            for node in cyclic_nodes
+        )
         band_reports.append({"y_bounds": [y0, y1], "cycle_edge_count": len(cycle_edges),
                              "closed_component_count": component_count if cycle_edges else 0,
-                             "cycle_rank": max(0, cycle_rank), "is_closed": bool(cycle_edges)})
+                             "cycle_rank": max(0, cycle_rank), "is_closed": bool(cycle_edges),
+                             "is_simple_loop": simple, "removed_partition_edges": removed_partitions})
         diagnostic_bands.append({
             "y_bounds_m": [float(y0), float(y1)],
             "sample_y_m": float(y),
@@ -516,7 +559,7 @@ def _cross_section_cycles(
         print(f"[wall enclosure] {reason}; height bands={len(band_reports)}, "
               f"segments={sum(len(band['segments']) for band in diagnostic_bands)}, "
               f"candidate edges={sum(len(band['candidate_edges']) for band in diagnostic_bands)}")
-        raise ValueError("Fitted planes do not contain a closed, supported horizontal loop")
+        raise WallLoopError(reason)
     active_bands = [i for i, band in enumerate(band_reports) if band["cycle_edge_count"]]
     participating = [i for i, regions in kept.items() if regions]
     if vertical_bounds is not None:
@@ -540,17 +583,30 @@ def _cross_section_cycles(
             _write_cycle_failure_diagnostic(
                 diagnostics_path, planes, vertical_bounds, diagnostic_bands, reason
             )
-            raise ValueError(
+            raise WallLoopError(
                 f"Wall planes do not form a closed loop at the fitted floor height {floor_y:.4f}; "
                 f"height bands: {bands}"
             )
         wall_run = max(supported_runs, key=lambda run: run[-1][1] - run[0][0])
         floor_y = max(floor_y, wall_run[0][0])
+        participating_ids = {
+            int(planes[pidx]["id"])
+            for pidx in participating
+            if not planes[pidx].get("inferred_connector")
+        }
         extended = []
         for pidx in participating:
             plane = planes[pidx]
+            if plane.get("local_connector"):
+                connected_ids = plane.get("connected_plane_ids")
+                if connected_ids is not None and not all(cid in participating_ids for cid in connected_ids):
+                    continue
+            keep_local = bool(plane.get("local_connector"))
+            if plane.get("local_support_panel"):
+                carved_ids = plane.get("local_support_carved_plane_ids")
+                keep_local = True if carved_ids is None else any(cid in participating_ids for cid in carved_ids)
             base_regions = plane.get("base_trim_regions", plane["trim_regions"])
-            if plane.get("local_support_panel") or plane.get("local_connector"):
+            if keep_local:
                 regions = [
                     {"span_m": list(region["span_m"]),
                      "bounds_y": [max(region["bounds_y"][0], floor_y),
@@ -569,11 +625,12 @@ def _cross_section_cycles(
             if not regions:
                 continue
             extended.append(plane)
-        final, final_topology = _cross_section_cycles(extended, diagnostics_path=diagnostics_path)
+        final, final_topology = _cross_section_cycles(
+            extended, diagnostics_path=diagnostics_path, exterior_only=exterior_only)
         open_bands = [band["y_bounds"] for band in final_topology["height_bands"]
                       if not band["is_closed"]]
         if open_bands:
-            raise ValueError(f"Extended wall enclosure has open height bands: {open_bands}")
+            raise WallLoopError(f"Extended wall enclosure has open height bands: {open_bands}")
         return final, {
             "supported_height_bands": band_reports,
             "closed_height_band_count": len(active_bands),
@@ -599,6 +656,94 @@ def _copy_planes_for_topology(planes: list[dict]) -> list[dict]:
         ]}
         for plane in planes
     ]
+
+
+def _recover_wall_loop(planes, bounds, support_loader):
+    """Retry with fitted planes before optional overlap carves and supported corner repairs."""
+    trial = _copy_planes_for_topology(planes)
+    extensions = []
+    try:
+        recovered, topology = _cross_section_cycles(_copy_planes_for_topology(trial), bounds)
+    except WallLoopError:
+        support = support_loader()
+        # Measure each proposed corner against the original spans. Repairs cannot chain.
+        for i, first in enumerate(planes):
+            for j, second in enumerate(planes[:i]):
+                if first["family"] == second["family"]:
+                    continue
+                y0 = max(bounds[0], first["bounds_y"][0], second["bounds_y"][0])
+                y1 = min(bounds[1], first["bounds_y"][1], second["bounds_y"][1])
+                if y1 - y0 < max(1.0, 0.5 * (bounds[1] - bounds[0])):
+                    continue
+                additions = []
+                for k, plane, coordinate in ((i, first, second["offset_m"]),
+                                              (j, second, first["offset_m"])):
+                    span = plane["trim_regions"][0]["span_m"]
+                    endpoint = min(max(coordinate, span[0]), span[1])
+                    distance = abs(endpoint - coordinate)
+                    if distance <= 1e-8:
+                        continue
+                    if distance > min(RECOVERY_MAX_CORNER_EXTENSION_M, 0.25 * (span[1] - span[0])):
+                        break
+                    # Check actual position evidence even for a short extension in this retry.
+                    supported, metrics = _mesh_supports_panel_extension(
+                        plane, (endpoint, coordinate), (y0, y1), support[plane["family"]]
+                    )
+                    other = second if k == i else first
+                    # A near miss of the existing snap can recover from partial observed wall support.
+                    near_legacy_limit = distance <= JUNCTION_DISTANCE_M + 3 * TOPOLOGY_TOLERANCE_M
+                    other_reaches_corner = (
+                        other["trim_regions"][0]["span_m"][0] <= plane["offset_m"]
+                        <= other["trim_regions"][0]["span_m"][1]
+                    )
+                    if (not supported and near_legacy_limit and other_reaches_corner
+                            and metrics["area_coverage"] >= 0.05
+                            and metrics["length_coverage"] >= 0.50
+                            and metrics["height_coverage"] >= 0.25):
+                        supported = True
+                        metrics["partial_support_near_snap_limit"] = True
+                    if not supported:
+                        break
+                    additions.append((k, coordinate, distance, metrics))
+                else:
+                    for k, coordinate, distance, metrics in additions:
+                        span = trial[k]["trim_regions"][0]["span_m"]
+                        span[:] = [min(span[0], coordinate), max(span[1], coordinate)]
+                        extensions.append({
+                            "plane_id": planes[k]["id"], "target_m": coordinate,
+                            "length_m": distance, "support_y_m": [y0, y1], **metrics,
+                        })
+        if not extensions:
+            raise WallLoopError("No corner extension fits the recovery limits and has observed wall support")
+        if sum(item.get("partial_support_near_snap_limit", False) for item in extensions) > 1:
+            raise WallLoopError("Wall recovery needs more than one partially observed corner")
+        recovered, topology = _cross_section_cycles(trial, bounds)
+    if not all(band["is_simple_loop"] for band in topology["final_topology"]["height_bands"]):
+        raise WallLoopError("Wall recovery did not produce one simple loop at every height")
+    topology["wall_loop_recovery"] = {"corner_extensions": extensions,
+                                      "used_uncarved_panels": True}
+    return recovered, topology
+
+
+def _observed_corner_support(regions_dir, vertices, triangles, areas, info):
+    manifest = json.loads((regions_dir / "wall_regions_manifest.json").read_text())
+    observed = []
+    for path in manifest["wall_meshes"]:
+        data = PlyData.read(path, known_list_len={"face": {"vertex_indices": 3}})["face"].data
+        if not len(data):
+            continue
+        use = np.ones(len(data), dtype=bool)
+        for flag in ("is_hole_fill", "semantic_category_id"):
+            if flag in data.dtype.names:
+                use &= data[flag] == 0
+        observed.append(use)
+    mask = np.concatenate(observed) if observed else np.empty(0, dtype=bool)
+    if len(mask) != len(triangles):
+        raise WallLoopError("Observed wall evidence does not align with fitted triangles")
+    corners = vertices[triangles[mask]]
+    normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    normals /= np.maximum(2 * areas[mask, None], 1e-12)
+    return _corner_mesh_support(info["centers"][mask], normals, areas[mask], info["axes"])
 
 
 def _extend_supported_plane_to_close_floor_slice(
@@ -822,12 +967,28 @@ def _build_planes(regions_dir: Path) -> tuple[list[dict], np.ndarray, np.ndarray
 
 
 def _weld_shell(plane_meshes: list[trimesh.Trimesh], floor_y: float,
-                ceiling_y: float) -> tuple[trimesh.Trimesh, dict]:
+                ceiling_y: float, diagnostics_path: Path | None = None) -> tuple[trimesh.Trimesh, dict]:
     shell = trimesh.util.concatenate(plane_meshes)
     face_colors = np.asarray(shell.visual.face_colors).copy()
     shell.merge_vertices(digits_vertex=5)
     shell.remove_unreferenced_vertices()
     edge_counts = np.bincount(shell.edges_unique_inverse, minlength=len(shell.edges_unique))
+    duplicate_count = 0
+    face_sources = None
+    if np.any(edge_counts > 2):
+        face_sources = np.repeat(np.arange(len(plane_meshes)), [len(mesh.faces) for mesh in plane_meshes])
+        faces = np.asarray(shell.faces)
+        # A cyclic rotation preserves winding. Oppositely wound faces need a geometry diagnosis.
+        columns = (np.argmin(faces, axis=1)[:, None] + np.arange(3)) % 3
+        _, keep = np.unique(np.take_along_axis(faces, columns, axis=1), axis=0, return_index=True)
+        duplicate_count = len(faces) - len(keep)
+        if duplicate_count:
+            keep.sort()
+            face_sources = face_sources[keep]
+            face_colors = face_colors[keep]
+            shell.update_faces(keep)
+            shell.remove_unreferenced_vertices()
+            edge_counts = np.bincount(shell.edges_unique_inverse, minlength=len(shell.edges_unique))
     boundary = shell.edges_unique[edge_counts == 1]
     nonmanifold_count = int(np.count_nonzero(edge_counts > 2))
     if len(boundary):
@@ -845,15 +1006,37 @@ def _weld_shell(plane_meshes: list[trimesh.Trimesh], floor_y: float,
         "floor_ceiling_boundary_edge_count": cap_count,
         "side_boundary_edge_count": side_count,
         "nonmanifold_edge_count": nonmanifold_count,
+        "removed_duplicate_face_count": duplicate_count,
         "welded_vertex_count": int(len(shell.vertices)),
     }
     if not report["is_closed_between_floor_and_ceiling"]:
         side_edges = boundary[~at_caps] if len(boundary) else np.empty((0, 2), dtype=np.int64)
         side_edge_vertices = np.round(shell.vertices[side_edges], 5).tolist()
-        raise ValueError(
+        nonmanifold_ids = np.flatnonzero(edge_counts > 2)
+        nonmanifold_vertices = np.round(shell.vertices[shell.edges_unique[nonmanifold_ids]], 5).tolist()
+        if diagnostics_path is not None:
+            try:
+                # Group face incidences once, including all faces on each rejected edge.
+                edge_order = np.argsort(shell.edges_unique_inverse, kind="stable")
+                offsets = np.r_[0, edge_counts.cumsum()]
+                diagnostics_path.write_text(json.dumps({
+                    **report, "side_edges_xyz_m": side_edge_vertices,
+                    "nonmanifold_edges": [
+                        {"vertices_xyz_m": points, "incident_patch_indices":
+                         face_sources[edge_order[offsets[index]:offsets[index + 1]] // 3].tolist()}
+                        for index, points in zip(nonmanifold_ids, nonmanifold_vertices)
+                    ],
+                }, indent=2) + "\n")
+                shell.export(diagnostics_path.with_suffix(".ply"))
+            except (OSError, ValueError) as error:
+                print(f"[wall enclosure] Could not save welded shell diagnostics: {error}",
+                      file=sys.stderr)
+        raise WallWeldError(
             f"Assembled shell has {side_count} open side edges and "
             f"{nonmanifold_count} non-manifold edges in [{floor_y:.5f}, {ceiling_y:.5f}]; "
-            f"sample vertices: {side_edge_vertices[:16]}"
+            f"open edge samples: {side_edge_vertices[:4]}; "
+            f"non-manifold edge samples: {nonmanifold_vertices[:4]}",
+            nonmanifold_edges=nonmanifold_count,
         )
 
     # PLY vertex colors interpolate across shared vertices; split color seams after topology validation.
@@ -880,6 +1063,8 @@ def _source_triangle_colors(region_manifest: dict) -> np.ndarray:
     for path in region_manifest.get("wall_meshes", []):
         mesh = o3d.io.read_triangle_mesh(str(path))
         vertices, faces = np.asarray(mesh.vertices), np.asarray(mesh.triangles)
+        if not len(vertices) or not len(faces):
+            continue
         vertex_colors = np.asarray(mesh.vertex_colors)
         if len(vertex_colors) != len(vertices):
             vertex_colors = np.full((len(vertices), 3), 0.7, dtype=np.float64)
@@ -890,7 +1075,23 @@ def _source_triangle_colors(region_manifest: dict) -> np.ndarray:
 def _assemble(
     regions_dir: Path, diagnostics_path: Path | None = None,
 ) -> tuple[Path, Path, dict]:
-    planes, owner, vertices, triangles, labels, areas, info = _build_planes(regions_dir)
+    loaded = _build_planes(regions_dir)
+    try:
+        return _assemble_loaded(regions_dir, loaded, diagnostics_path)
+    except WallWeldError as original:
+        if not original.nonmanifold_edges:
+            raise
+        try:
+            result = _assemble_loaded(regions_dir, loaded, diagnostics_path, exterior_only=True)
+        except ValueError as recovery_error:
+            raise WallWeldError(f"{original}. Exterior repair rejected: {recovery_error}") from recovery_error
+        print("[wall enclosure] removed internal partitions from wall shell")
+        return result
+
+
+def _assemble_loaded(regions_dir, loaded, diagnostics_path, *, exterior_only=False):
+    original_planes, owner, vertices, triangles, labels, areas, info = loaded
+    planes, info = _copy_planes_for_topology(original_planes), info.copy()
     axes, source_mesh = info["axes"], info["source_mesh"]
     connectors, transitions = _add_parallel_carves(
         planes, owner, vertices, triangles, areas, axes,
@@ -900,9 +1101,29 @@ def _assemble(
     inferred_floor_closures = _extend_supported_plane_to_close_floor_slice(
         planes, info["floor_y"]
     )
-    planes, topology = _cross_section_cycles(
-        planes, (info["floor_y"], info["ceiling_y"]), diagnostics_path
-    )
+    bounds = (info["floor_y"], info["ceiling_y"])
+    try:
+        planes, topology = _cross_section_cycles(
+            planes, bounds, diagnostics_path, exterior_only=exterior_only)
+    except WallLoopError as original:
+        if exterior_only:
+            raise
+        try:
+            planes, topology = _recover_wall_loop(
+                original_planes, bounds,
+                lambda: _observed_corner_support(regions_dir, vertices, triangles, areas, info),
+            )
+        except WallLoopError as recovery_error:
+            raise WallLoopError(f"{original}. Recovery rejected: {recovery_error}") from recovery_error
+        # The retry uses the original panel spans and has no carved transitions.
+        transitions, inferred_floor_closures = [], []
+    if exterior_only:
+        bands = topology["final_topology"]["height_bands"]
+        if not all(band["is_simple_loop"] for band in bands) or not any(
+            band["removed_partition_edges"] for band in [*bands, *topology["supported_height_bands"]]
+        ):
+            raise WallLoopError("No internal partition can be removed while preserving a simple exterior")
+        topology["removed_internal_partitions"] = True
     topology["inferred_floor_closure_planes"] = inferred_floor_closures
     info["floor_y"], info["ceiling_y"] = topology["extended_to_floor_ceiling"]
     transitions = [item for item in transitions
@@ -1010,8 +1231,11 @@ def _assemble(
     base = trimesh.load(source_mesh, force="mesh", process=False)
     combined = trimesh.util.concatenate([base, *plane_meshes, *transition_meshes])
     shell, shell_topology = _weld_shell(
-        [*plane_meshes, *transition_meshes], info["floor_y"], info["ceiling_y"]
+        [*plane_meshes, *transition_meshes], info["floor_y"], info["ceiling_y"],
+        regions_dir / "wall_weld_failure.json" if diagnostics_path is not None else None,
     )
+    if "wall_loop_recovery" in topology:
+        print(f"[wall enclosure] recovered supported side loop: {topology['wall_loop_recovery']}")
     output_ply = regions_dir / "wall_regions_assembled.ply"
     output_shell = regions_dir / "wall_regions_assembled_shell.ply"
     output_manifest = regions_dir / "wall_region_assembly_manifest.json"

@@ -34,7 +34,7 @@ import trimesh
 
 # Ensure backend paths are accessible
 CURRENT_DIR = Path(__file__).resolve().parent
-BACKEND_DIR = CURRENT_DIR.parents[1]
+BACKEND_DIR = CURRENT_DIR.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 if str(CURRENT_DIR) not in sys.path:
@@ -348,19 +348,21 @@ def fit_axis_aligned_door_segments(
             ps = d["segment_start"]
             pe = d["segment_end"]
             if d["orientation"] == "Vertical":
-                if ps[1] < sb["zfwd_min"]:
-                    clipping_notes.append(f"Clipped South start: {ps[1]:.3f}m -> {sb['zfwd_min']:.3f}m")
-                    ps[1] = round(sb["zfwd_min"], 4)
-                if pe[1] > sb["zfwd_max"]:
-                    clipping_notes.append(f"Clipped North end: {pe[1]:.3f}m -> {sb['zfwd_max']:.3f}m")
-                    pe[1] = round(sb["zfwd_max"], 4)
+                orig_ps1, orig_pe1 = ps[1], pe[1]
+                ps[1] = round(min(max(ps[1], sb["zfwd_min"]), sb["zfwd_max"]), 4)
+                pe[1] = round(min(max(pe[1], sb["zfwd_min"]), sb["zfwd_max"]), 4)
+                if ps[1] != orig_ps1:
+                    clipping_notes.append(f"Clipped South start: {orig_ps1:.3f}m -> {ps[1]:.3f}m")
+                if pe[1] != orig_pe1:
+                    clipping_notes.append(f"Clipped North end: {orig_pe1:.3f}m -> {pe[1]:.3f}m")
             else:
-                if ps[0] < sb["x_min"]:
-                    clipping_notes.append(f"Clipped West start: {ps[0]:.3f}m -> {sb['x_min']:.3f}m")
-                    ps[0] = round(sb["x_min"], 4)
-                if pe[0] > sb["x_max"]:
-                    clipping_notes.append(f"Clipped East end: {pe[0]:.3f}m -> {sb['x_max']:.3f}m")
-                    pe[0] = round(sb["x_max"], 4)
+                orig_ps0, orig_pe0 = ps[0], pe[0]
+                ps[0] = round(min(max(ps[0], sb["x_min"]), sb["x_max"]), 4)
+                pe[0] = round(min(max(pe[0], sb["x_min"]), sb["x_max"]), 4)
+                if ps[0] != orig_ps0:
+                    clipping_notes.append(f"Clipped West start: {orig_ps0:.3f}m -> {ps[0]:.3f}m")
+                if pe[0] != orig_pe0:
+                    clipping_notes.append(f"Clipped East end: {orig_pe0:.3f}m -> {pe[0]:.3f}m")
         d["perimeter_clipping"] = clipping_notes
 
     # 4. Enforce minimum 15 cm separation without shrinking a door below 60 cm.
@@ -592,7 +594,7 @@ def generate_aligned_door_panel_artifacts(
         vertices = np.asarray(mesh.vertices, dtype=np.float64)[np.unique(mesh.faces)]
         bmin, bmax = vertices.min(axis=0), vertices.max(axis=0)
         span = bmax - bmin
-        if np.any(span <= 0.0) or not np.isfinite(vertices).all():
+        if span[1] <= 0.0 or max(span[0], span[2]) <= 0.0 or not np.isfinite(vertices).all():
             raise ValueError(f"Invalid aligned door bounds: {mesh_path}")
         x_forward = vertices[:, 0]
         z_forward = -vertices[:, 2]
@@ -654,12 +656,14 @@ def generate_aligned_door_panel_artifacts(
         start, end = np.asarray(door["segment_start"], dtype=float), np.asarray(door["segment_end"], dtype=float)
         width = float(np.linalg.norm(end - start))
         if width <= 0.0:
-            raise ValueError(f"Regularized door segment has invalid length: {door['description']}")
+            logger.warning("Skipping door %s: regularized segment has zero length after clipping.", door["description"])
+            continue
         center_2d = np.asarray(door["center_2d"], dtype=float)
         bottom = float(door["vertices_global"][:, 1].min())
         height = float(door["vertices_global"][:, 1].max() - bottom)
         if height <= 0.0:
-            raise ValueError(f"Aligned door has invalid vertical span: {door['description']}")
+            logger.warning("Skipping door %s: aligned door has zero vertical span.", door["description"])
+            continue
         candidates.append({
             "orientation": door["orientation"], "plane_offset": float(door["wall_coord"]),
             "center_2d": center_2d.tolist(),
@@ -1443,7 +1447,7 @@ def render_scan0_and_vestibule_zoom(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Door outlier removal, decomposition, and axis-aligned segment fitting.")
-    parser.add_argument("--scene-dir", type=str, default="backend/current_scene")
+    parser.add_argument("--scene-dir", type=str, default=str(BACKEND_DIR / "current_scene"))
     args = parser.parse_args()
 
     scene_dir = Path(args.scene_dir).resolve()
@@ -1587,31 +1591,6 @@ def main() -> None:
     with open(report_p, "w") as f:
         json.dump(report, f, indent=2)
     print(f"Saved report to: {report_p}")
-
-    # 10. Copy artifacts to brain artifact directory (standard, _v2, _v3, _v4, and _v5 filenames)
-    brain_dir = Path("/home/monday/.gemini/antigravity/brain/463322cb-961f-4ef6-844a-d36dd919babd")
-    for fname in [
-        "aligned_doors_regularized_segments_topdown.png",
-        "aligned_doors_regularized_segments_topdown_v2.png",
-        "aligned_doors_regularized_segments_topdown_v3.png",
-        "aligned_doors_regularized_segments_topdown_v4.png",
-        "aligned_doors_regularized_segments_topdown_v5.png",
-        "aligned_doors_regularized_comparison.png",
-        "aligned_doors_regularized_comparison_v2.png",
-        "aligned_doors_regularized_comparison_v3.png",
-        "aligned_doors_regularized_comparison_v4.png",
-        "aligned_doors_regularized_comparison_v5.png",
-        "aligned_doors_regularized_scan0_zoom_v2.png",
-        "aligned_doors_regularized_scan0_zoom_v3.png",
-        "aligned_doors_regularized_scan0_zoom_v4.png",
-        "aligned_doors_regularized_scan0_zoom_v5.png",
-        "aligned_doors_regularization_report.json",
-    ]:
-        src = scene_dir / fname
-        if src.is_file():
-            dst = brain_dir / fname
-            shutil.copy2(src, dst)
-            print(f"Copied {fname} to artifacts dir.")
 
 
 if __name__ == "__main__":

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Plan, validate, and render a paired continuous Phase 08 cinematic tour."""
+"""Plan, validate, and render a paired Phase 08 cinematic tour."""
 from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
 import copy
+import gc
 import hashlib
 import heapq
 from importlib import metadata
@@ -29,11 +30,14 @@ import open3d as o3d
 from PIL import Image, ImageFont
 
 from cinematic_flythrough_plan import DoorSurfaceAttributor, build_plan
-from cinematic_flythrough_preflight import digest
+from cinematic_flythrough_preflight import (
+    PHOTO_MANIFEST, digest, pairing_data, photo_poses, photo_selection_paths, read_photo_manifest,
+    viewer_asset_paths, viewer_checkpoints,
+)
 from cinematic_minimap import AnimatedMinimap, compose_minimap
 from cinematic_rendering import GaussianRenderer, OpticalMeshRenderer
 from panorama_rendering import panel_faces
-from cinematic_trajectory import append_overhead
+from cinematic_trajectory import append_overhead, sample_trajectory
 from cinematic_drone_path import refine_panorama_framing, sample_drone_trajectory
 from cinematic_trajectory_validation import validate_trajectory
 from generate_floor_level_meshes import _read_mesh
@@ -74,7 +78,8 @@ def _run_timed_step(name: str, operation: Callable[[], T], timings: list[dict], 
     return result
 
 
-def validated_trajectory(plan, geometry, vertices, faces, floor_geometry_scenes, attributor, max_attempts=16):
+def validated_trajectory(plan, geometry, vertices, faces, floor_geometry_scenes, attributor, max_attempts=16,
+                         *, include_overhead=True):
     """Try bounded spatial-route combinations, validating each actual sampled flight."""
     options = [[{'pieces': edge['pieces'], 'route_quality_score': edge['route_quality_score']},
                 *edge.get('route_alternatives', [])] for edge in plan['edges']]
@@ -100,7 +105,8 @@ def validated_trajectory(plan, geometry, vertices, faces, floor_geometry_scenes,
             flight = sample_drone_trajectory(candidate, geometry, floor_geometry_scenes, interpolation=interpolation)
             elapsed[stage] += time.perf_counter() - tick
             stage, tick = 'overhead', time.perf_counter()
-            append_overhead(flight, vertices, faces, geometry)
+            if include_overhead:
+                append_overhead(flight, vertices, faces, geometry)
             elapsed[stage] += time.perf_counter() - tick
             stage, tick = 'validation', time.perf_counter()
             validation = validate_trajectory(flight, candidate, geometry, vertices, faces,
@@ -157,50 +163,121 @@ def validated_trajectory(plan, geometry, vertices, faces, floor_geometry_scenes,
     raise ValueError(f'No validated trajectory after {len(failures)} route attempts{limit}: {detail}')
 
 
-def pairing_data(scene, supplied):
-    alignment = scene / 'multi_room_alignment'
-    path = supplied or alignment / 'stats/multi_room_alignment_report.json'
-    if not path.is_file():
-        raise ValueError(f'No preserved Phase 07 pairing report: {path}')
-    data = json.loads(path.read_text())
-    if supplied:
-        if data.get('status') != 'reconstructed_from_current_inputs_not_original_report':
-            raise ValueError('Supplied reconstructed pairing provenance is missing')
-        for source, expected in data['input_sha256'].items():
-            if not Path(source).is_file() or digest(Path(source)) != expected:
-                raise ValueError(f'Reconstructed pairing source changed: {source}')
-        return path, data['pairs'], 'reconstructed from current inputs; original report unavailable'
-    metrics = data.get('alignment_metrics', {})
-    if metrics.get('trajectory_door_pairs_status') not in ('computed', 'reused'):
-        raise ValueError('Phase 07 did not retain trajectory-derived door identities')
-    current = json.loads((alignment / 'stats/aligned_scans_transforms.json').read_text())['scans']
-    if set(data.get('transforms', {})) != set(current) or any(
-        not np.allclose(data['transforms'][name], current[name]['transform_matrix'], atol=1e-8, rtol=0)
-        for name in current
-    ):
-        raise ValueError('Phase 07 pairing report does not match the saved alignment transforms')
-    return path, metrics['trajectory_door_pairs'], 'retained Phase 07 report'
+def validated_tour(plan, geometry, vertices, faces, floors, attributor):
+    """Keep the continuous flight when possible and validate every edited shot independently."""
+    arguments = geometry, vertices, faces, floors, attributor
+    continuous_failure = None
+    if not any('cut_reason' in edge for edge in plan['edges']):
+        try:
+            return validated_trajectory(plan, *arguments)
+        except ValueError as error:
+            continuous_failure = str(error)
+
+    breaks = [{'from_checkpoint': edge['from_checkpoint'], 'to_checkpoint': edge['to_checkpoint'],
+               'reason': edge['cut_reason']} for edge in plan['edges'] if 'cut_reason' in edge]
+    shots, omitted = [], []
+
+    def validate_section(first, stop):
+        section = {**plan, 'checkpoints': plan['checkpoints'][first:stop], 'edges': plan['edges'][first:stop - 1]}
+        failures = []
+        if section['edges']:
+            try:
+                candidate, flight, checks, _ = validated_trajectory(section, *arguments, max_attempts=4,
+                                                                     include_overhead=False)
+            except ValueError as error:
+                failures.append(str(error))
+            else:
+                shots.append((candidate, flight, checks, 'drone'))
+                return
+        try:
+            flight = sample_trajectory(section)
+            if len(flight['camera_to_world']) == 1:
+                flight['camera_to_world'] = np.repeat(flight['camera_to_world'], 2 * flight['fps'], axis=0)
+                flight['scans'] *= 2 * flight['fps']
+            checks = validate_trajectory(flight, section, *arguments)
+        except ValueError as error:
+            if stop - first == 1:
+                omitted.append({'checkpoint': section['checkpoints'][0]['number'], 'reason': str(error)})
+                return
+            middle = (first + stop) // 2
+            breaks.append({'from_checkpoint': plan['checkpoints'][middle - 1]['number'],
+                           'to_checkpoint': plan['checkpoints'][middle]['number'],
+                           'reason': '. '.join([*failures, str(error)])})
+            validate_section(first, middle)
+            validate_section(middle, stop)
+            return
+        section['edges'] = [{**edge, 'selected_route_alternative': 0} for edge in section['edges']]
+        shots.append((section, flight, checks, 'checkpoint_turns'))
+
+    first = 0
+    started = time.perf_counter()
+    for index, edge in enumerate(plan['edges'], 1):
+        if 'cut_reason' in edge:
+            validate_section(first, index)
+            first = index
+    validate_section(first, len(plan['checkpoints']))
+    if not shots:
+        raise ValueError(f'No cinematic checkpoints passed shot validation: {omitted}')
+
+    result = {**plan, 'checkpoints': [], 'edges': [], 'route_breaks': breaks}
+    flight = {'fps': shots[0][1]['fps'], 'scans': [], 'checkpoints': [], 'door_crossings': [],
+              'overhead': None, 'camera_mode': 'edited', 'cut_frames': []}
+    validation = {'floor': [], 'shots': [], 'omitted_checkpoints': omitted}
+    pose_sequences = []
+    for section, shot, checks, method in shots:
+        start = len(flight['scans'])
+        if start:
+            flight['cut_frames'].append(start)
+        pose_sequences.append(shot['camera_to_world'])
+        flight['scans'].extend(shot['scans'])
+        for key in ('checkpoints', 'door_crossings'):
+            for event in shot[key]:
+                rebased = {name: value + start if name == 'frame' or name.endswith('_frame') else value
+                           for name, value in event.items()}
+                if 'turn_floor_window' in event:
+                    rebased['turn_floor_window'] = [frame + start for frame in event['turn_floor_window']]
+                flight[key].append(rebased)
+        validation['floor'].extend(checks['floor'])
+        validation['shots'].append({'start_frame': start, 'end_frame': len(flight['scans']) - 1,
+                                    'method': method,
+                                    'checkpoints': [camera['number'] for camera in section['checkpoints']],
+                                    'validation': {key: value for key, value in checks.items() if key != 'floor'}})
+        result['checkpoints'].extend(section['checkpoints'])
+        result['edges'].extend(section['edges'])
+    flight['camera_to_world'] = np.concatenate(pose_sequences)
+    LOGGER.warning('Using %d validated cinematic shots with %d cuts and %d omitted checkpoints',
+                   len(shots), len(flight['cut_frames']), len(omitted))
+    return result, flight, validation, {
+        'continuous_route_failure': continuous_failure, 'seconds': {'validation': time.perf_counter() - started},
+    }
 
 
 def input_paths(scene, pairing_path, tour):
     alignment = scene / 'multi_room_alignment'
     viewer = scene / 'artifacts/Generate Interactive Viewer'
-    photos_path = scene / 'artifacts/Extract Best Views/extract_best_views_manifest.json'
-    photos = json.loads(photos_path.read_text())
+    cameras = tour.get('cameras', [])
+    photos = read_photo_manifest(scene, cameras)
     paths = [pairing_path, viewer / 'tour.json', viewer / 'generate_interactive_viewer_manifest.json',
-             photos_path, alignment / 'aligned_sealed_meshes.ply', alignment / 'aligned_sealed_meshes.glb',
-             alignment / 'stats/phase07_region_replacements.json', alignment / 'stats/aligned_door_panels.json',
+             alignment / 'aligned_sealed_meshes.ply', alignment / 'aligned_sealed_meshes.glb',
              alignment / 'stats/aligned_scans_transforms.json',
              scene / 'artifacts/Generate Floor Plans/floor_level_metadata.json']
-    paths.extend(Path(row['selected_images']) for row in photos['scans'])
+    if photos:
+        paths.append(scene / PHOTO_MANIFEST)
+        paths.extend(photo_selection_paths(cameras, photos).values())
+        photo_poses(cameras, photos)
+    paths.extend(viewer_asset_paths(viewer, tour))
     pairing_report = json.loads(Path(pairing_path).read_text())
     if pairing_report.get('status') == 'reconstructed_from_current_inputs_not_original_report':
         paths.extend(Path(path) for path in pairing_report['input_sha256'])
-    paths.extend(viewer / level['styles']['objects']['image'].split('?', 1)[0] for level in tour['levels'])
     transforms = json.loads((alignment / 'stats/aligned_scans_transforms.json').read_text())['scans']
     paths.extend(scene / scan / 'metric_scale.json' for scan in transforms)
     paths.append(Path(imageio_ffmpeg.get_ffmpeg_exe()))
-    paths.append(Path(ImageFont.truetype('DejaVuSans-Bold.ttf', 10).path))
+    try:
+        font_path = getattr(ImageFont.truetype('DejaVuSans-Bold.ttf', 10), 'path', None)
+        if font_path:
+            paths.append(Path(font_path))
+    except OSError:
+        pass
     gsplat = find_spec('gsplat')
     if gsplat and gsplat.origin:
         package = Path(gsplat.origin).parent
@@ -217,8 +294,13 @@ def input_paths(scene, pairing_path, tour):
     paths.extend(alignment / record['source_mesh'] for record in records)
     unique = sorted(set(Path(p).absolute() for p in paths))
     result = {str(path): digest(path) for path in unique}
-    merged = (alignment / 'aligned_sealed_gaussians.ply').absolute()
-    result[str(merged)] = digest(merged) if merged.is_file() else None
+    for opt_path in (
+        alignment / 'stats/phase07_region_replacements.json',
+        alignment / 'stats/aligned_door_panels.json',
+        alignment / 'aligned_sealed_gaussians.ply',
+    ):
+        opt_abs = opt_path.absolute()
+        result[str(opt_abs)] = digest(opt_abs) if opt_abs.is_file() else None
     if gsplat and gsplat.origin:
         binary = (package / 'csrc.so').absolute()
         result[str(binary)] = digest(binary) if binary.is_file() else None
@@ -265,20 +347,26 @@ def floor_scenes(scene):
                                 alignment)[0] for key in groups}
 
 
-def diagnostic(path, plan, flight):
+def diagnostic(path, plan, flight, base_floor=None):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
     from matplotlib.lines import Line2D
     fig, axis = plt.subplots(figsize=(9, 8))
-    scans = sorted({piece['scan'] for edge in plan['edges'] for piece in edge['pieces'] if piece['kind'] == 'local'})
+    scans = sorted({piece['scan'] for edge in plan['edges'] for piece in edge['pieces'] if piece['kind'] == 'local'}
+                   | {camera['scan'] for camera in plan['checkpoints']})
     palette = {scan: plt.cm.tab10(i % 10) for i, scan in enumerate(scans)}
     cameras = {camera['number']: camera for camera in plan['checkpoints']}
-    final_inside = flight['overhead']['start_frame'] + 1
+    base_name = base_floor or (plan['checkpoints'][0]['floor'] if plan.get('checkpoints') else 'BASE')
+    overhead = flight.get('overhead')
+    final_inside = overhead['start_frame'] + 1 if overhead else len(flight['camera_to_world'])
     points = flight['camera_to_world'][:final_inside, :3, 3][:, [0, 2]]
     segments = np.stack((points[:-1], points[1:]), axis=1)
-    axis.add_collection(LineCollection(segments, colors=[palette[scan] for scan in flight['scans'][:len(segments)]], linewidths=1.4))
+    continuous = np.ones(len(segments), dtype=bool)
+    continuous[np.asarray(flight.get('cut_frames', []), dtype=int) - 1] = False
+    color = [palette[scan] for scan, keep in zip(flight['scans'], continuous) if keep]
+    axis.add_collection(LineCollection(segments[continuous], colors=color, linewidths=1.4))
     axis.update_datalim(points)
     for edge in plan['edges']:
         endpoint_scans = {cameras[edge['from_checkpoint']]['scan'], cameras[edge['to_checkpoint']]['scan']}
@@ -293,11 +381,12 @@ def diagnostic(path, plan, flight):
             elif piece['scan'] not in endpoint_scans:
                 middle = pts[len(pts) // 2]
                 axis.annotate('transit ' + piece['scan'], (middle[0], middle[2]), fontsize=8)
-    axis.annotate('up', points[-1], xytext=(10, 14), textcoords='offset points', fontsize=8,
-                  arrowprops={'arrowstyle': '->'})
+    if overhead:
+        axis.annotate('up', points[-1], xytext=(10, 14), textcoords='offset points', fontsize=8,
+                      arrowprops={'arrowstyle': '->'})
     for camera in plan['checkpoints']:
         x, _, z = camera['position']
-        axis.scatter(x, z, s=180, marker='s' if camera['floor'] != 'BASE' else 'o',
+        axis.scatter(x, z, s=180, marker='s' if camera['floor'] != base_name else 'o',
                      color='#d37a19' if camera['kind'] == 'panorama' else '#174785', edgecolor='white', zorder=3)
         axis.text(x, z, str(camera['number']), color='white', ha='center', va='center', fontsize=8, weight='bold', zorder=4)
         if camera['kind'] == 'panorama' and flight.get('camera_mode') != 'drone_smooth':
@@ -447,7 +536,8 @@ def render_pair(scene, output, tour, flight, floors, width, height, mode, save_s
         alignment = scene / 'multi_room_alignment'
         import trimesh
         glb = trimesh.load(alignment / 'aligned_sealed_meshes.glb', force='scene', process=False)
-        regions = json.loads((alignment / 'stats/phase07_region_replacements.json').read_text())['regions']
+        replacements_path = alignment / 'stats/phase07_region_replacements.json'
+        regions = json.loads(replacements_path.read_text())['regions'] if replacements_path.is_file() else []
         transforms = json.loads((alignment / 'stats/aligned_scans_transforms.json').read_text())['scans']
         vertices, faces, colors, types = [], [], [], []
         seen_scans = set()
@@ -531,6 +621,8 @@ def render_pair(scene, output, tour, flight, floors, width, height, mode, save_s
     finally:
         for log in logs:
             log.close()
+        del mesh
+        gc.collect()
     total_render_wall = time.perf_counter() - start
     timings_result = {
         'model_loading': round(load_seconds, 3),
@@ -582,8 +674,7 @@ def preview(scene, output, pairing_path, overwrite=False):
             pairing_path_resolved, pairs, origin = pairing_data(scene, pairing_path)
             tour = json.loads((scene / 'artifacts/Generate Interactive Viewer/tour.json').read_text())
             viewer_manifest = json.loads((scene / 'artifacts/Generate Interactive Viewer/generate_interactive_viewer_manifest.json').read_text())
-            if viewer_manifest.get('macro_step_status') != 'complete' or viewer_manifest.get('camera_count') != len(tour['cameras']):
-                raise ValueError('Viewer manifest is incomplete or disagrees with tour data')
+            viewer_checkpoints(tour, viewer_manifest)
             scale_status = metric_scale_status(scene)
             inputs = input_paths(scene, pairing_path_resolved, tour)
             runtime = runtime_versions()
@@ -593,7 +684,7 @@ def preview(scene, output, pairing_path, overwrite=False):
         plan = None
         def step_spatial_planning():
             nonlocal plan
-            plan = build_plan(scene, pairs)
+            plan = build_plan(scene, pairs, allow_cuts=True)
 
         _run_timed_step('spatial_path_planning', step_spatial_planning, timings, started)
 
@@ -614,17 +705,23 @@ def preview(scene, output, pairing_path, overwrite=False):
 
         plan, flight, validation, trajectory_search = _run_timed_step(
             'validated_trajectory_search',
-            lambda: validated_trajectory(plan, geometry, vertices, faces, floor_geometry_scenes,
-                                         DoorSurfaceAttributor(scene)), timings, started)
+            lambda: validated_tour(plan, geometry, vertices, faces, floor_geometry_scenes,
+                                   DoorSurfaceAttributor(scene)), timings, started)
+        geometry = None
+        vertices = None
+        faces = None
+        floor_geometry_scenes = None
+        gc.collect()
         floors = validation.pop('floor')
-        validation_seconds = trajectory_search['seconds']['validation']
+        edited = flight['camera_mode'] == 'edited'
 
         plan['status'] = 'validated_sampled_trajectory'
         plan['limitations'] = [plan['limitations'][0],
-                               'Panorama checkpoints receive at least a half-turn while the camera continues moving.',
+                               ('Shots are validated independently. Cuts do not represent camera travel.'
+                                if edited else 'Panorama checkpoints receive at least a half-turn during flight.'),
                                'GLB panels use idealized one-bounce mirror and window optics; missing reflected or transmitted geometry appears white.',
                                'Closed door and ceiling surfaces are rendered continuously as the camera crosses them; exterior Gaussian coverage depends on the scans.']
-        plan['sparse_floor_rule'] = 'Each panorama receives at least a half-turn during continuous flight.'
+        plan['sparse_floor_rule'] = 'Each included panorama receives at least a half-turn in its shot.'
 
         samples = {}
         events = flight['checkpoints']
@@ -636,9 +733,11 @@ def preview(scene, output, pairing_path, overwrite=False):
                                 scans=np.asarray(flight['scans']), floors=np.asarray(floors))
             write_json(staged / 'flight_settings.json', {
                 'fps': flight['fps'], 'horizontal_fov_degrees': 70, 'checkpoint_events': events,
-                'door_crossings': flight['door_crossings'], 'overhead': flight['overhead'],
+                'door_crossings': flight['door_crossings'], 'overhead': flight.get('overhead'),
+                'cut_frames': flight.get('cut_frames', []),
                 'camera_mode': flight['camera_mode']})
-            diagnostic(staged / 'trajectory_topdown.png', plan, flight)
+            diagnostic(staged / 'trajectory_topdown.png', plan, flight,
+                       base_floor=tour['levels'][0]['name'] if tour.get('levels') else None)
             checkpoint = next((e for e, c in zip(events, plan['checkpoints']) if c['kind'] == 'photo'), events[0])
             changes = [i for i in range(1, len(floors)) if floors[i] != floors[i-1]]
             samples = {checkpoint['frame']: ['checkpoint']}
@@ -647,7 +746,7 @@ def preview(scene, output, pairing_path, overwrite=False):
                 samples.setdefault((door['start_frame'] + door['end_frame']) // 2, []).append('door_crossing')
             if changes:
                 samples.setdefault(changes[0], []).append('floor_transition')
-            samples.setdefault(len(floors) - 1, []).append('overhead')
+            samples.setdefault(len(floors) - 1, []).append('overhead' if flight.get('overhead') else 'last_shot')
 
         _run_timed_step('artifacts_serialization_and_diagnostics', step_serialization_and_diagnostics, timings, started)
 
@@ -667,6 +766,10 @@ def preview(scene, output, pairing_path, overwrite=False):
         total_wall_preview = time.perf_counter() - started
         manifest = {'schema_version': 2, 'macro_step': MACRO, 'macro_step_status': 'preview_complete',
                     'input_sha256': inputs, 'pairing_provenance': origin,
+                    'viewer_status': viewer_manifest['macro_step_status'],
+                    'edited_tour': edited, 'cut_frames': flight.get('cut_frames', []),
+                    'route_breaks': plan.get('route_breaks', []),
+                    'unmatched_door_pairs': plan.get('unmatched_door_pairs', []),
                     'scale': scale_status,
                     'gaussian_cache_policy': 'Legacy tensor caches are ignored; Gaussian PLY inputs are read directly.',
                     'runtime_versions': runtime,
@@ -678,7 +781,7 @@ def preview(scene, output, pairing_path, overwrite=False):
                                                            if piece['kind'] == 'local']} for edge in plan['edges']],
                     'ordered_checkpoints': plan['checkpoints'], 'checkpoint_events': events,
                     'door_crossings': flight['door_crossings'], 'trajectory_file': 'trajectory.npz',
-                    'overhead': flight['overhead'],
+                    'overhead': flight.get('overhead'),
                     'camera_mode': flight['camera_mode'],
                     'trajectory_sha256': digest(staged / 'trajectory.npz'),
                     'flight_settings_sha256': digest(staged / 'flight_settings.json'),
@@ -694,7 +797,7 @@ def preview(scene, output, pairing_path, overwrite=False):
                     'timings': timings,
                     'total_duration_seconds': round(total_wall_preview, 3),
                     'planning_seconds': round(plan['planning_seconds'], 3),
-                    'trajectory_validation_seconds': round(validation_seconds, 3),
+                    'trajectory_validation_seconds': round(trajectory_search['seconds']['validation'], 3),
                     'preview_total_wall_seconds': round(total_wall_preview, 3)}
         write_json(staged / 'generate_cinematic_flythrough_manifest.json', manifest)
         LOGGER.info('Preview complete: %s in %.2f s', output, total_wall_preview)
@@ -773,6 +876,7 @@ def final(scene, output, preloaded_models=None):
                 flight = {'camera_to_world': data['camera_to_world'], 'scans': data['scans'].tolist(),
                           'fps': manifest['fps'], 'checkpoints': manifest['checkpoint_events'],
                           'door_crossings': manifest['door_crossings'], 'overhead': manifest['overhead'],
+                          'cut_frames': manifest.get('cut_frames', []),
                           'camera_mode': manifest['camera_mode']}
                 floors = data['floors'].tolist()
 
@@ -798,7 +902,7 @@ def final(scene, output, preloaded_models=None):
         final_total = time.perf_counter() - started
         manifest['final'] = {'width': 540, 'height': 960, 'mesh': 'final/mesh.mp4', 'gaussian': 'final/gaussian.mp4',
                              'timings_seconds': render_timing}
-        manifest['macro_step_status'] = 'complete'
+        manifest['macro_step_status'] = 'partial' if manifest.get('edited_tour') else 'complete'
         manifest['final_total_wall_seconds'] = round(final_total, 3)
         manifest['total_wall_seconds'] = round(manifest['preview_total_wall_seconds'] + final_total, 3)
         manifest['total_duration_seconds'] = manifest['total_wall_seconds']
@@ -817,19 +921,43 @@ def final(scene, output, preloaded_models=None):
     finally:
         root_logger.removeHandler(file_handler)
         file_handler.close()
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
 
 
 def both(scene, output, pairing_path, overwrite=False):
     started = time.perf_counter()
     LOGGER.info('Starting %s (combined preview + final mode)', MACRO)
     loaded_models = preview(scene, output, pairing_path, overwrite=overwrite)
-    final(scene, output, preloaded_models=loaded_models)
+    try:
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
+        final(scene, output, preloaded_models=loaded_models)
+    finally:
+        del loaded_models
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
     manifest = json.loads((output / 'generate_cinematic_flythrough_manifest.json').read_text())
     LOGGER.info('Completed combined %s run in %.2f s (active wall: %.2f s)',
                 MACRO, time.perf_counter() - started, manifest['total_wall_seconds'])
 
 
-def main():
+def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--scene-dir', type=Path, default=STAGE.parent / 'current_scene')
@@ -837,7 +965,7 @@ def main():
     parser.add_argument('--pairings', type=Path, help='Explicit, provenance-checked reconstructed Phase 07 pairings')
     parser.add_argument('--mode', choices=('preview', 'final', 'both'), default='preview')
     parser.add_argument('--overwrite', action='store_true', help='Overwrite existing output directory if present in preview mode')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     scene = args.scene_dir.resolve()
     output = (args.output_dir or scene / 'artifacts' / MACRO).resolve()
     pairings = args.pairings.resolve() if args.pairings else None
@@ -847,8 +975,9 @@ def main():
         final(scene, output)
     elif args.mode == 'both':
         both(scene, output, pairings, overwrite=args.overwrite)
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
 

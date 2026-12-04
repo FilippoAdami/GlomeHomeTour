@@ -8,7 +8,10 @@ import pytest
 from plyfile import PlyData, PlyElement
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '08_artifacts_generation'))
-from cinematic_flythrough_plan import DoorSurfaceAttributor, choose_scan_route, match_pair_panels, route_quality, scan_route
+from cinematic_flythrough_plan import (
+    DoorSearchLimit, DoorSurfaceAttributor, checkpoint_scan_routes, choose_scan_route, match_pair_panels,
+    route_quality, scan_route,
+)
 from cinematic_path_planning import validate_door_crossing
 
 
@@ -29,6 +32,14 @@ def test_panel_identity_and_transit_revisit():
         scan_route('scan_1', 'scan_3', graph)
     with pytest.raises(ValueError, match='Expected one aligned panel'):
         match_pair_panels(pairs, panels[:1])
+    camera_a = {'number': 4, 'scan': 'scan_1'}
+    camera_b = {'number': 5, 'scan': 'scan_2'}
+    assert checkpoint_scan_routes([camera_a, camera_b], pairs, panels) == graph
+    assert checkpoint_scan_routes([camera_a, {'number': 5, 'scan': 'scan_0'}], pairs, panels[:1]) == graph[:1]
+    with pytest.raises(ValueError) as error:
+        checkpoint_scan_routes([camera_a, camera_b], pairs, panels[:1])
+    assert 'checkpoints 4 -> 5: No trajectory-paired door route from scan_1 to scan_2' in str(error.value)
+    assert 'Expected one aligned panel for scan_0 -> scan_2; found 0' in str(error.value)
 
 
 def test_infeasible_direct_door_uses_alternative_route():
@@ -102,7 +113,7 @@ def test_route_search_limit_keeps_already_verified_candidate():
     graph = [('a', 'b', {'panel_index': i}) for i in range(2)]
     def build(route):
         if route[0][2]['panel_index']:
-            raise RuntimeError('Door candidate search limit reached')
+            raise DoorSearchLimit('Door candidate search limit reached')
         return 'safe'
     selected, notes = choose_scan_route('a', 'b', graph, build, lambda result: 1)
     assert selected == 'safe'
@@ -142,7 +153,7 @@ def test_planner_refines_locally_and_retains_scan_wide_fallback(tmp_path, monkey
                       'artifacts/Generate Floor Plans', 'multi_room_alignment/stats'):
         (tmp_path / directory).mkdir(parents=True)
     (tmp_path / 'artifacts/Generate Interactive Viewer/tour.json').write_text('{}')
-    (tmp_path / 'artifacts/Extract Best Views/extract_best_views_manifest.json').write_text('{}')
+    (tmp_path / 'artifacts/Extract Best Views/extract_best_views_manifest.json').write_text('{"scans": []}')
     (tmp_path / 'artifacts/Generate Floor Plans/floor_level_metadata.json').write_text(
         json.dumps({'floor_planes': [{'scan_id': 'scan_0'}]}))
     (tmp_path / 'multi_room_alignment/stats/aligned_door_panels.json').write_text(json.dumps({'panels': []}))

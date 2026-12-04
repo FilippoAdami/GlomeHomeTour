@@ -170,6 +170,13 @@ Run from `backend/` using the existing environment:
 
 Completed compatible scans resume automatically. `--force` reruns refinement, constraints, late assignment and delivery; it reuses valid evidence unless the corresponding recompute flag is supplied. Cache validation includes algorithm version, input hashes and the locked threshold. `--max-frames` is a diagnostic subset, not a complete scene.
 
+### Concurrency, memory, and stability notes
+
+- `run_full_scene_pipeline.py`: guards empty `bank.classes`, omits writing the large raw `stage4_merged_cache.pkl` dump, replaces `ProcessPoolExecutor` (`fork` after ROCm init) and full-scene `labels` pre-allocation with bounded sliding-window threading, and caps diagnostic similarity-matrix dimensions/DPI.
+- `step_segmentation.py` & `extract_non_structural_frames.py`: renders/extracts non-structural instance frames and releases 3DGS/Open3D/CUDA memory before loading `EmbeddingGemma 2` (in Mode A and Pass 4), ensures safe `StepContext` cleanup on per-scan failure, and wraps `save_pool` shutdown in `try/finally`.
+- `step2_project_masks_to_3d.py`: frees `acc_weights` GPU tensor before boolean-mask conversion and caps diagnostic PNG raster size (`<= 6000 px`).
+- `detect_structural_classes.py`: deduplicates undirected triangle adjacency pairs in `build_mesh_dual_graph`.
+
 The production entry no longer accepts `--min-instance-size` or `--output-dir`. It does not create threshold-comparison folders. Existing `segmentation_min_*` packages from earlier manual comparisons are historical artifacts and are left untouched. Standalone research workers may retain their own diagnostic CLI options; they are not the production workflow.
 
 ## Locked production policy

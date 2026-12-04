@@ -75,3 +75,21 @@ def test_similarity_rejects_nearly_collinear_anchor_trajectory():
 
     with pytest.raises(ValueError, match="nearly collinear"):
         fit_similarity(source_centers, target_centers, rotations, rotations, min_anchors=4)
+
+
+def test_similarity_handles_four_anchors_with_one_outlier():
+    source_centers = np.array([
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.5],
+    ])
+    rotations = np.repeat(np.eye(3)[None], 4, axis=0)
+    target_centers = 1.5 * source_centers + [0.5, -0.2, 1.0]
+    noisy_rotations = rotations.copy()
+    noisy_rotations[3] = _rotation([0, 1, 0], np.radians(8.0))
+    fit = fit_similarity(source_centers, target_centers, noisy_rotations, rotations, min_anchors=4)
+    assert int(fit.inliers[:3].sum()) == 3
+    assert not fit.inliers[3]
+    assert abs(fit.scale - 1.5) < 1e-4
+

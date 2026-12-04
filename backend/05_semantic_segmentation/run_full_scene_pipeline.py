@@ -22,6 +22,7 @@ Records precise execution times for every atomic substep and grand total.
 
 import os, sys, json, time, argparse, gc, shutil, contextlib
 import concurrent.futures
+from collections import deque
 from pathlib import Path
 from typing import Any
 import cv2, torch, numpy as np
@@ -291,8 +292,9 @@ def create_final_triangular_matrix(classes_dict: dict, out_path: Path):
             avg_gap = float(np.mean(gaps))
         labels.append(f"#{mid} ({n_frames}, {avg_gap:.1f})")
 
-    fig_dim = max(10.0, K * 0.55 + 3.0)
-    fig, ax = plt.subplots(figsize=(fig_dim, fig_dim), dpi=140)
+    fig_dim = min(40.0, max(10.0, K * 0.55 + 3.0))
+    dpi = 140 if fig_dim <= 24.0 else 100
+    fig, ax = plt.subplots(figsize=(fig_dim, fig_dim), dpi=dpi)
     cmap = plt.cm.YlGnBu
 
     for i in range(K):
@@ -337,7 +339,7 @@ def create_final_triangular_matrix(classes_dict: dict, out_path: Path):
     sm.set_array([])
     cbar = plt.colorbar(sm, ax=ax, fraction=0.035, pad=0.03)
     cbar.set_label('DINOv2 Cosine Similarity', fontsize=11)
-    plt.title(f'Full Scene Final Physical Class Similarity Matrix (K={K} Classes)\n362 Frames Dataset',
+    plt.title(f'Full Scene Final Physical Class Similarity Matrix (K={K} Classes)',
               fontsize=13, fontweight='bold', pad=45)
     plt.tight_layout()
     plt.savefig(out_path)
@@ -786,12 +788,6 @@ def run_stage3_to_8(
                 tot_fps = (idx + 1) / max(t_stage3_total + t_stage4_total, 1e-6)
                 print(f"  [Stages 3-4 (DINO)] Progress: {idx + 1:03d}/{num_frames} frames ({tot_fps:.2f} FPS) | Current Frame Masks: {len(items_dino)}")
 
-    print(f"\n[Cache] Caching Stage 4 data to {stage4_cache_file}...")
-    t_save = time.perf_counter()
-    with open(stage4_cache_file, "wb") as f:
-        pickle.dump(stage4_merged_data, f)
-    print(f"[Cache] Cached {len(stage4_merged_data)} frames in {time.perf_counter() - t_save:.2f}s!")
-
     # ================= STAGE 5: GLOBAL MEMORY BANK PROPAGATION =================
     print(f"\n=== STAGE 5: GLOBAL MEMORY BANK STREAMING ID PROPAGATION ===")
     t_s5_start = time.perf_counter()
@@ -811,6 +807,12 @@ def run_stage3_to_8(
 
         if N_next == 0:
             f_next['propagated_ids'] = []
+            continue
+
+        if not bank.classes:
+            f_next['propagated_ids'] = list(
+                bank.register_initial_frame(next_masks, next_embeddings, f_next['stem'], frame_idx=current_frame_idx)
+            )
             continue
 
         bank_ids, bank_units = bank.get_bank_matrix()
@@ -1006,27 +1008,43 @@ def run_stage3_to_8(
     create_final_triangular_matrix(final_classes_dict, final_matrix_path)
     print(f"  Final Triangular Matrix saved: {final_matrix_path}")
 
-    # Prepare tasks for parallel overlay rendering and NPZ saving
-    print(f"  Rendering {num_frames} HD overlays and compressed NPZ archives in parallel (8 threads)...")
-    tasks = []
-    for idx, (p, item) in enumerate(zip(image_paths, stage4_merged_data)):
+    # Stream overlay rendering and NPZ saving with bounded threads (never fork after ROCm init)
+    num_render_workers = min(8, max(1, (os.cpu_count() or 4) - 2))
+    print(f"  Rendering {num_frames} HD overlays and compressed NPZ archives with {num_render_workers} threads...")
+
+    def _build_and_save_frame(img_path: Path, item: dict) -> None:
         stem = item['stem']
         masks = item['masks']
         c_ids = item['cleaned_ids']
-
         labels = np.zeros(masks.shape[1:], dtype=np.int32)
         for nid, m in zip(c_ids, masks):
-            if nid > 0: labels[m > 0] = nid
+            if nid > 0:
+                labels[m > 0] = nid
+        embs = (
+            np.stack([final_embs_s7[nid] if nid > 0 else np.zeros(384, dtype=np.float32) for nid in c_ids])
+            if len(c_ids) > 0 else np.zeros((0, 384), dtype=np.float32)
+        )
+        render_and_save_frame((
+            img_path, stem, masks, labels, embs, c_ids,
+            npz_dir / f"{stem}_final.npz",
+            overlays_dir / f"{stem}_overlay.png",
+        ))
+        item['masks'] = None
 
-        embs = np.stack([final_embs_s7[nid] if nid > 0 else np.zeros(384, dtype=np.float32) for nid in c_ids]) if len(c_ids) > 0 else np.zeros((0, 384), dtype=np.float32)
-        npz_path = npz_dir / f"{stem}_final.npz"
-        overlay_path = overlays_dir / f"{stem}_overlay.png"
-        tasks.append((p, stem, masks, labels, embs, c_ids, npz_path, overlay_path))
-
-    num_render_workers = min(14, max(1, (os.cpu_count() or 4) - 2))
-    with concurrent.futures.ProcessPoolExecutor(max_workers=num_render_workers) as executor:
-        done_count = 0
-        for _ in executor.map(render_and_save_frame, tasks, chunksize=4):
+    max_in_flight = num_render_workers * 2
+    in_flight: deque = deque()
+    done_count = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=num_render_workers) as executor:
+        for p, item in zip(image_paths, stage4_merged_data):
+            in_flight.append(executor.submit(_build_and_save_frame, p, item))
+            if len(in_flight) >= max_in_flight:
+                in_flight.popleft().result()
+                done_count += 1
+                if done_count % 50 == 0 or done_count == num_frames:
+                    fps = done_count / max(time.perf_counter() - t_s8_start, 1e-6)
+                    print(f"  [Overlays & NPZ] Rendered {done_count:03d}/{num_frames} frames ({fps:.1f} FPS)")
+        while in_flight:
+            in_flight.popleft().result()
             done_count += 1
             if done_count % 50 == 0 or done_count == num_frames:
                 fps = done_count / max(time.perf_counter() - t_s8_start, 1e-6)

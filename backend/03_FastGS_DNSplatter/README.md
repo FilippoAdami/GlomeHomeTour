@@ -53,8 +53,11 @@ Stage 04: consume one scan's Gaussian model for mesh reconstruction
 Each scan is trained independently. Upstream images, COLMAP files, depth maps,
 normal maps, and initialization clouds are read-only inputs to this stage.
 After training, Phase 04 aligns COLMAP and optional depth poses in place. If Stage
-03 is rerun afterward, it restores source-frame camera views from the transform
-recorded in `mesh.json` before training against the original initialization cloud.
+03 is rerun afterward, `restore_source_frame_cameras` restores source-frame camera
+views from the transform recorded in `mesh.json` before `add_validated_recovery_cameras`
+appends/updates validated recovery cameras (skipping already-transformed
+`recovered_frame` entries and ignoring recovery rows without a `recovered_data`
+sidecar) so poses are never double-transformed.
 
 ## Input contract
 
@@ -281,7 +284,8 @@ occur when maps are loaded. It does not certify the accuracy of the priors.
 | `--normal-model` | `stablenormal`; use `depth_gradient` to match the alternate upstream producer. |
 | `--geometry-until` | Final iteration. |
 | `--resolution`, `--max-points` | Full resolution (`1`), at most 300,000 seed points (`0` means all). |
-| `--target-cache-mb` | Shared CPU depth/normal LRU budget, 8,192 MiB; `0` disables caching. RGB caching is separate and unbounded. |
+| `--max-gaussians` | Hard cap on total Gaussians during densification (`3,000,000` default; `0` disables cap), enforced via gradient/support top-k truncation in `FastGSStrategy._refine()`. |
+| `--target-cache-mb` | Shared CPU depth/normal LRU budget, `16,384 MiB` (`16 GiB`); `0` disables caching. RGB caching is separate; `.npz` recovered depth maps are cached as `float16` (widened to `float32` on device; resized maps keep `float32` bilinear values). |
 | `--footprint-multiplier` | 0.5, or 1 for full support. |
 | `--no-sor-floater-removal` | Disable the final cluster/distance cleanup. |
 | `--sor-min-cluster-size`, `--sor-min-distance` | 500 points and 0.10 world units. |
@@ -314,18 +318,18 @@ helper as a separate pipeline stage.
 | `_image_tensor(camera, device)` | Camera/image → float32 RGB tensor; lazily decodes/resizes and caches CPU uint8 data, pins it for GPU transfer when possible. |
 | `_pin_for_transfer(value)` | CPU tensor → pinned tensor, or original tensor if pinning raises `RuntimeError`. |
 | `_camera_tensor(camera, name, device)` | Camera array name and device → cached device tensor with a leading camera dimension. |
-| `_map_tensor(root, camera, channels, device, cache, normal_model)` | NPY map → resized float32 device tensor or `None` if absent; validates shape/type, converts alternate normal convention, maintains byte-limited shared CPU LRU. Unresized float16 maps stay float16 in the CPU cache. Production preflight requires enabled maps. |
+| `_map_tensor(root, camera, channels, device, cache, normal_model)` | NPY/NPZ map → resized float32 device tensor or `None` if absent; validates shape/type, converts alternate normal convention, maintains byte-limited shared CPU LRU. `.npz` depth archives and unresized `float16` `.npy` maps stay `float16` in the CPU cache (resized tensors remain `float32`). Production preflight requires enabled maps. |
 | `_depth_loss(pred, target, mode, render_valid)` | Rendered/target depth and optional mask → scalar Pearson/L1/log-L1/scale-shift loss over valid pixels, or zero with insufficient support. |
 | `_normals_from_depth(depth, K)` | Perspective camera-Z depth and intrinsics → normalized interior `(H−2,W−2,3)` normals from central differences, with positive-Z orientation. |
 | `_training_loss(colors, alphas, target, K, depth_target, normal_target, weights, depth_loss, ssim_score)` | RGB/depth rendering, priors and weights → scalar photometric + masked depth/normal objective. Missing optional targets omit their term. |
 | `remove_cluster_floaters(splats, min_cluster_size, min_distance, min_samples)` | Trained parameters → filtered aligned `ParameterDict` and count/timing report; CPU DBSCAN plus distance to protected clusters, with all-noise/largest-cluster safeguards. |
-| `_export_ply(path, splats)` | Gaussian parameters → binary PLY; SH channels are flattened in the standard channel-major layout. |
+| `_export_ply(path, splats)` | Gaussian parameters → atomically replaced binary PLY (written to temporary file then `os.replace`); SH channels are flattened in the standard channel-major layout. |
 | `_atomic_checkpoint(path, payload)` | Checkpoint dictionary → temporary torch serialization followed by atomic replacement; cleans temporary file on failure. |
 | `_render(splats, camera, degree, geometry, absgrad, footprint_multiplier)` | Parameters/camera → RGB or RGB+accumulated-depth, alpha, and gsplat metadata; activates scales, opacity and quaternions. |
 | `_fastgs_metrics(splats, cameras, degree, footprint_multiplier)` | Model + up to ten randomly sampled views → per-Gaussian mean flagged contribution counts and normalized photometric pruning scores, without gradients. |
 | `_next_camera(cameras, pending)` | Full list and mutable remaining pool → one randomly chosen camera, refilling only after every view was visited. |
 | `_optimizer_due(step, name)` | Iteration/parameter group → boolean optimizer cadence decision. |
-| `train(args)` | Parsed single-scan settings → final PLY path; validates inputs, constructs model/optimizers/strategy, trains, optionally cleans clusters, exports. |
+| `train(args)` | Parsed single-scan settings → final PLY path; validates inputs (`restore_source_frame_cameras` before `add_validated_recovery_cameras`), constructs model/optimizers/strategy, trains, optionally cleans clusters, releases optimizer/cache/RGB memory, exports. |
 | `_write_model(model_dir, splats, degree, resolution)` | Final parameters → `checkpoint.pt` and `gaussian_splat.ply`; returns the PLY path. |
 | `_self_check(args)` | Single-scan CLI settings → assertions on cameras/seed and a printed input summary; checks all requested map paths without GPU training. |
 | `main(argv)` | Trainer CLI → input self-check or training/export, then integer success code. |
@@ -345,7 +349,7 @@ Topology operations update parameter, optimizer, and strategy arrays together.
 | `_update_metrics(params, state, info, required_keys)` | Optional/fresh contribution and pruning scores → validated state arrays, one finite score per Gaussian. |
 | `_growth_masks(params, state)` | Support, scale, gradient averages → clone and split boolean masks. |
 | `_zero_new_scores(state, start)` | Start of newly created rows → zero importance/pruning and origin `−1` for those rows. |
-| `_refine(params, optimizers, state, step)` | Current model/state → duplicate/split, reset radius history, stochastic-prune, cap opacity and clear accumulated gradients/counts. |
+| `_refine(params, optimizers, state, step)` | Current model/state → duplicate/split (enforcing `max_gaussians` budget via top-k truncation when set), reset radius history, stochastic-prune, cap opacity and clear accumulated gradients/counts. |
 | `_stochastic_mask(marked, pruning_score, origin)` | Candidate mask/scores/original IDs → sampled removal mask; samples original IDs before intersecting marked candidates, protecting new children. |
 | `_stochastic_prune(params, optimizers, state, step)` | Opacity/size gates + scores → removes a weighted sampled subset of marked original Gaussians. |
 | `_final_prune(params, optimizers, state)` | Current model/pruning scores → removes opacity below 0.1 or pruning score above 0.9. |
@@ -439,7 +443,7 @@ These are source-review candidates, not newly demonstrated speedups.
 | Priority | Opportunity | Required comparison / risk |
 | --- | --- | --- |
 | High | Profile the ten-view refinement metrics separately from ordinary training iterations. They add multiple renders, SSIM and native contribution counts every refinement event. | Keep the same view coverage, support thresholds and final quality when changing cadence or metric collection. |
-| High | Bound/prefetch RGB and target transfers for larger scans. RGB remains an unbounded CPU cache; depth/normals share an 8 GiB LRU. Target maps are not pinned like RGB. | Measure peak host RAM, cache misses and transfer/compute overlap before adding pinned staging or a loader thread. A cache smaller than a shuffled epoch's working set can repeatedly reread maps. |
+| High | Bound/prefetch RGB and target transfers for larger scans. RGB remains an unbounded CPU cache; depth/normals share a 16 GiB LRU (`--target-cache-mb 16384`). Target maps are not pinned like RGB. | Measure peak host RAM, cache misses and transfer/compute overlap before adding pinned staging or a loader thread. A cache smaller than a shuffled epoch's working set can repeatedly reread maps. |
 | High, quality | Use stage 02 alignment reliability information when deciding which priors to supervise. Pixel validity alone does not identify an entire incorrectly aligned frame. | Compare geometry and coverage on held-out views; do not silently discard ceiling views or assume prior agreement is ground-truth accuracy. |
 | Medium, quality | Compare surfel-normal/scale-aware initialization with current isotropic nearest-neighbor initialization. | Preserve the upstream cloud and validate normal conventions, small details and convergence; additional fields are currently discarded. |
 | Medium | Profile final CPU DBSCAN and nearest-neighbor cleanup at the full trained Gaussian count. It synchronizes the device and copies all surviving parameters. | Separate cleanup cost from training; preserve detached real objects. The per-run cleanup report is currently printed, not saved in checkpoint metadata. |
@@ -476,7 +480,8 @@ backend/.venv/bin/pytest -q \
   backend/tests/test_fastgs_inputs.py \
   backend/tests/test_fastgs_mesh.py \
   backend/tests/test_fastgs_strategy.py \
-  backend/tests/test_sor_floater_removal.py
+  backend/tests/test_sor_floater_removal.py \
+  backend/tests/test_downstream_fixes.py
 ```
 
 The input tests cover scan-local paths, upstream byte preservation, explicit

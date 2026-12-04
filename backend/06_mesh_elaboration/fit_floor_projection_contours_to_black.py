@@ -291,8 +291,11 @@ def _first_valid_contact(points: np.ndarray, edge: int, inward: np.ndarray,
                          distance_map: np.ndarray, current_mask: np.ndarray,
                          black: np.ndarray, rectangles: list[dict],
                          baseline_rectangles: list[int]) -> tuple[np.ndarray, np.ndarray, dict] | None:
+    height, width = distance_map.shape[:2]
     a, b = points[edge], points[(edge + 1) % len(points)]
     xs, ys = _line_points(a, b)
+    if not len(xs) or np.any((xs < 0) | (xs >= width) | (ys < 0) | (ys >= height)):
+        return None
     start_distance = float(distance_map[ys, xs].min())
     if start_distance <= TOUCH_DISTANCE_PX:
         return None
@@ -304,6 +307,8 @@ def _first_valid_contact(points: np.ndarray, edge: int, inward: np.ndarray,
         line_x, line_y = _line_points(
             candidate_points[edge], candidate_points[(edge + 1) % len(points)]
         )
+        if not len(line_x) or np.any((line_x < 0) | (line_x >= width) | (line_y < 0) | (line_y >= height)):
+            return None
         if float(distance_map[line_y, line_x].min()) > TOUCH_DISTANCE_PX:
             continue
 
@@ -416,7 +421,8 @@ def _fit_polygon(image: Image.Image, rectangles: list[dict], pixels_per_meter: f
 
     retained = black & in_plot
     guard_mask = cv2.dilate(current_mask.astype(np.uint8), guard).astype(bool)
-    assert not np.any(retained & ~guard_mask), "Contour movement cut off retained black pixels"
+    if np.any(retained & ~guard_mask):
+        raise ValueError("Contour movement cut off retained black pixels")
     report = {
         "source_black_pixels_in_plot": int(source_black.sum()),
         "black_pixels_outside_wall_contour_removed": int((source_black & ~interior).sum()),
@@ -435,7 +441,8 @@ def _fit_polygon(image: Image.Image, rectangles: list[dict], pixels_per_meter: f
 def _render_result(source_path: Path, output_path: Path, rectangles: list[dict],
                    pixels_per_meter: float, pixels_per_meter_y: float,
                    contour_points_px: np.ndarray | None = None) -> dict:
-    image = Image.open(source_path).convert("RGB")
+    with Image.open(source_path) as opened_image:
+        image = opened_image.convert("RGB")
     pixels = np.asarray(image).copy()
     axis_bbox = _axis_bbox(pixels)
     x0, y0, x1, y1 = axis_bbox
@@ -451,8 +458,10 @@ def _render_result(source_path: Path, output_path: Path, rectangles: list[dict],
     pixels[black] = AXIS_BACKGROUND_RGB
     fill_mask = fitted_mask & in_plot & ~hole_mask
     pixels[fill_mask] = 0
-    assert not np.any(fill_mask & hole_mask), "Final black fill overlaps a hole rectangle"
-    assert np.all(pixels[fill_mask] == 0), "Final fitted interior was not filled black"
+    if np.any(fill_mask & hole_mask):
+        raise ValueError("Final black fill overlaps a hole rectangle")
+    if not np.all(pixels[fill_mask] == 0):
+        raise ValueError("Final fitted interior was not filled black")
     report["newly_filled_interior_pixels"] = int(np.count_nonzero(fill_mask & ~retained_black))
 
     output = Image.fromarray(pixels)

@@ -271,6 +271,21 @@ def test_dynamic_order_bounds_deferred_attempts_and_keeps_no_match_candidates():
     assert order.frame_states()[0]["recovery_status"] == "permanently_rejected"
 
 
+def test_deferred_candidate_can_be_requeued_for_a_different_anchor_set():
+    names = _names(3)
+    order = DynamicRecoveryOrder(names, set(), set(), max_attempts=2)
+    first = order.next_candidate()
+    assert first["image_name"] == names[0]
+    assert order.defer(names[0], "first four-anchor set failed") == "deferred"
+    assert order.retry_deferred(names[0]) is True
+
+    retry = order.next_candidate()
+    assert retry["image_name"] == names[0]
+    assert retry["attempt_count"] == 2
+    assert order.defer(names[0], "alternate four-anchor set failed") == "permanently_rejected"
+    assert order.retry_deferred(names[0]) is False
+
+
 def test_deferred_candidates_are_permanently_excluded_when_no_new_anchor_evidence_remains():
     names = _names(3)
     order = DynamicRecoveryOrder(names, set(), set(), max_attempts=2)

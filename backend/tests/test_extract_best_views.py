@@ -95,8 +95,8 @@ def test_selected_images_require_visible_non_door_window_object_when_available()
     fallback, categories = object_visible_candidates(cameras, features[:, :2], targets[:2])
     assert fallback == [0, 1, 2]
     assert categories == []
-    with pytest.raises(ValueError, match="No acquired photograph adequately shows"):
-        object_visible_candidates(cameras, torch.zeros((3, 3)), targets)
+    candidates, categories = object_visible_candidates(cameras, torch.zeros((3, 3)), targets)
+    assert candidates == [] and categories == ["bed"]
 
 
 def test_selected_supplements_avoid_excessive_shared_visible_surface():
@@ -282,7 +282,17 @@ def test_camera_pose_quality_prefers_level_eye_height_and_handles_stairs():
     assert {camera["image_id"] for camera in excluded} == {3, 4, 6}
 
 
-def test_cpu_scan_exports_unchanged_images_aligned_poses_and_replaces_stale_output(tmp_path):
+@pytest.mark.parametrize("unattainable_object", (False, True))
+def test_cpu_scan_exports_unchanged_images_aligned_poses_and_replaces_stale_output(
+    tmp_path, monkeypatch, unattainable_object,
+):
+    import extract_best_views as module
+
+    if unattainable_object:
+        def semantic_targets(scan_dir, alignment_dir, vertices, faces, samples, classes):
+            return np.full(len(classes), -1), [{"category": "chair", "category_priority": 1.0}], []
+
+        monkeypatch.setattr(module, "semantic_targets", semantic_targets)
     scan, alignment = tmp_path / "scan_0", tmp_path / "multi_room_alignment"
     views = [np.diag([-1., -1., 1., 1.]), np.diag([-1., -1., 1., 1.])]
     transform = np.eye(4)
@@ -300,6 +310,17 @@ def test_cpu_scan_exports_unchanged_images_aligned_poses_and_replaces_stale_outp
     result = extract_scan(scan, alignment, output, transform, "cpu", 2, 1024, 64)
     assert result["selected_count"] == 1
     manifest = json.loads((output / "scan_0/selected_images.json").read_text())
+    report = json.loads((output / "scan_0/selection_report.json").read_text())
+    constraint = manifest["object_visibility_constraint"]
+    assert constraint == report["object_visibility_constraint"]
+    if unattainable_object:
+        assert constraint["fallback"] == result["object_visibility_fallback"] == "recognized_object_visibility_unattainable"
+        assert constraint["object_eligible_candidate_count"] == 0
+        assert constraint["eligible_candidate_count"] == 2
+        assert constraint["required_categories"] == ["chair"]
+        assert not constraint["enforced"]
+    else:
+        assert result["object_visibility_fallback"] is None
     record = manifest["images"][0]
     assert record["image_id"] == 1
     assert (output / "scan_0" / record["image"]).read_bytes() == Path(record["source_image"]).read_bytes()
@@ -399,3 +420,34 @@ def test_batch_reduction_handles_only_out_of_memory(monkeypatch):
     monkeypatch.setattr(renderer, "evaluate", broken)
     with pytest.raises(RuntimeError, match="broken visibility backend"):
         measure_views(*args, batch_size=8, long_edge=64)
+
+
+def test_auto_device_retries_gpu_memory_failure_and_keeps_other_scans(tmp_path, monkeypatch):
+    import extract_best_views as module
+
+    alignment = tmp_path / "multi_room_alignment"
+    path = alignment / "stats/aligned_scans_transforms.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"scans": {
+        scan_id: {"transform_matrix": np.eye(4).tolist()} for scan_id in ("scan_0", "scan_1")
+    }}))
+    calls = []
+
+    def extract(scan, alignment, output, transform, device, batch_size):
+        calls.append((scan.name, device))
+        if scan.name == "scan_0" and device == "cuda":
+            raise torch.cuda.OutOfMemoryError("synthetic GPU allocation failure")
+        if scan.name == "scan_1":
+            raise ValueError("unusable input")
+        return {"scan_id": scan.name, "status": "complete", "selected_count": 1,
+                "candidate_count": 1, "weighted_utility": 1.0, "elapsed_seconds": 0.1}
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(module, "extract_scan", extract)
+    result = extract_best_views(alignment)
+
+    assert calls == [("scan_0", "cuda"), ("scan_0", "cpu"), ("scan_1", "cuda")]
+    assert result["macro_step_status"] == "partial"
+    assert result["scans"][0]["device_fallback"] == "cpu_after_gpu_out_of_memory"
+    assert result["scans"][1]["status"] == "failed"

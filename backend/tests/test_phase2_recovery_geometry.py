@@ -6,6 +6,8 @@ from phase2_recovery_geometry import (
     align_recovery_depth_to_references,
     refine_pose_against_references,
     select_recovery_anchors,
+    score_cloud_overlap_for_anchors,
+    select_recovery_anchor_sets,
     validate_depth_against_references,
 )
 
@@ -81,6 +83,58 @@ def test_anchor_selection_brackets_target_and_rejects_weak_recovered_anchors():
     assert names[1] not in selected_names
     assert selected_names[:2] == [names[3], names[5]]
     assert all(row["reliability"] == "original_depth_accepted" for row in selected[:2])
+
+
+def test_preview_scoring_requires_depth_consistent_registered_view(tmp_path):
+    height, width = 32, 40
+    K = np.asarray([[30.0, 0, 19.5], [0, 30.0, 15.5], [0, 0, 1]])
+    c2w = np.eye(4)
+    depth = np.full((height, width), 3.0, dtype=np.float32)
+    v, u = np.mgrid[:height, :width]
+    points = np.column_stack((
+        (u.ravel() - K[0, 2]) * depth.ravel() / K[0, 0],
+        (v.ravel() - K[1, 2]) * depth.ravel() / K[1, 1],
+        depth.ravel(),
+    ))
+    good_path, bad_path = tmp_path / "good.npy", tmp_path / "bad.npy"
+    np.save(good_path, depth)
+    np.save(bad_path, np.full_like(depth, 10.0))
+
+    scores = score_cloud_overlap_for_anchors(
+        points, c2w, K, (width, height), [
+            {"name": "good.jpg", "c2w": c2w, "K": K, "depth_path": good_path,
+             "image_size": (width, height)},
+            {"name": "bad.jpg", "c2w": c2w, "K": K, "depth_path": bad_path,
+             "image_size": (width, height)},
+        ],
+    )
+
+    assert scores["good.jpg"]["overlap_ratio"] == pytest.approx(1.0)
+    assert scores["good.jpg"]["support_pixels"] >= 8
+    assert "bad.jpg" not in scores
+
+
+def test_recovery_anchor_alternatives_are_four_and_require_spatial_spread():
+    names = [f"anchor_{index}.jpg" for index in range(6)]
+    centers = [
+        [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0],
+    ]
+    poses = {name: _pose(center) for name, center in zip(names, centers)}
+    scores = {name: {"support_pixels": 100 - index, "overlap_ratio": 0.8 - index * 0.01}
+              for index, name in enumerate(names)}
+
+    alternatives = select_recovery_anchor_sets(names, poses, scores, max_sets=2)
+    collinear = {name: _pose([index * 0.1, 0.0, 0.0]) for index, name in enumerate(names[:4])}
+    rejected = select_recovery_anchor_sets(
+        names[:4], collinear,
+        {name: scores[name] for name in names[:4]}, max_sets=1,
+    )
+
+    assert len(alternatives) == 2
+    assert all(len(anchor_set) == 4 for anchor_set in alternatives)
+    assert alternatives[0] != alternatives[1]
+    assert rejected == [names[:4]]
 
 
 def test_depth_validation_uses_multiple_heldout_maps_without_feature_matches():

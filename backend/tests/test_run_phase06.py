@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -37,7 +38,7 @@ def _stub_pipeline(monkeypatch, scan: Path, topology: dict, pipeline_code: int =
         assert (staged_scan / "mesh_elaboration_steps").is_dir()
         calls["finalize"] = staged_scan
 
-    def assemble(staged_scan: Path, elements_dir: Path) -> dict:
+    def assemble(staged_scan: Path, elements_dir: Path, diagnostics_dir: Path) -> dict:
         assert elements_dir == staged_scan / "mesh_elaboration_steps" / "elements"
         elements_dir.mkdir()
         (elements_dir / "walls.ply").write_bytes(b"element")
@@ -161,9 +162,79 @@ def test_runner_preserves_unmanaged_output_directory(tmp_path: Path, monkeypatch
 def test_runner_fails_before_finalization_when_step_1_to_3_fail(tmp_path: Path, monkeypatch) -> None:
     scan = tmp_path / "scan_0"
     scan.mkdir()
-    _stub_pipeline(monkeypatch, scan, _valid_topology(), pipeline_code=1)
+    calls = _stub_pipeline(monkeypatch, scan, _valid_topology(), pipeline_code=1)
 
     with pytest.raises(RuntimeError, match="Steps 1–3 failed"):
         run_phase06_module.run_phase06(scan)
 
     assert not (scan / "mesh_elaboration").exists()
+    diagnostics = scan / "mesh_elaboration_diagnostics"
+    assert calls["pipeline"]["wall_diagnostics_dir"] == diagnostics / "wall_enclosure"
+    failure, = diagnostics.glob("failed_builds/*/failure.json")
+    assert json.loads(failure.read_text())["step"] == "Steps 1–3"
+    assert not list(scan.glob(".phase06_build_*"))
+
+
+def test_partial_build_is_recorded_and_retries_failed_scan(tmp_path, monkeypatch):
+    scans = [tmp_path / "scan_0", tmp_path / "scan_1"]
+    for scan in scans:
+        _old_delivery(scan)
+    monkeypatch.setattr(run_phase06_module, "discover_scans", lambda _: scans)
+    attempts = []
+
+    def build(scan):
+        attempts.append(scan)
+        if scan == scans[1] and attempts.count(scan) == 1:
+            raise ValueError("open walls")
+        return {"topology": _valid_topology(), "element_ply_count": 1,
+                "elements_dir": "elements", "complete_ply": "complete.ply"}
+
+    monkeypatch.setattr(run_phase06_module, "run_phase06", build)
+    args = ["--workspace", str(tmp_path)]
+    assert run_phase06_module.main(args) == 1
+    stats = run_phase06_module.read_pipeline_stats(tmp_path)["mesh_elaboration"]
+    assert stats["status"] == "partial"
+    assert stats["failed_scans"] == ["scan_1"]
+    assert stats["frames_processed"] == 1
+    assert run_phase06_module.main(args) == 0
+    assert attempts == [*scans, scans[1]]
+
+
+def test_floor_projected_delivery_survives_later_geometry_failure(tmp_path, monkeypatch):
+    import numpy as np
+    import trimesh
+    from floor_projected_closure import build_floor_projected_shell
+
+    scan = tmp_path / "scan_0"
+    scan.mkdir()
+    _stub_pipeline(monkeypatch, scan, _valid_topology())
+
+    def rebuild(**kwargs):
+        output = kwargs["output_dir"]
+        output.mkdir(parents=True)
+        floor = trimesh.Trimesh(
+            vertices=[[0, 0, 0], [3, 0, 0], [3, 0, 2], [0, 0, 2]],
+            faces=[[0, 2, 1], [0, 3, 2]], process=False,
+        )
+        floor.export(output / "floor_inst000.ply")
+        (output / "structural_instances_manifest.json").write_text(json.dumps({
+            "instances": [{"role": "floor", "file_name": "floor_inst000.ply"}],
+        }))
+        manifest = build_floor_projected_shell(output, output / "wall_enclosing_shell.ply")
+        (output / "wall_planes_manifest.json").write_text(json.dumps(manifest))
+        return 0
+
+    def fail(_):
+        raise ValueError("step 4 support contour collapsed")
+
+    monkeypatch.setattr(run_phase06_module, "run_pipeline_for_scene", rebuild)
+    monkeypatch.setattr(run_phase06_module, "finalize_single_elements", fail)
+    result = run_phase06_module.run_phase06(scan)
+
+    assert result["refinement_fallback"]["step"] == "Step 4"
+    assert result["floor_projected_closure"]["inferred_panel_count"] == 4
+    assert result["topology"]["nonmanifold_edge_count"] == 0
+    elements = Path(result["elements_dir"])
+    assert {path.name for path in elements.iterdir()} == {"walls.ply", "floor_level_000_area_000.ply"}
+    floor = trimesh.load(elements / "floor_level_000_area_000.ply", process=False)
+    assert np.all(floor.face_normals[:, 1] > 0)

@@ -101,8 +101,10 @@ def validate_door_crossing(scene, vertices, faces, panel, start, end, crossing_c
         width = float(panel['panel_dimensions_m']['width'])
         tangent = np.cross([0., 1., 0.], normal)
         tangent /= np.linalg.norm(tangent)
+        margin_w = max(0.0, width / 2 - .15)
+        margin_h = max(0.0, height / 2 - .15)
         if (not np.isfinite(center).all() or abs(np.dot(offset, normal)) > 1e-6
-                or abs(np.dot(offset, tangent)) > width / 2 - .15 or abs(offset[1]) > height / 2 - .15):
+                or abs(np.dot(offset, tangent)) > margin_w or abs(offset[1]) > margin_h):
             raise ValueError('Door crossing lies outside the designated panel')
     start, end = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
     direction = end - start

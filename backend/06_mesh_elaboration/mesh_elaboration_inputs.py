@@ -170,7 +170,6 @@ def resolve_scene_size_file(scene: Path, scene_size_file: Path | None = None) ->
     for cand in (
         scene / "depth" / "scene_size.txt",
         scene / "scene_size.json",
-        scene / "metric_scale.json",
     ):
         if cand.is_file():
             return cand

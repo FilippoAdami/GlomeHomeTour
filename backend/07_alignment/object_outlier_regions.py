@@ -117,13 +117,15 @@ def _build_exterior_surface(scan, transform: np.ndarray) -> dict[str, Any]:
         "scene": _make_ray_scene(triangles),
     }
     probes = []
+    ceiling_y = float(np.max(triangles[:, :, 1]))
     for floor in floors:
         polygons = [Polygon(triangle[:, [0, 2]]) for triangle in floor.vertices[floor.faces]]
         polygons = [polygon for polygon in polygons if polygon.area > 1e-9]
         if polygons:
             point = unary_union(polygons).representative_point()
             y = float(np.median(floor.vertices[:, 1]))
-            probes.extend(([point.x, y + 1.0, point.y], [point.x, y - 0.1, point.y]))
+            up_offset = min(1.0, max(0.05, 0.5 * (ceiling_y - y)))
+            probes.extend(([point.x, y + up_offset, point.y], [point.x, y - 0.1, point.y]))
     probe_distances = _signed_outside_distance(np.asarray(probes, dtype=np.float32), surface)
     if np.any(probe_distances[0::2] > OUTSIDE_EPSILON_M) or np.any(probe_distances[1::2] <= DEPTH_LIMIT_M):
         raise AssertionError(f"{scan.info.scan_id} regularized exterior face orientation check failed: {probe_distances.tolist()}")

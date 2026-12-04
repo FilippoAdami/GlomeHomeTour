@@ -194,10 +194,22 @@ standalone script that can be run, inspected and resumed on its own:
 | # | Step | Script | Writes |
 | --- | --- | --- | --- |
 | 0 | extract | `Utilities/step_extract.py` | `images/`, `00_ingestion/transforms.json` |
-| 1 | colmap | `01_poses_refinment/step_colmap.py` | For each scan: filtered `images/` and aligned `sparse/0/`; COLMAP outputs are temporary otherwise. |
-| 2 | depth | `02_depth_estimation/step_depth.py` | `02_depth_estimation/depth/depth_maps/`, `normal_maps/`, `points3D_depth.ply` |
-| 3 | train | `03_FastGS_DNSplatter/step_train.py` | `current_scene/scan_N/gaussian_splat/checkpoint.pt`, `current_scene/scan_N/gaussian_splat/gaussian_splat.ply` |
-| 4 | mesh | `04_3DGS_to_mesh/step_mesh.py` | `<scan>/{mesh.ply,mesh.json,mesh_log.txt,mesh_stats.json}` plus sealed siblings under `<scan>/gaussian_splat/` |
+| 1 | panoptic2d | `05_semantic_segmentation/step_panoptic2d.py` | `scan_N/segmentation/panoptic_data/` (`npz_data/`, `overlays/`, `dinov2_image_embeddings.npy`) |
+| 2 | colmap | `01_poses_refinment/step_colmap.py` | For each scan: filtered `images/` and aligned `sparse/0/`; COLMAP outputs are temporary otherwise. |
+| 3 | depth | `02_depth_estimation/step_depth.py` | `depth/{depth_maps,normal_maps}/`, `depth/points3D_depth.ply`, `depth/depth_alignment.json` |
+| 4 | train | `03_FastGS_DNSplatter/step_train.py` | `current_scene/scan_N/gaussian_splat/checkpoint.pt`, `current_scene/scan_N/gaussian_splat/gaussian_splat.ply` |
+| 5 | mesh | `04_3DGS_to_mesh/step_mesh.py` | `<scan>/{mesh.ply,mesh.json,mesh_log.txt,mesh_stats.json}` plus sealed siblings under `<scan>/gaussian_splat/` |
+| 6 | segmentation | `05_semantic_segmentation/step_segmentation.py` | `<scan>/segmentation/` (`mesh_segmented.ply`, `class_metadata.json`, `segmentation.json`, `Instances PLYs/`, `non_structural_similarity/`) |
+| 7 | mesh_elaboration | `06_mesh_elaboration/run_phase06.py` | `<scan>/mesh_elaboration/{complete.ply,elements/*.ply}` |
+| 8 | alignment | `07_alignment/step_alignment.py` | `multi_room_alignment/` (`scans/`, `objects/`, `stats/phase07_timing_report.json`, `stats/aligned_scans_transforms.json`) |
+| 9 | floor_plans | `08_artifacts_generation/generate_floor_plans.py` | `artifacts/Generate Floor Plans/` (`generate_floor_plans_manifest.json`, floor meshes, projections, SVGs, measurements) |
+| 10 | best_views | `08_artifacts_generation/extract_best_views.py` | `artifacts/Extract Best Views/` (`extract_best_views_manifest.json`, selected photo galleries) |
+| 11 | pictures_360 | `08_artifacts_generation/generate_360_pictures.py` | `artifacts/Generate 360 Pictures/` (`generate_360_pictures_manifest.json`, equirectangular panoramas) |
+| 12 | interactive_viewer | `08_artifacts_generation/generate_interactive_viewer.py` | `artifacts/Generate Interactive Viewer/` (`generate_interactive_viewer_manifest.json`, `tour.json`, `index.html`) |
+| 13 | cinematic_flythrough | `08_artifacts_generation/generate_cinematic_flythrough.py` | `artifacts/Generate Cinematic Flythrough/` (`generate_cinematic_flythrough_manifest.json`, preview & final videos) |
+| 14 | possible_views | `08_artifacts_generation/generate_possible_views.py` | `artifacts/Generate Possible Views/` (`generate_possible_views_manifest.json`, orthographic cutaway views) |
+
+All Stages 00–08 are sequenced directly by `run_pipeline.py` (with `--from-step`, `--to-step`, `--only-step`, and `--force` support). During execution, `run_pipeline.py` incrementally writes and flushes `<workspace>/pipeline_log.txt` (combined master log), `<workspace>/pipeline_logs/<step>.log` (per-step logs), `<workspace>/pipeline_stats.json`, and `<workspace>/pipeline_summary.txt` after every step.
 
 Most steps preserve rejected data in their own discard folders. The COLMAP step
 removes unregistered or low-feature images in place and prunes the model to
@@ -219,9 +231,53 @@ Most steps write `<name>_log.txt` and `<name>_stats.json` alongside `pipeline_st
 
 ## 8. Execution & Verification
 
-### Running Pipeline Stages Separately (from `~/GlomeHomeTour`)
+### Running Each Phase Separately via `run_pipeline.py` (from `backend/`)
 
-Each stage can be executed as a standalone script against the active workspace:
+All Stages 00–08 are wired into `run_pipeline.py` and can be run individually (using `--only-step`) or as step ranges (`--from-step` / `--to-step`) against an existing workspace (`--workspace current_scene`, add `--force` to recompute a completed step):
+
+```bash
+# Phase 00 — Ingestion & extraction
+.venv/bin/python run_pipeline.py --only-step extract --workspace current_scene
+
+# Phase 05 (Part 1) — Batched 2D panoptic segmentation & DINOv2 embeddings
+.venv/bin/python run_pipeline.py --only-step panoptic2d --workspace current_scene
+
+# Phase 01 — COLMAP pose refinement & metric calibration
+.venv/bin/python run_pipeline.py --only-step colmap --workspace current_scene --force
+
+# Phase 02 — Registered-only multiview depth & dense cloud
+.venv/bin/python run_pipeline.py --only-step depth --workspace current_scene
+
+# Phase 03 — 3D Gaussian Splatting training
+.venv/bin/python run_pipeline.py --only-step train --workspace current_scene
+
+# Phase 04 — TSDF mesh extraction & sealing
+.venv/bin/python run_pipeline.py --only-step mesh --workspace current_scene
+
+# Phase 05 (Part 2) — 3D semantic projection & panoptic clustering
+.venv/bin/python run_pipeline.py --only-step segmentation --workspace current_scene
+
+# Phase 06 — Structural mesh elaboration (walls, floors, ceilings, slabs, assembly)
+.venv/bin/python run_pipeline.py --only-step mesh_elaboration --workspace current_scene
+
+# Phase 07 — Unified scan & object alignment, panels, doors, and windows
+.venv/bin/python run_pipeline.py --only-step alignment --workspace current_scene
+
+# Phase 08 — All artifact generation steps together (Steps 9–14)
+.venv/bin/python run_pipeline.py --from-step floor_plans --to-step possible_views --workspace current_scene
+
+# Phase 08 — Or each artifact macro step individually:
+.venv/bin/python run_pipeline.py --only-step floor_plans --workspace current_scene
+.venv/bin/python run_pipeline.py --only-step best_views --workspace current_scene
+.venv/bin/python run_pipeline.py --only-step pictures_360 --workspace current_scene
+.venv/bin/python run_pipeline.py --only-step interactive_viewer --workspace current_scene
+.venv/bin/python run_pipeline.py --only-step cinematic_flythrough --workspace current_scene
+.venv/bin/python run_pipeline.py --only-step possible_views --workspace current_scene
+```
+
+### Running Pipeline Stages Separately as Standalone Scripts (from `~/GlomeHomeTour`)
+
+Each stage can also be executed directly as a standalone script against the active workspace:
 
 ```bash
 # Stage 0: Ingestion (Quality filter, blur rejection, VIO timestamp sync)
@@ -238,6 +294,15 @@ backend/.venv/bin/python backend/03_FastGS_DNSplatter/step_train.py --workspace 
 
 # Stage 4: Mesh Extraction (3DGS to Mesh)
 backend/.venv/bin/python backend/04_3DGS_to_mesh/step_mesh.py --workspace backend/current_scene
+
+# Stage 5: 3D Semantic Segmentation
+backend/.venv/bin/python backend/05_semantic_segmentation/step_segmentation.py --workspace backend/current_scene
+
+# Stage 6: Structural Mesh Elaboration
+backend/.venv/bin/python backend/06_mesh_elaboration/run_phase06.py --workspace backend/current_scene
+
+# Stage 7: Unified Scan & Object Alignment
+backend/.venv/bin/python backend/07_alignment/step_alignment.py --workspace backend/current_scene
 
 # End-to-End Execution via Orchestrator:
 backend/.venv/bin/python backend/run_pipeline.py <path_to_zip_or_dir> --workspace backend/current_scene

@@ -82,7 +82,12 @@ def _aabb_overlap(first: np.ndarray, second: np.ndarray) -> dict[str, Any] | Non
 
 def _read_associations(scene_dir: Path) -> list[dict[str, Any]]:
     associations = []
-    for scan_dir in sorted(scene_dir.glob("scan_*")):
+    scan_dirs = sorted(
+        (p for p in scene_dir.iterdir()
+         if p.is_dir() and (p.name.startswith("scan_") or (p / "mesh.ply").is_file())),
+        key=lambda p: (int("".join(filter(str.isdigit, p.name)) or 999999), p.name),
+    )
+    for scan_dir in scan_dirs:
         path = scan_dir / "segmentation" / "non_structural_similarity" / "valid_instance_associations.json"
         if not path.is_file():
             continue
@@ -244,13 +249,71 @@ def _panel_from_instance(
     return panel, details
 
 
+def _reconstruct_aligned_objects_manifest(scene_dir: Path, alignment_dir: Path) -> dict[str, Any]:
+    """Rebuild minimal aligned_objects_manifest entries from aligned/objects/ when stats manifest was cleaned up."""
+    objects: list[dict[str, Any]] = []
+    objects_dir = alignment_dir / "objects"
+    if not objects_dir.is_dir():
+        return {"schema_version": "1.0.0", "total_objects": 0, "objects": objects}
+
+    for scan_objects_dir in sorted(p for p in objects_dir.iterdir() if p.is_dir()):
+        scan_id = scan_objects_dir.name
+        scan_dir = scene_dir / scan_id
+        door_categories: dict[tuple[int, int], dict[str, Any]] = {}
+        seg_manifest = scan_dir / "segmentation" / "segmentation.json"
+        if seg_manifest.is_file():
+            try:
+                seg_data = json.loads(seg_manifest.read_text(encoding="utf-8"))
+                door_categories = {
+                    (int(item["class_id"]), int(item["instance_index"]) - 1): item
+                    for item in seg_data.get("door_instances", [])
+                }
+            except (OSError, ValueError, KeyError):
+                door_categories = {}
+
+        for class_dir in sorted(p for p in scan_objects_dir.iterdir() if p.is_dir()):
+            if class_dir.name.endswith("_object"):
+                parts = class_dir.name.split("_")
+                if len(parts) < 2 or not parts[1].isdigit():
+                    continue
+                class_id = int(parts[1])
+                source_dir = scan_dir / "segmentation" / "3d_masks" / class_dir.name
+            elif class_dir.name.isdigit():
+                class_id = int(class_dir.name)
+                source_dir = scan_dir / "segmentation" / "Instances PLYs" / "Non-Structural" / class_dir.name
+            else:
+                continue
+
+            for inst_ply in sorted(class_dir.glob("instance_*.ply")):
+                try:
+                    instance_idx = int(inst_ply.stem.removeprefix("instance_")) - 1
+                except ValueError:
+                    continue
+                row: dict[str, Any] = {
+                    "scan_id": scan_id,
+                    "class_id": class_id,
+                    "category": class_dir.name,
+                    "source_instance_path": str(source_dir / inst_ply.name),
+                    "global_instance_path": str(inst_ply),
+                }
+                door = door_categories.get((class_id, instance_idx))
+                if door:
+                    row["category"] = str(door.get("category", "door"))
+                    row["text_class_id"] = int(door.get("text_class_id", 1))
+                objects.append(row)
+    return {"schema_version": "1.0.0", "total_objects": len(objects), "objects": objects}
+
+
 def generate_aligned_window_panel_artifacts(scene_dir: Path, alignment_dir: Path) -> tuple[Path, Path, int]:
     """Generate isolated, auditable panels from Phase 05 accepted window instances."""
     scene_dir, alignment_dir = Path(scene_dir), Path(alignment_dir)
     work_dir = alignment_dir / "window_panel_pipeline"
     stats_dir = alignment_dir / "stats"
     manifest_path = stats_dir / "aligned_objects_manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    else:
+        manifest = _reconstruct_aligned_objects_manifest(scene_dir, alignment_dir)
     shutil.rmtree(work_dir, ignore_errors=True)
     work_dir.mkdir(parents=True, exist_ok=True)
     manifest_by_key = {}

@@ -7,7 +7,8 @@ import numpy as np
 import open3d as o3d
 import pytest
 import trimesh
-from shapely.geometry import Polygon
+from shapely.geometry import Polygon, box
+from shapely.ops import unary_union
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "06_mesh_elaboration"))
 import regularize_ceiling_planes as ceiling_fitting
@@ -27,6 +28,22 @@ from regularize_ceiling_planes import (
 )
 from fill_mesh_holes import export_ply_with_face_attributes
 from structural_geometry import polygon_triangles
+
+
+def test_ceiling_partition_repair_fills_sampling_holes_and_preserves_shared_outline():
+    support = box(0, 0, 4, 3)
+    left = box(0, 0, 1, 3).difference(unary_union([
+        box(0.5, y, 0.53, y + 0.03) for y in np.arange(0.1, 2.9, 0.1)
+    ]))
+    records = [
+        {"group": {"group_id": i}, "source": {"projected_footprint": observed}}
+        for i, observed in enumerate((left, box(1, 0, 4, 3)))
+    ]
+    repaired = ceiling_fitting._regularized_ceiling_partition(support, records)
+    first, second = [region for _, region in repaired]
+    assert first.equals(box(0, 0, 1, 3))
+    assert first.intersection(second).area == 0
+    assert first.union(second).equals(support)
 
 
 def test_associated_ceiling_keeps_natural_gap_and_only_lifts_to_ten_cm_when_needed():

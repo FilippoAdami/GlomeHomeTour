@@ -10,6 +10,13 @@ from PIL import Image, ImageDraw, ImageFont
 from generate_interactive_viewer import project
 
 
+def _load_font(size: int):
+    try:
+        return ImageFont.truetype('DejaVuSans-Bold.ttf', size)
+    except OSError:
+        return ImageFont.load_default()
+
+
 class AnimatedMinimap:
     def __init__(self, viewer_dir, tour, flight, floors, width, hfov_deg=70):
         self.flight = flight
@@ -17,11 +24,12 @@ class AnimatedMinimap:
         self.hfov = math.radians(hfov_deg)
         self.size = max(80, round(width * .42))
         self.index = -1
+        self.cut_frames = set(flight.get('cut_frames', []))
         self.checkpoints = {c['number']: c for c in tour['cameras']}
         self.events = {event['frame']: self.checkpoints[event['number']]
                        for event in flight['checkpoints']}
         self.plans, self.grids, self.progress, self.markers = {}, {}, {}, {}
-        self.font = ImageFont.truetype('DejaVuSans-Bold.ttf', max(9, round(self.size * .055)))
+        self.font = _load_font(max(9, round(self.size * .055)))
         for level in tour['levels']:
             name = level['name']
             info = level['styles']['objects']
@@ -32,14 +40,13 @@ class AnimatedMinimap:
             draw = ImageDraw.Draw(layer)
             coords = [self.pixel(p, name) for p in flight['camera_to_world'][:, :3, 3]]
             start = None
-            for i, floor in enumerate(self.floors):
+            for i, floor in enumerate([*self.floors, None]):
+                if start is not None and (floor != name or i in self.cut_frames):
+                    if i - start > 1:
+                        draw.line(coords[start:i], fill=(20, 100, 230, 85), width=max(2, self.size // 90), joint='curve')
+                    start = None
                 if floor == name and start is None:
                     start = i
-                if start is not None and (floor != name or i == len(self.floors) - 1):
-                    end = i if floor != name else i + 1
-                    if end - start > 1:
-                        draw.line(coords[start:end], fill=(20, 100, 230, 85), width=max(2, self.size // 90), joint='curve')
-                    start = None
             background = Image.alpha_composite(background.convert('RGBA'), layer)
             self.plans[name] = background
             self.progress[name] = Image.new('RGBA', (self.size, self.size))
@@ -56,7 +63,7 @@ class AnimatedMinimap:
         for i in range(self.index + 1, index + 1):
             floor = self.floors[i]
             position = self.flight['camera_to_world'][i, :3, 3]
-            if i and self.floors[i-1] == floor:
+            if i and i not in self.cut_frames and self.floors[i-1] == floor:
                 previous = self.flight['camera_to_world'][i-1, :3, 3]
                 draw = ImageDraw.Draw(self.progress[floor])
                 draw.line([self.pixel(previous, floor), self.pixel(position, floor)],

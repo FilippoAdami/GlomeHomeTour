@@ -167,10 +167,67 @@ def _write_merged_floor(path: Path, items: list[dict], include_surface_roles: bo
         raise OSError(f"Could not write aggregated floor PLY: {path}")
 
 
-def group_floor_instances(instances_dir: Path, scene_size_file: Path) -> Path:
-    floor_count = read_floor_count(scene_size_file)
+def _infer_floor_count(instances: list[dict], min_gap_m: float = 1.2) -> int:
+    """Infer floor level count from extracted floor heights separated by >= min_gap_m."""
+    if not instances:
+        return 1
+    heights = sorted(float(item["height"]) for item in instances)
+    count = 1
+    anchor = heights[0]
+    for height in heights[1:]:
+        if height - anchor >= min_gap_m:
+            count += 1
+            anchor = height
+    return count
+
+
+def _resolve_optional_floor_count(path: Path | None, instances: list[dict]) -> int:
+    if path is None or not path.is_file():
+        inferred = _infer_floor_count(instances)
+        print(
+            f"Warning: no scene_size file provided; inferred {inferred} floor level(s) from extracted floor heights.",
+            file=sys.stderr,
+        )
+        return inferred
+    if path.suffix.lower() == ".json":
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected a JSON object with a 'floors' field in {path}")
+        if "floors" not in data or data.get("floors") is None:
+            inferred = _infer_floor_count(instances)
+            print(
+                f"Warning: 'floors' not present in {path}; inferred {inferred} floor level(s) from extracted floor heights.",
+                file=sys.stderr,
+            )
+            return inferred
+    else:
+        matches = [line.split(":", 1)[1].strip() for line in path.read_text(encoding="utf-8").splitlines()
+                   if line.split(":", 1)[0].strip() == "floors" and ":" in line]
+        if not matches:
+            inferred = _infer_floor_count(instances)
+            print(
+                f"Warning: no 'floors:' entry in {path}; inferred {inferred} floor level(s) from extracted floor heights.",
+                file=sys.stderr,
+            )
+            return inferred
+    return read_floor_count(path)
+
+
+def group_floor_instances(
+    instances_dir: Path,
+    scene_size_file: Path | None,
+    allow_fewer_instances: bool = False,
+) -> Path:
     instances = _load_instances(instances_dir, "floor", required=True)
+    floor_count = _resolve_optional_floor_count(scene_size_file, instances)
     ramps = _load_instances(instances_dir, "ramp", required=False)
+    if allow_fewer_instances and floor_count > len(instances) > 0:
+        print(
+            f"Warning: scene_size declares {floor_count} floor levels but only {len(instances)} "
+            f"floor instance(s) were extracted; clamping level count to {len(instances)}.",
+            file=sys.stderr,
+        )
+        floor_count = len(instances)
     groups = _height_groups(np.asarray([item["height"] for item in instances]), floor_count)
     output_dir = instances_dir / "intermediate_floor_levels"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -238,11 +295,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--instances-dir", type=Path, required=True,
                         help="Step 1 output directory containing the structural instance manifest and floor PLYs")
-    parser.add_argument("--scene-size-file", type=Path, required=True,
-                        help="scene_size.txt or JSON containing the expected floor count")
+    parser.add_argument("--scene-size-file", type=Path, default=None,
+                        help="Optional scene_size.txt or JSON containing the expected floor count")
+    parser.add_argument("--allow-fewer-instances", action="store_true",
+                        help="clamp declared floor count to the number of extracted floor instances when fewer exist")
     args = parser.parse_args(argv)
     try:
-        group_floor_instances(args.instances_dir, args.scene_size_file)
+        group_floor_instances(
+            args.instances_dir,
+            args.scene_size_file,
+            allow_fewer_instances=args.allow_fewer_instances,
+        )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"Error: Could not group floor instances: {exc}", file=sys.stderr)
         return 1

@@ -28,8 +28,10 @@ def _smallest_eigpair_3x3(cov: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
 
     cov: (N, 3, 3). Returns (eigenvalue (N,), eigenvector (N, 3)).
     """
-    a11, a22, a33 = cov[:, 0, 0], cov[:, 1, 1], cov[:, 2, 2]
-    a12, a13, a23 = cov[:, 0, 1], cov[:, 0, 2], cov[:, 1, 2]
+    trace = (cov[:, 0, 0] + cov[:, 1, 1] + cov[:, 2, 2]).clamp_min(1e-18)
+    cov_n = cov / trace[:, None, None]
+    a11, a22, a33 = cov_n[:, 0, 0], cov_n[:, 1, 1], cov_n[:, 2, 2]
+    a12, a13, a23 = cov_n[:, 0, 1], cov_n[:, 0, 2], cov_n[:, 1, 2]
 
     q = (a11 + a22 + a33) / 3.0
     b11, b22, b33 = a11 - q, a22 - q, a33 - q
@@ -59,8 +61,8 @@ def _smallest_eigpair_3x3(cov: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     best = norms.argmax(dim=-1)  # (N,)
     vec = cands[torch.arange(cands.shape[0], device=cov.device), best]
 
-    degenerate = p2 < 1e-12  # near-isotropic covariance: no well-defined plane
-    eig_min = torch.where(degenerate, torch.zeros_like(eig_min), eig_min)
+    degenerate = (trace <= 1e-18) | (p2 < 1e-10)  # near-isotropic covariance: no well-defined plane
+    eig_min = torch.where(degenerate, torch.zeros_like(eig_min), eig_min * trace)
     vec = torch.where(degenerate[:, None], torch.zeros_like(vec), vec)
     return eig_min, vec
 

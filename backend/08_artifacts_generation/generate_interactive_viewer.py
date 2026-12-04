@@ -9,6 +9,8 @@ import logging
 import math
 import re
 import shutil
+import subprocess
+import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -96,6 +98,13 @@ def floor_geometry(records, alignment):
     return scene, points
 
 
+def _load_font(size: int):
+    try:
+        return ImageFont.truetype("DejaVuSans-Bold.ttf", size)
+    except OSError:
+        return ImageFont.load_default()
+
+
 def assign_floor(position, candidates):
     hits = []
     ray = o3d.core.Tensor([list(position) + [0, -1, 0]], dtype=o3d.core.Dtype.Float32)
@@ -103,9 +112,23 @@ def assign_floor(position, candidates):
         distance = float(scene.cast_rays(ray)["t_hit"].numpy()[0])
         if math.isfinite(distance) and distance > 0:
             hits.append((distance, name))
-    if not hits:
-        raise ValueError(f"No floor below camera at {position}")
-    return min(hits)[1]
+    if hits:
+        return min(hits)[1]
+    pos = np.asarray(position, dtype=np.float32)
+    fallback_hits = []
+    for name, _, points in candidates:
+        if points is None or not len(points):
+            continue
+        xz_dist = float(np.linalg.norm(points[:, [0, 2]] - pos[[0, 2]], axis=1).min())
+        if xz_dist > 0.75:
+            continue
+        floor_y_val = float(points[:, 1].mean())
+        if floor_y_val > pos[1] + 0.15:
+            continue
+        fallback_hits.append((round(max(0.0, pos[1] - floor_y_val), 3), xz_dist, name))
+    if fallback_hits:
+        return min(fallback_hits)[2]
+    raise ValueError(f"No floor below camera at {position}")
 
 
 def crop_for(points, grid):
@@ -189,7 +212,7 @@ def number_cameras(cameras, scan_starts, door_centers):
 def marked_plan(image, cameras, style, current=None, crop=None):
     image = image.copy().convert("RGB")
     draw = ImageDraw.Draw(image, "RGBA")
-    font = ImageFont.truetype("DejaVuSans-Bold.ttf", 18)
+    font = _load_font(18)
     for camera in cameras:
         x, y = camera["pixels"][style]
         if camera["kind"] == "photo":
@@ -207,146 +230,212 @@ def marked_plan(image, cameras, style, current=None, crop=None):
     return image
 
 
-def generate(scene_dir):
+def _build_viewer(scene_dir, output):
     started = time.perf_counter()
-    scene_dir = Path(scene_dir).resolve()
     artifacts = scene_dir / "artifacts"
     plans, photos, panoramas = [artifacts / name for name in ("Generate Floor Plans", "Extract Best Views", "Generate 360 Pictures")]
-    manifests = [plans / "generate_floor_plans_manifest.json", photos / "extract_best_views_manifest.json", panoramas / "generate_360_pictures_manifest.json"]
-    plan_manifest, photo_manifest, pano_manifest = map(load_json, manifests)
-    for path, manifest in zip(manifests, (plan_manifest, photo_manifest, pano_manifest)):
-        if manifest.get("macro_step_status") != "complete":
-            raise ValueError(f"Upstream macro step is not complete: {path}")
-    alignment = Path(plan_manifest["alignment_dir"])
-    if alignment.resolve() != (scene_dir / "multi_room_alignment").resolve() or Path(photo_manifest["alignment_dir"]).resolve() != alignment.resolve() or Path(pano_manifest["alignment_dir"]).resolve() != alignment.resolve():
-        raise ValueError("Upstream artifacts refer to different scene alignments")
+    plan_path = plans / "generate_floor_plans_manifest.json"
+    plan_manifest = load_json(plan_path)
+    if plan_manifest.get("macro_step_status") not in {"complete", "partial"}:
+        raise ValueError(f"No usable floor plans: {plan_path}")
+    alignment = Path(plan_manifest["alignment_dir"]).resolve()
+    if alignment != (scene_dir / "multi_room_alignment").resolve():
+        raise ValueError("Floor plans refer to another scene alignment")
+
+    issues = []
+    manifests = [plan_path]
+
+    def omit(context, reason):
+        LOG.warning("%s: %s", context, reason)
+        issues.append({"product": context, "reason": str(reason)})
+
+    def optional_manifest(path, label):
+        if not path:
+            omit(label, "No current manifest was published")
+            return {}
+        try:
+            manifest = load_json(path)
+        except (OSError, ValueError) as error:
+            omit(label, error)
+            return {}
+        if manifest.get("macro_step_status") not in {None, "complete", "partial"}:
+            omit(label, f"Upstream status is {manifest.get('macro_step_status')}")
+            return {}
+        if manifest.get("macro_step_status") == "partial":
+            omit(label, "Upstream output is partial")
+        manifests.append(Path(path))
+        return manifest
+
+    photo_manifest = optional_manifest(photos / "extract_best_views_manifest.json", "photos")
+    pano_manifest = optional_manifest(panoramas / "generate_360_pictures_manifest.json", "panoramas")
+    for manifest in (photo_manifest, pano_manifest):
+        if manifest and Path(manifest["alignment_dir"]).resolve() != alignment:
+            raise ValueError("Upstream artifacts refer to different scene alignments")
     transform_path = alignment / "stats/aligned_scans_transforms.json"
-    if hashlib.sha256(transform_path.read_bytes()).hexdigest() != photo_manifest["source_transforms_sha256"]:
+    if photo_manifest and hashlib.sha256(transform_path.read_bytes()).hexdigest() != photo_manifest["source_transforms_sha256"]:
         raise ValueError("Photo selection refers to stale scan transforms; rerun Extract Best Views")
-    for path in (transform_path, plans / "floor_level_metadata.json", plans / "floor_level_meshes/floor_level_meshes_manifest.json"):
-        expected = pano_manifest.get("source_hashes", {}).get(str(path))
-        if expected is None or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise ValueError(f"Panoramas refer to missing or stale input: {path}; rerun Generate 360 Pictures")
-    panel_path = alignment / "stats/phase07_region_replacements.json"
-    panel_hash = pano_manifest.get("source_hashes", {}).get(str(panel_path))
-    if ((panel_hash is None and pano_manifest.get("schema_version", 0) >= 5 and panel_path.is_file())
-            or (panel_hash is not None and (not panel_path.is_file() or hashlib.sha256(panel_path.read_bytes()).hexdigest() != panel_hash))):
-        raise ValueError(f"Panoramas refer to missing or stale panel data: {panel_path}; rerun Generate 360 Pictures")
+    if pano_manifest:
+        for path in (transform_path, plans / "floor_level_metadata.json", plans / "floor_level_meshes/floor_level_meshes_manifest.json"):
+            expected = pano_manifest.get("source_hashes", {}).get(str(path))
+            if expected is None or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                raise ValueError(f"Panoramas refer to missing or stale input: {path}; rerun Generate 360 Pictures")
+        panel_path = alignment / "stats/phase07_region_replacements.json"
+        panel_hash = pano_manifest.get("source_hashes", {}).get(str(panel_path))
+        if ((panel_hash is None and pano_manifest.get("schema_version", 0) >= 5 and panel_path.is_file())
+                or (panel_hash is not None and (not panel_path.is_file() or hashlib.sha256(panel_path.read_bytes()).hexdigest() != panel_hash))):
+            raise ValueError(f"Panoramas refer to missing or stale panel data: {panel_path}; rerun Generate 360 Pictures")
     metadata = load_json(plans / "floor_level_metadata.json")
     projections = load_json(plans / "floor_level_projections/floor_level_projections_manifest.json")["projections"]
-    overlays = load_json(plans / "floorplan_instance_overlays/floorplan_instance_overlays_manifest.json")
-    measurements_path = Path(plan_manifest["floorplan_measurements_manifest"])
-    measurements = load_json(measurements_path)
-    manifests.append(measurements_path)
+    overlays = optional_manifest(plan_manifest.get("floorplan_instance_overlays_manifest"), "furnished floorplans")
+    measurements = optional_manifest(plan_manifest.get("floorplan_measurements_manifest"), "measurements")
     if overlays.get("furnished_views_measured"):
-        raise ValueError("Unmeasured furnished floorplans are missing; rerun Generate Floor Plans")
+        omit("furnished floorplans", "Unmeasured furnished floorplans are missing")
+        overlays = {}
     levels = {}
     for row in projections:
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", row["floor_level_name"]):
+        if not re.fullmatch(r"[A-Za-z0-9_+-]+", row["floor_level_name"]):
             raise ValueError(f"Invalid floor identity: {row['floor_level_name']}")
-        level = levels.setdefault(row["floor_level_name"], {"name": row["floor_level_name"], "styles": {}})
         style = {"sealed": "realistic", "regularized": "regularized"}.get(row["mesh_type"])
-        if style:
-            if style in level["styles"]:
-                raise ValueError(f"Duplicate {style} projection for {level['name']}")
-            level["styles"][style] = {"source": row["projection_image"], "grid": projection_grid(row)}
-    for row in overlays["floor_levels"]:
-        level = levels[row["floor_level_name"]]
-        level["styles"]["objects"] = {"source": row["output_svg"], "grid": level["styles"]["regularized"]["grid"]}
-    if not levels or any(set(level["styles"]) != set(STYLES) for level in levels.values()):
-        raise ValueError("Every floor must have all three plan styles")
+        if style is None:
+            continue
+        try:
+            grid = projection_grid(row)
+            with Image.open(row["projection_image"]) as image:
+                if image.size != (grid["width"], grid["height"]):
+                    raise ValueError("Floorplan dimensions do not match its projection grid")
+                image.load()
+        except (OSError, ValueError) as error:
+            omit(f"{row['floor_level_name']}/{style}", error)
+            continue
+        level = levels.setdefault(row["floor_level_name"], {"name": row["floor_level_name"], "styles": {}})
+        if style in level["styles"]:
+            raise ValueError(f"Duplicate {style} projection for {level['name']}")
+        level["styles"][style] = {"source": row["projection_image"], "grid": grid}
+    if not levels:
+        raise ValueError("No readable floorplan projections")
+    for row in overlays.get("floor_levels", []):
+        level = levels.get(row["floor_level_name"])
+        if level and "regularized" in level["styles"]:
+            level["styles"]["objects"] = {"source": row["output_svg"], "grid": level["styles"]["regularized"]["grid"]}
     measurement_sources = {}
-    for row in measurements["floor_levels"]:
+    for row in measurements.get("floor_levels", []):
         name = row["floor_level_name"]
-        if name not in levels or name in measurement_sources:
-            raise ValueError(f"Unexpected or duplicate measurement overlay for floor: {name}")
         grid = row["projection_grid"]
-        regularized = levels[name]["styles"]["regularized"]
-        if (Path(row["source_regularized_projection_png"]).resolve() != Path(regularized["source"]).resolve()
-                or any(not math.isclose(float(grid[key]), float(regularized["grid"][key]), rel_tol=1e-9, abs_tol=1e-9)
-                       for key in ("x_min", "z_max", "size", "width", "height"))):
-            raise ValueError(f"Measurement overlay grid does not match floor projection: {name}")
-        source = Path(row["overlay_png"])
-        with Image.open(source) as image:
-            if image.mode != "RGBA" or image.size != (grid["width"], grid["height"]):
-                raise ValueError(f"Invalid transparent measurement overlay: {source}")
-        measurement_sources[name] = row
-        levels[name]["measurements"] = {"grid": grid}
-    if set(measurement_sources) != set(levels):
-        raise ValueError("Every floor must have a measurement overlay")
+        regularized = levels.get(name, {}).get("styles", {}).get("regularized")
+        try:
+            if regularized is None or name in measurement_sources:
+                raise ValueError("Missing or duplicate reference floorplan")
+            if (Path(row["source_regularized_projection_png"]).resolve() != Path(regularized["source"]).resolve()
+                    or any(not math.isclose(float(grid[key]), float(regularized["grid"][key]), rel_tol=1e-9, abs_tol=1e-9)
+                           for key in ("x_min", "z_max", "size", "width", "height"))):
+                raise ValueError("Measurement overlay grid does not match floor projection")
+            source = Path(row["overlay_png"])
+            with Image.open(source) as image:
+                if image.mode != "RGBA" or image.size != (grid["width"], grid["height"]):
+                    raise ValueError(f"Invalid transparent measurement overlay: {source}")
+            measurement_sources[name] = row
+        except (OSError, ValueError, KeyError) as error:
+            omit(f"{name}/measurements", error)
     floor_groups = defaultdict(list)
     for floor in metadata["floor_planes"]:
-        if not all(re.fullmatch(r"[A-Za-z0-9_-]+", floor[key]) for key in ("scan_id", "floor_level_name")):
+        if not all(re.fullmatch(r"[A-Za-z0-9_+-]+", floor[key]) for key in ("scan_id", "floor_level_name")):
             raise ValueError(f"Invalid scan or floor identity: {floor['plane_id']}")
         floor_groups[(floor["scan_id"], floor["floor_level_name"])].append(floor)
-    geometries = {key: floor_geometry(records, alignment) for key, records in floor_groups.items()}
+    geometries = {}
+    for key, records in floor_groups.items():
+        if key[1] in levels:
+            try:
+                geometries[key] = floor_geometry(records, alignment)
+            except (OSError, ValueError, RuntimeError) as error:
+                omit("/".join(key), error)
+
     cameras = []
-    scan_starts = {}
-    for scan in photo_manifest["scans"]:
+    for scan in photo_manifest.get("scans", []):
         scan_id = scan["scan_id"]
+        scan_number(scan_id)
         if scan["status"] != "complete":
-            raise ValueError(f"Incomplete photo selection: {scan_id}")
-        scan_starts[scan_id] = scan_start_position(alignment, scan_id)
-        selection_path = Path(scan["selected_images"])
-        selection = load_json(selection_path)
-        if selection["scan_id"] != scan_id or selection["coordinate_frame"] != "phase07_aligned_world":
-            raise ValueError(f"Inconsistent photo selection: {selection_path}")
+            continue
+        try:
+            selection_path = Path(scan["selected_images"])
+            selection = load_json(selection_path)
+            if selection["scan_id"] != scan_id or selection["coordinate_frame"] != "phase07_aligned_world":
+                raise ValueError(f"Inconsistent photo selection: {selection_path}")
+            rows = selection["images"]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            omit(f"{scan_id}/photos", error)
+            continue
         candidates = [(name, *geometry) for (owner, name), geometry in geometries.items() if owner == scan_id]
-        for photo in selection["images"]:
-            position = np.asarray(photo["camera_to_world"], dtype=float)[:3, 3].tolist()
-            floor = assign_floor(position, candidates)
-            yaw, edges = photo_direction(photo)
-            image_path = selection_path.parent / photo["image"]
-            with Image.open(image_path) as image:
-                if image.size != (photo["width"], photo["height"]):
-                    raise ValueError(f"Photo dimensions do not match calibration: {image_path}")
-            cameras.append({"scan": scan_id, "floor": floor, "kind": "photo", "source_id": photo["image_id"],
-                            "position": position, "yaw": yaw, "edges": edges,
-                            "source": str(image_path)})
-    if pano_manifest.get("scans") is None:
-        raise ValueError("Missing panorama scan reports")
-    for scan in pano_manifest["scans"]:
+        for photo in rows:
+            try:
+                yaw, edges = photo_direction(photo)
+                position = np.asarray(photo["camera_to_world"], dtype=float)[:3, 3].tolist()
+                floor = assign_floor(position, candidates)
+                image_path = selection_path.parent / photo["image"]
+                with Image.open(image_path) as image:
+                    if image.size != (photo["width"], photo["height"]):
+                        raise ValueError(f"Photo dimensions do not match calibration: {image_path}")
+                    image.load()
+                cameras.append({"scan": scan_id, "floor": floor, "kind": "photo", "source_id": photo["image_id"],
+                                "position": position, "yaw": yaw, "edges": edges, "source": str(image_path)})
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                omit(f"{scan_id}/photo {photo.get('image_id')}", error)
+    for scan in pano_manifest.get("scans", []):
+        scan_id = scan["scan_id"]
+        scan_number(scan_id)
         for floor in scan["floors"]:
-            report_path = Path(floor["report"])
-            report = load_json(report_path)
-            scan_id, level = scan["scan_id"], floor["floor_level_name"]
-            if scan_id not in scan_starts:
-                scan_starts[scan_id] = scan_start_position(alignment, scan_id)
-            convention = report["panorama"]
-            if (report["scan_id"] != scan_id or report["floor_level_name"] != level or report["coordinate_frame"] != "phase07_aligned_world" or
-                    any(convention.get(key) != value for key, value in {"projection": "equirectangular", "longitude_zero": "+X", "positive_longitude": "+Z", "up": "+Y"}.items())):
-                raise ValueError(f"Inconsistent panorama geometry: {report_path}")
-            if (scan_id, level) not in geometries:
-                raise ValueError(f"No attributed floor for panorama report: {report_path}")
-            for point in report["points"]:
+            if floor.get("status") == "failed":
+                continue
+            level = floor["floor_level_name"]
+            label = f"{scan_id}/{level}/panoramas"
+            try:
+                report_path = Path(floor["report"])
+                report = load_json(report_path)
+                convention = report["panorama"]
+                if (report["scan_id"] != scan_id or report["floor_level_name"] != level
+                        or report["coordinate_frame"] != "phase07_aligned_world"
+                        or any(convention.get(key) != value for key, value in {
+                            "projection": "equirectangular", "longitude_zero": "+X",
+                            "positive_longitude": "+Z", "up": "+Y",
+                        }.items())):
+                    raise ValueError(f"Inconsistent panorama geometry: {report_path}")
                 candidates = [(level, *geometries[(scan_id, level)])]
-                if assign_floor(point["position_world"], candidates) != level:
-                    raise ValueError(f"Panorama has no support on its stated floor: {report_path}")
-                panorama_images = {}
-                for kind in ("gaussian", "mesh"):
-                    image_path = report_path.parent / point[f"{kind}_image"]
-                    with Image.open(image_path) as image:
-                        if image.size != (convention["width"], convention["height"]) or image.width != 2 * image.height:
-                            raise ValueError(f"Panorama dimensions do not match its metadata: {image_path}")
-                    panorama_images[kind] = image_path
-                cameras.append({"scan": scan_id, "floor": level, "kind": "panorama", "source_id": point["id"],
-                                "position": point["position_world"], "yaw": 0, "edges": [-math.pi/4, math.pi/4],
-                                "source": str(panorama_images["gaussian"]),
-                                "mesh_source": str(panorama_images["mesh"])})
+                points = report["points"]
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                omit(label, error)
+                continue
+            for point in points:
+                try:
+                    assign_floor(point["position_world"], candidates)
+                    panorama_images = {}
+                    for kind in ("gaussian", "mesh"):
+                        image_path = report_path.parent / point[f"{kind}_image"]
+                        with Image.open(image_path) as image:
+                            if image.size != (convention["width"], convention["height"]) or image.width != 2 * image.height:
+                                raise ValueError(f"Panorama dimensions do not match its metadata: {image_path}")
+                            image.load()
+                        panorama_images[kind] = image_path
+                    cameras.append({"scan": scan_id, "floor": level, "kind": "panorama", "source_id": point["id"],
+                                    "position": point["position_world"], "yaw": 0, "edges": [-math.pi/4, math.pi/4],
+                                    "source": str(panorama_images["gaussian"]), "mesh_source": str(panorama_images["mesh"])})
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    omit(f"{label}/{point.get('id')}", error)
     if not cameras:
-        raise ValueError("No cameras were selected")
-    for camera in cameras:
-        if (camera["scan"], camera["floor"]) not in geometries or camera["floor"] not in levels or not Path(camera["source"]).is_file():
-            raise ValueError(f"Missing or inconsistent camera input: {camera}")
-    scan_ids = sorted(scan_starts, key=scan_number)
-    door_centers = incoming_door_centers(alignment, scan_ids)
+        omit("camera views", "No usable photo or panorama; publishing the plans")
+    scan_ids = sorted({camera["scan"] for camera in cameras}, key=scan_number)
+    scan_starts = {}
+    for scan_id in scan_ids:
+        try:
+            scan_starts[scan_id] = scan_start_position(alignment, scan_id)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            omit(f"{scan_id}/capture start", error)
+            scan_starts[scan_id] = np.asarray(next(c["position"] for c in cameras if c["scan"] == scan_id))
+    try:
+        door_centers = incoming_door_centers(alignment, scan_ids) if scan_ids else {}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        omit("incoming door centers", error)
+        door_centers = {}
     number_cameras(cameras, scan_starts, door_centers)
-    for camera in cameras:
-        camera["pixels"] = {style: project(camera["position"], levels[camera["floor"]]["styles"][style]["grid"]) for style in STYLES}
-    output = artifacts / "Generate Interactive Viewer"
-    output.mkdir(parents=True, exist_ok=True)
     for name in ("assets", "static"):
-        shutil.rmtree(output / name, ignore_errors=True)
         (output / name).mkdir()
     for file in ("index.html", "viewer.js", "viewer.css"):
         shutil.copy2(STAGE / "interactive_viewer" / file, output / file)
@@ -356,26 +445,44 @@ def generate(scene_dir):
     index_path.write_text(index.replace('src="viewer.js"', f'src="{script_url}"'), encoding="utf-8")
     images = {}
     for level in levels.values():
-        dest = output / "assets" / f"{level['name']}_measurements.png"
-        row = measurement_sources[level["name"]]
-        grid = level["measurements"]["grid"]
-        flipped = _flip_measurements_vertically(row["measurements"], grid["height"])
-        _write_measurement_overlay_png(dest, flipped, grid["width"])
-        level["measurements"]["image"] = dest.relative_to(output).as_posix()
-        for style, info in level["styles"].items():
+        name = level["name"]
+        if name in measurement_sources:
+            row = measurement_sources[name]
+            grid = row["projection_grid"]
+            dest = output / "assets" / f"{name}_measurements.png"
+            try:
+                flipped = _flip_measurements_vertically(row["measurements"], grid["height"])
+                _write_measurement_overlay_png(dest, flipped, grid["width"])
+                level["measurements"] = {"grid": grid, "image": dest.relative_to(output).as_posix()}
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                omit(f"{name}/measurements", error)
+        for style, info in list(level["styles"].items()):
             source = Path(info["source"])
-            if not source.is_file():
-                raise FileNotFoundError(f"Missing floorplan: {source}")
-            dest = output / "assets" / f"{level['name']}_{style}.png"
+            dest = output / "assets" / f"{name}_{style}.png"
             if style == "objects":
-                image = Image.fromarray(_render_svg_png(source, info["grid"]["width"])[:, :, ::-1])
+                try:
+                    image = Image.fromarray(_render_svg_png(source, info["grid"]["width"])[:, :, ::-1])
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    omit(f"{name}/{style}", error)
+                    del level["styles"][style]
+                    continue
             else:
                 image = Image.open(source)
-            _flip_floorplan_vertically(image).save(dest)
-            image.close()
-            images[(level["name"], style)] = Image.open(dest).convert("RGB")
+            with image:
+                _flip_floorplan_vertically(image).save(dest)
+            with Image.open(dest) as plan_image:
+                images[(name, style)] = plan_image.convert("RGB")
             info["image"] = dest.relative_to(output).as_posix()
-            info["crops"] = {scan: crop_for(points, info["grid"]) for (scan, floor), (_, points) in geometries.items() if floor == level["name"]}
+            info["crops"] = {}
+            for (scan, floor), (_, points) in geometries.items():
+                if floor == name:
+                    try:
+                        info["crops"][scan] = crop_for(points, info["grid"])
+                    except ValueError as error:
+                        omit(f"{scan}/{name}/{style} minimap crop", error)
+    for camera in cameras:
+        camera["pixels"] = {style: project(camera["position"], info["grid"])
+                            for style, info in levels[camera["floor"]]["styles"].items()}
     for camera in cameras:
         source = Path(camera["source"])
         dest = output / "assets" / f"{camera['scan']}_{camera['number']:03d}{source.suffix.lower()}"
@@ -390,13 +497,15 @@ def generate(scene_dir):
         rows = [c for c in cameras if c["floor"] == level["name"]]
         plan_dir = output / "static" / "plans" / level["name"]
         plan_dir.mkdir(parents=True, exist_ok=True)
+        for style in level["styles"]:
+            marked_plan(images[(level["name"], style)], rows, style).save(plan_dir / f"{style}.png")
+        if "measurements" not in level:
+            continue
         measurement_grid = level["measurements"]["grid"]
         with Image.open(output / level["measurements"]["image"]) as source_overlay:
             source_overlay = source_overlay.convert("RGBA")
             for style, info in level["styles"].items():
                 plan = images[(level["name"], style)]
-                marked_plan(plan, rows, style).save(plan_dir / f"{style}.png")
-
                 grid = info["grid"]
                 scale = measurement_grid["size"] / grid["size"]
                 overlay = source_overlay.resize((max(1, round(measurement_grid["width"] * scale)), max(1, round(measurement_grid["height"] * scale))), Image.Resampling.BILINEAR)
@@ -409,8 +518,8 @@ def generate(scene_dir):
     for camera in cameras:
         level = levels[camera["floor"]]
         base = Image.open(output / camera["image"]).convert("RGB")
-        style = "objects"
-        crop = level["styles"][style]["crops"][camera["scan"]]
+        style = next(style for style in ("objects", "regularized", "realistic") if style in level["styles"])
+        crop = level["styles"][style]["crops"].get(camera["scan"])
         minimap = marked_plan(images[(camera["floor"], style)], [camera], style, current=camera, crop=crop)
         minimap.thumbnail((max(200, base.width // 4), max(160, base.height // 3)))
         result = base.copy()
@@ -419,38 +528,63 @@ def generate(scene_dir):
         x, y = base.width - minimap.width - pad, pad * 3
         draw.rectangle((x-4, y-4, x+minimap.width+4, y+minimap.height+4), fill="white")
         result.paste(minimap, (x, y))
-        font = ImageFont.truetype("DejaVuSans-Bold.ttf", max(18, base.width // 65))
+        font = _load_font(max(18, base.width // 65))
         draw.text((pad, pad), f"{camera['scan']}  camera {camera['number']}  |  {camera['floor']}", font=font, fill="white", stroke_width=2, stroke_fill="black")
         dest = output / "static" / camera["scan"] / f"{camera['number']:03d}_{camera['kind']}" / "standard.jpg"
         dest.parent.mkdir(parents=True, exist_ok=True)
         result.save(dest, quality=94, subsampling=0)
     data = {"levels": [{**level, "styles": {style: {k: v for k, v in info.items() if k != "source"} for style, info in level["styles"].items()}} for level in levels.values()],
             "cameras": [{k: versioned_asset_url(v, output) if k in {"image", "mesh_image"} else v
-                         for k, v in camera.items() if k not in {"source", "mesh_source"}} for camera in cameras], "styles": list(STYLES),
-            "measurement_warning": measurements["warning_text"]}
+                         for k, v in camera.items() if k not in {"source", "mesh_source"}} for camera in cameras], "styles": [style for style in STYLES if any(style in level["styles"] for level in levels.values())],
+            "measurement_warning": measurements.get("warning_text", "")}
     (output / "tour.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    result = {"schema_version": 1, "phase_status": "in_progress", "macro_step": "Generate Interactive Viewer", "macro_step_status": "complete", "source_manifests": [str(p) for p in manifests], "sources": [{"scan": c["scan"], "number": c["number"], "source": c["source"], **({"mesh_source": c["mesh_source"]} if "mesh_source" in c else {})} for c in cameras], "camera_order": "numeric scan ID; nearest camera to the incoming paired door first when available, then 3D distance from the scan's first timestamped capture pose; photos and panoramas share one continuous numbering sequence", "tour_data": "tour.json", "entry_point": "index.html", "static_dir": "static", "camera_count": len(cameras), "floor_count": len(levels), "elapsed_seconds": round(time.perf_counter()-started, 3)}
+    result = {"schema_version": 1, "phase_status": "in_progress", "macro_step": "Generate Interactive Viewer", "macro_step_status": "partial" if issues else "complete", "omitted_products": issues, "source_manifests": [str(p) for p in manifests], "sources": [{"scan": c["scan"], "number": c["number"], "source": c["source"], **({"mesh_source": c["mesh_source"]} if "mesh_source" in c else {})} for c in cameras], "camera_order": "numeric scan ID; nearest camera to the incoming paired door first when available, then 3D distance from the scan's first timestamped capture pose; photos and panoramas share one continuous numbering sequence", "tour_data": "tour.json", "entry_point": "index.html", "static_dir": "static", "camera_count": len(cameras), "floor_count": len(levels), "elapsed_seconds": round(time.perf_counter()-started, 3)}
     (output / "generate_interactive_viewer_manifest.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     LOG.info("Generated %s cameras on %s levels in %.2f s", len(cameras), len(levels), time.perf_counter()-started)
     return result
 
 
-def main():
+def generate(scene_dir):
+    scene_dir = Path(scene_dir).resolve()
+    artifacts = scene_dir / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    target = artifacts / "Generate Interactive Viewer"
+    manifest_name = "generate_interactive_viewer_manifest.json"
+    if target.is_symlink() or (target.exists() and not (target / manifest_name).is_file()):
+        raise ValueError(f"Refusing to replace unrelated output: {target}")
+    with tempfile.TemporaryDirectory(prefix=".viewer-", dir=artifacts) as temporary:
+        root = Path(temporary)
+        staged = root / "viewer"
+        staged.mkdir()
+        handler = logging.FileHandler(staged / "generate_interactive_viewer.log", encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        root_logger = logging.getLogger()
+        root_logger.addHandler(handler)
+        try:
+            result = _build_viewer(scene_dir, staged)
+        finally:
+            root_logger.removeHandler(handler)
+            handler.close()
+        previous = root / "previous"
+        if target.exists():
+            target.rename(previous)
+        try:
+            staged.rename(target)
+        except BaseException:
+            if previous.exists():
+                previous.rename(target)
+            raise
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scene-dir", type=Path, default=DEFAULT_SCENE)
-    args = parser.parse_args()
-    output = args.scene_dir.resolve() / "artifacts/Generate Interactive Viewer"
-    output.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[logging.StreamHandler(), logging.FileHandler(output / "generate_interactive_viewer.log")])
-    manifest = output / "generate_interactive_viewer_manifest.json"
-    manifest.write_text(json.dumps({"macro_step": "Generate Interactive Viewer", "macro_step_status": "running"}) + "\n")
-    try:
-        generate(args.scene_dir)
-    except Exception as error:
-        manifest.write_text(json.dumps({"macro_step": "Generate Interactive Viewer", "macro_step_status": "failed", "error": str(error)}) + "\n")
-        LOG.exception("Generate Interactive Viewer failed")
-        raise
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    generate(args.scene_dir)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

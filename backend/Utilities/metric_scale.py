@@ -7,8 +7,10 @@ from pathlib import Path
 import numpy as np
 
 ARCORE_SOURCE_FORMATS = {"arcore", "arcore_app_certified"}
-# shortcut: use only the earliest ten registered matches; extend this only after checking later ARCore drift.
+# shortcut: use at least the earliest ten registered matches, extending past stationary starts until enough motion is observed.
 SCALE_REFERENCE_FRAMES = 10
+MAX_SCALE_SEARCH_FRAMES = 80
+MAX_PAUSE_GAP_NS = 6_000_000_000
 MIN_ARCORE_BASELINE_M = 0.30
 MIN_ARCORE_STEP_M = 0.15
 MIN_SCALE_PAIRS = 6
@@ -78,25 +80,55 @@ def estimate_metric_scale(workspace: Path, transforms_path: Path | None = None) 
         except (KeyError, TypeError, ValueError, IndexError):
             continue
     matched.sort(key=lambda item: (item[0], item[1]))
-    reference_frames = matched[:SCALE_REFERENCE_FRAMES]
+    reference_frames = list(matched[:SCALE_REFERENCE_FRAMES])
+    search_limit = min(len(matched), MAX_SCALE_SEARCH_FRAMES)
+    usable_so_far = sum(
+        1
+        for a, b in zip(reference_frames, reference_frames[1:])
+        if (b[0] - a[0]) <= MAX_PAUSE_GAP_NS
+        and float(np.linalg.norm(a[2] - b[2])) >= MIN_ARCORE_STEP_M
+        and float(np.linalg.norm(a[3] - b[3])) > 1e-8
+    )
+    next_idx = len(reference_frames)
+    while next_idx < search_limit and usable_so_far < (MIN_SCALE_STEPS + 2):
+        prev_f = reference_frames[-1]
+        cur_f = matched[next_idx]
+        reference_frames.append(cur_f)
+        if (
+            (cur_f[0] - prev_f[0]) <= MAX_PAUSE_GAP_NS
+            and float(np.linalg.norm(prev_f[2] - cur_f[2])) >= MIN_ARCORE_STEP_M
+            and float(np.linalg.norm(prev_f[3] - cur_f[3])) > 1e-8
+        ):
+            usable_so_far += 1
+        next_idx += 1
+
     if len(reference_frames) < 4:
         return {"available": False, "reason": "fewer than four timestamp-matched TRACKING frames",
                 "source_format": source_format, "frames_used": [f[1] for f in reference_frames]}
 
     steps, step_reports = [], []
+    pause_indices: set[int] = set()
     for i, (first, second) in enumerate(zip(reference_frames, reference_frames[1:])):
+        delta_ns = second[0] - first[0]
         arcore_distance = float(np.linalg.norm(first[2] - second[2]))
         colmap_distance = float(np.linalg.norm(first[3] - second[3]))
+        if delta_ns > MAX_PAUSE_GAP_NS:
+            pause_indices.add(i)
+            status = "tracking_pause"
+        elif arcore_distance < MIN_ARCORE_STEP_M:
+            status = "too_short"
+        else:
+            status = "invalid_colmap_step"
         report = {
             "from_frame": first[1],
             "to_frame": second[1],
-            "delta_time_ns": second[0] - first[0],
+            "delta_time_ns": delta_ns,
             "arcore_distance_m": arcore_distance,
             "colmap_distance_units": colmap_distance,
             "meters_per_colmap_unit": None,
-            "status": "too_short" if arcore_distance < MIN_ARCORE_STEP_M else "invalid_colmap_step",
+            "status": status,
         }
-        if arcore_distance >= MIN_ARCORE_STEP_M and colmap_distance > 1e-8:
+        if delta_ns <= MAX_PAUSE_GAP_NS and arcore_distance >= MIN_ARCORE_STEP_M and colmap_distance > 1e-8:
             report["meters_per_colmap_unit"] = arcore_distance / colmap_distance
             report["status"] = "candidate"
             steps.append({"index": i, "arcore_distance": arcore_distance,
@@ -140,7 +172,7 @@ def estimate_metric_scale(workspace: Path, transforms_path: Path | None = None) 
     # A rejected edge separates two locally valid trajectory segments. Never
     # measure a baseline across it: ARCore may have shifted globally while
     # retaining correct metric motion inside each segment.
-    rejected_indices = {step["index"] for step, keep in zip(steps, inliers) if not keep}
+    rejected_indices = pause_indices | {step["index"] for step, keep in zip(steps, inliers) if not keep}
     segments, start = [], 0
     for index in sorted(rejected_indices):
         segments.append(reference_frames[start:index + 1])

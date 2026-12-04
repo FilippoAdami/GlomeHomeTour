@@ -131,6 +131,47 @@ def test_phase2_uses_only_registered_images_and_reports_all_unregistered(tmp_pat
     assert unregistered == ["b.jpg", "c.jpg"]
 
 
+def test_phase2_direct_colmap_model_supplies_registered_scene_metadata(tmp_path):
+    images = tmp_path / "images"
+    images.mkdir()
+    (images / "registered.jpg").touch()
+    (images / "unregistered.jpg").touch()
+    (tmp_path / "ingestion_results.json").write_text(json.dumps({
+        "source_format": "colmap",
+        "poses_format": "colmap",
+    }))
+    sparse = tmp_path / "sparse" / "0"
+    sparse.mkdir(parents=True)
+    (sparse / "cameras.txt").write_text("1 PINHOLE 640 480 500 500 320 240\n")
+    (sparse / "images.txt").write_text(
+        "1 1 0 0 0 0 0 0 1 registered.jpg\n10 10 -1\n"
+    )
+
+    scene, names, w2c, intrinsics, _, unregistered = step_depth._load_registered_pose_inputs(tmp_path)
+
+    assert names == ["registered.jpg"]
+    assert scene.names == names
+    assert unregistered == ["unregistered.jpg"]
+    np.testing.assert_allclose(w2c[0], np.eye(4))
+    np.testing.assert_allclose(intrinsics[0], [[500, 0, 320], [0, 500, 240], [0, 0, 1]])
+
+
+def test_phase2_direct_colmap_rejects_distorted_camera(tmp_path):
+    images = tmp_path / "images"
+    images.mkdir()
+    (images / "registered.jpg").touch()
+    (tmp_path / "ingestion_results.json").write_text(json.dumps({"source_format": "colmap"}))
+    sparse = tmp_path / "sparse" / "0"
+    sparse.mkdir(parents=True)
+    (sparse / "cameras.txt").write_text("1 SIMPLE_RADIAL 640 480 500 320 240 0.01\n")
+    (sparse / "images.txt").write_text(
+        "1 1 0 0 0 0 0 0 1 registered.jpg\n10 10 -1\n"
+    )
+
+    with pytest.raises(ValueError, match="zero-distortion pinhole"):
+        step_depth._scene_manifest(tmp_path)
+
+
 def test_phase2_rejects_missing_or_empty_colmap_model(tmp_path, monkeypatch):
     monkeypatch.setattr(step_depth, "_scene_manifest", lambda _: SimpleNamespace(frames=[]))
     with pytest.raises(FileNotFoundError, match="COLMAP image model missing"):

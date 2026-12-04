@@ -10,7 +10,11 @@ import time
 import numpy as np
 import open3d as o3d
 
-from fill_mesh_holes import export_ply_with_face_attributes, read_ply_face_flags, read_ply_face_property
+from fill_mesh_holes import (
+    export_ply_with_face_attributes,
+    read_ply_face_flags,
+    read_ply_face_properties,
+)
 
 
 def regularize_mesh_rgb(mesh_path: Path | str, strength: float = 1.4, detail_threshold: float = 0.004):
@@ -117,15 +121,16 @@ def regularize_mesh_rgb(mesh_path: Path | str, strength: float = 1.4, detail_thr
     enhanced = np.clip(sharpened * luminance_scale[:, None], 0.0, 1.0)
     luma_delta = np.abs(enhanced - sharpened)
 
-    hole_fill_flags = read_ply_face_flags(mesh_path)
+    face_props = read_ply_face_properties(mesh_path, ("is_hole_fill", "fill_r", "fill_g", "fill_b"))
+    hole_fill_flags = face_props.get("is_hole_fill")
     if hole_fill_flags is not None and len(hole_fill_flags) != len(triangles):
         raise ValueError(f"PLY face metadata does not match mesh topology: {mesh_path}")
     face_attributes = {}
     if hole_fill_flags is not None:
         face_attributes["is_hole_fill"] = ("uchar", hole_fill_flags)
-    fill_r = read_ply_face_property(mesh_path, "fill_r")
-    fill_g = read_ply_face_property(mesh_path, "fill_g")
-    fill_b = read_ply_face_property(mesh_path, "fill_b")
+    fill_r = face_props.get("fill_r")
+    fill_g = face_props.get("fill_g")
+    fill_b = face_props.get("fill_b")
     if fill_r is not None and fill_g is not None and fill_b is not None:
         if len(fill_r) == len(triangles):
             face_attributes["fill_r"] = ("uchar", fill_r)
@@ -143,6 +148,7 @@ def regularize_mesh_rgb(mesh_path: Path | str, strength: float = 1.4, detail_thr
             or not np.array_equal(np.asarray(written.triangles), triangles)):
         temporary.unlink(missing_ok=True)
         raise RuntimeError("RGB export changed mesh geometry or topology")
+    del written
     written_flags = read_ply_face_flags(temporary)
     if hole_fill_flags is not None and not np.array_equal(written_flags, hole_fill_flags):
         temporary.unlink(missing_ok=True)

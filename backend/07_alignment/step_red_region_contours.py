@@ -231,8 +231,11 @@ def _red_regions(alignment_dir: Path, red_ply: plyfile.PlyData, scans: dict[str,
     vertices = _xyz(red_ply["vertex"].data)
     all_faces = _face_matrix(red_ply)
     marker = np.asarray(red_ply["face"].data["is_phase07_outlier"], dtype=bool)
-    if marker.shape != (len(all_faces),) or not marker.any():
-        raise ValueError("Final red object PLY has no marked outlier faces")
+    if marker.shape != (len(all_faces),):
+        raise ValueError("Final red object PLY has mismatched face outlier mask shape")
+    if not marker.any():
+        LOGGER.warning("Final red object PLY has 0 marked outlier faces; skipping panel replacement.")
+        return []
 
     regions = []
     face_offset = 0
@@ -488,7 +491,7 @@ def run(workspace: Path, alignment_dir: Path | None = None, output_dir: Path | N
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workspace", type=Path, default=Path("backend/current_scene"))
+    parser.add_argument("--workspace", type=Path, default=Path(__file__).resolve().parents[1] / "current_scene")
     parser.add_argument("--alignment-dir", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args()

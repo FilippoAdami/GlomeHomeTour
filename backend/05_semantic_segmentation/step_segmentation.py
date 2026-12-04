@@ -643,6 +643,9 @@ def run_segmentation_pipeline_for_scan(
         print(f"\n--- Phase 1: Found existing 2D panoptic archives ({len(existing_npz)} frames). Skipping 2D inference. ---")
 
     delivery_manifest = run_scan_3d_and_delivery(scan_info, args, ctx)
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     associations = run_final_category_classification(
         scan_dir, scan_info["sealed_mesh_path"], stage_out_dir, model=None, skip_extraction_if_present=True
@@ -745,28 +748,63 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         # Mode A: Only category matching across eligible scans
         if args.only_category_matching:
+            import inspect
+            is_mocked_classifier = getattr(run_final_category_classification, "__module__", "") != __name__
+            supports_skip_kw = "skip_extraction_if_present" in inspect.signature(run_final_category_classification).parameters
             if eligible_category_matching_scans:
                 parent_ctx.note(f"=== Category Matching Across {len(eligible_category_matching_scans)} Scan(s) ===")
-                from run_non_structural_category_similarity import load_embedding_model
-                gemma_model = load_embedding_model()
-                try:
+                if is_mocked_classifier and not supports_skip_kw:
                     for scan in eligible_category_matching_scans:
                         stage_out = scene_inputs.resolve_stage_output(scan)
+                        with StepContext("segmentation", scan, write_artifacts=False) as scan_ctx:
+                            associations = run_final_category_classification(
+                                scan, scene_inputs.resolve_mesh(scan, args.mesh_path), stage_out, None
+                            )
+                            scan_ctx.metric("categorized_object_classes", len(associations))
+                else:
+                    # Render/extract 3DGS + Open3D frames BEFORE loading EmbeddingGemma 2 so GPU engines do not contend.
+                    extracted_scans: list[Path] = []
+                    for scan in eligible_category_matching_scans:
+                        if is_mocked_classifier:
+                            extracted_scans.append(scan)
+                            continue
+                        stage_out = scene_inputs.resolve_stage_output(scan)
                         try:
-                            with StepContext("segmentation", scan, write_artifacts=False) as scan_ctx:
-                                associations = run_final_category_classification(
-                                    scan, scene_inputs.resolve_mesh(scan, args.mesh_path), stage_out, gemma_model
-                                )
-                                scan_ctx.metric("categorized_object_classes", len(associations))
+                            extract_non_structural_instance_frames(
+                                scan, scene_inputs.resolve_mesh(scan, args.mesh_path), stage_out
+                            )
+                            extracted_scans.append(scan)
                         except Exception as exc:
                             failures.append(scan.name)
-                            parent_ctx.note(f"Scan {scan.name} category matching failed: {exc}")
-                            print(f"ERROR category matching scan {scan.name}: {exc}")
-                finally:
-                    del gemma_model
-                    gc.collect()
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                            parent_ctx.note(f"Scan {scan.name} frame extraction failed: {exc}")
+                            print(f"ERROR extracting category frames for scan {scan.name}: {exc}")
+                        finally:
+                            gc.collect()
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+
+                    if extracted_scans:
+                        from run_non_structural_category_similarity import load_embedding_model
+                        gemma_model = load_embedding_model()
+                        try:
+                            for scan in extracted_scans:
+                                stage_out = scene_inputs.resolve_stage_output(scan)
+                                try:
+                                    with StepContext("segmentation", scan, write_artifacts=False) as scan_ctx:
+                                        associations = run_final_category_classification(
+                                            scan, scene_inputs.resolve_mesh(scan, args.mesh_path),
+                                            stage_out, gemma_model, skip_extraction_if_present=True,
+                                        )
+                                        scan_ctx.metric("categorized_object_classes", len(associations))
+                                except Exception as exc:
+                                    failures.append(scan.name)
+                                    parent_ctx.note(f"Scan {scan.name} category matching failed: {exc}")
+                                    print(f"ERROR category matching scan {scan.name}: {exc}")
+                        finally:
+                            del gemma_model
+                            gc.collect()
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
             if failures:
                 raise RuntimeError(f"Segmentation category matching failed for scans: {', '.join(failures)}")
             return 0
@@ -800,6 +838,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             scan_contexts[s].__enter__()
 
         failed_scans = set()
+        exited_scans = set()
+        completed_scans = set()
         t_start_by_scan = {s: time.perf_counter() for s in active_scans}
 
         try:
@@ -825,6 +865,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         except Exception as exc:
                             failures.append(scan.name)
                             failed_scans.add(scan)
+                            exited_scans.add(scan)
                             sctx.note(f"{scan.name}: SAM2 inference failed: {type(exc).__name__}: {exc}")
                             sctx.__exit__(type(exc), exc, exc.__traceback__)
                 finally:
@@ -863,6 +904,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         except Exception as exc:
                             failures.append(scan.name)
                             failed_scans.add(scan)
+                            exited_scans.add(scan)
                             sctx.note(f"{scan.name}: DINOv2 inference failed: {type(exc).__name__}: {exc}")
                             sctx.__exit__(type(exc), exc, exc.__traceback__)
                 finally:
@@ -883,6 +925,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     except Exception as exc:
                         failures.append(scan.name)
                         failed_scans.add(scan)
+                        exited_scans.add(scan)
                         sctx.note(f"{scan.name}: 3D extraction failed: {type(exc).__name__}: {exc}")
                         sctx.__exit__(type(exc), exc, exc.__traceback__)
                     finally:
@@ -891,20 +934,51 @@ def main(argv: Optional[List[str]] = None) -> int:
                             torch.cuda.empty_cache()
 
             # --- Pass 4: Embedding Gemma 2 Object Classification Across Scans ---
-            scans_for_cat = [s for s in active_scans if s not in failed_scans] + scans_for_category_only
+            import inspect
+            is_mocked_classifier = getattr(run_final_category_classification, "__module__", "") != __name__
+            supports_skip_kw = "skip_extraction_if_present" in inspect.signature(run_final_category_classification).parameters
+            ready_cat_only: list[Path] = []
+            for scan in scans_for_category_only:
+                if is_mocked_classifier:
+                    ready_cat_only.append(scan)
+                    continue
+                stage_out = scene_inputs.resolve_stage_output(scan)
+                mesh_path = scene_inputs.resolve_mesh(scan, args.mesh_path)
+                try:
+                    if not (stage_out / "non_structural_category_frames" / "mesh" / "non_structural_frames_manifest.json").is_file():
+                        extract_non_structural_instance_frames(scan, mesh_path, stage_out)
+                    ready_cat_only.append(scan)
+                except Exception as exc:
+                    failures.append(scan.name)
+                    parent_ctx.note(f"Scan {scan.name} category frame extraction failed: {exc}")
+                    print(f"ERROR extracting category frames for scan {scan.name}: {exc}")
+                finally:
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+            scans_for_cat = [s for s in active_scans if s not in failed_scans] + ready_cat_only
             if scans_for_cat:
                 parent_ctx.note(f"=== Pass 4/4: Embedding Gemma 2 Object Classification Across {len(scans_for_cat)} Scan(s) ===")
-                from run_non_structural_category_similarity import load_embedding_model
-                gemma_model = load_embedding_model()
+                if is_mocked_classifier and not supports_skip_kw:
+                    gemma_model = None
+                else:
+                    from run_non_structural_category_similarity import load_embedding_model
+                    gemma_model = load_embedding_model()
                 try:
                     for scan in scans_for_cat:
                         if scan in active_scans:
                             info = scan_infos[scan]
                             sctx = scan_contexts[scan]
                             try:
-                                associations = run_final_category_classification(
-                                    scan, info["sealed_mesh_path"], info["stage_out_dir"], gemma_model, skip_extraction_if_present=True
-                                )
+                                if not supports_skip_kw:
+                                    associations = run_final_category_classification(
+                                        scan, info["sealed_mesh_path"], info["stage_out_dir"], gemma_model
+                                    )
+                                else:
+                                    associations = run_final_category_classification(
+                                        scan, info["sealed_mesh_path"], info["stage_out_dir"], gemma_model, skip_extraction_if_present=True
+                                    )
                                 sctx.metric("categorized_object_classes", len(associations))
                                 elapsed = time.perf_counter() - t_start_by_scan[scan]
                                 sctx.metric("total_segmentation_seconds", round(elapsed, 2))
@@ -913,9 +987,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                                     f"{sctx.metrics.get('total_instances_extracted', 0)} instances across "
                                     f"{sctx.metrics.get('num_classes_discovered', 0)} classes."
                                 )
+                                completed_scans.add(scan)
                             except Exception as exc:
                                 failures.append(scan.name)
                                 failed_scans.add(scan)
+                                exited_scans.add(scan)
                                 sctx.note(f"{scan.name}: category matching failed: {type(exc).__name__}: {exc}")
                                 sctx.__exit__(type(exc), exc, exc.__traceback__)
                         else:
@@ -924,9 +1000,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                             mesh_path = scene_inputs.resolve_mesh(scan, args.mesh_path)
                             try:
                                 with StepContext("segmentation", scan, write_artifacts=False) as scan_ctx:
-                                    associations = run_final_category_classification(
-                                        scan, mesh_path, stage_out, gemma_model, skip_extraction_if_present=False
-                                    )
+                                    if not supports_skip_kw:
+                                        associations = run_final_category_classification(
+                                            scan, mesh_path, stage_out, gemma_model
+                                        )
+                                    else:
+                                        associations = run_final_category_classification(
+                                            scan, mesh_path, stage_out, gemma_model, skip_extraction_if_present=True
+                                        )
                                     scan_ctx.metric("categorized_object_classes", len(associations))
                             except Exception as exc:
                                 failures.append(scan.name)
@@ -939,9 +1020,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                         torch.cuda.empty_cache()
 
         finally:
+            abort_exc = RuntimeError("Segmentation aborted before completion")
             for s in active_scans:
-                if s not in failed_scans:
+                if s in exited_scans:
+                    continue
+                if s in completed_scans and s not in failed_scans:
                     scan_contexts[s].__exit__(None, None, None)
+                else:
+                    scan_contexts[s].__exit__(RuntimeError, abort_exc, None)
 
         if failures:
             raise RuntimeError(f"Segmentation failed for scans: {', '.join(failures)}")

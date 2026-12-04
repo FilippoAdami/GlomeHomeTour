@@ -329,82 +329,86 @@ def run(instances_dir: Path) -> Path:
     colors = [tuple(float(c) for c in cmap(i % cmap.N)[:3]) for i in range(count)]
     all_points, legend, color_index, displayed_edges, display_labels = [], [], 0, [], []
     figure, ax = plt.subplots(figsize=(13, 11), dpi=170)
-    for level in records:
-        level_output = {
-            "level": level["level"],
-            "coordinate_system": "Phase 04 world frame; geometry is stored as X/Z in metres; dimensions are measured on the fitted floor plane",
-            "areas": level["areas"],
-        }
-        output_json = level_dir / f"floor_level_{level['level']:03d}_polygons.json"
-        output_json.write_text(json.dumps(level_output, indent=2) + "\n", encoding="utf-8")
-        for area in level["areas"]:
-            color = colors[color_index]
-            color_index += 1
-            label = f"Floor {level['level']:03d}, area {area['area_id']:03d}"
-            legend.append(Patch(facecolor=(*color, 0.30), edgecolor=color, label=label))
-            rings = [np.asarray(ring, dtype=float) for ring in area["floor_polygon_rings_world_xz_m"]]
-            ring_areas = [_ring_area(ring) for ring in rings]
-            for index, ring in enumerate(rings):
-                sample = ring[0]
-                depth = sum(
-                    1 for other_index, other in enumerate(rings)
-                    if ring_areas[other_index] > ring_areas[index] and _inside(sample, other)
-                )
-                is_hole = depth % 2 == 1
-                ax.add_patch(Polygon(
-                    ring, closed=True, facecolor="#f7f7f5" if is_hole else (*color, 0.30),
-                    edgecolor=color, linewidth=1.8, joinstyle="round", zorder=2 + depth,
-                ))
-                all_points.append(ring)
+    try:
+        for level in records:
+            level_output = {
+                "level": level["level"],
+                "coordinate_system": "Phase 04 world frame; geometry is stored as X/Z in metres; dimensions are measured on the fitted floor plane",
+                "areas": level["areas"],
+            }
+            output_json = level_dir / f"floor_level_{level['level']:03d}_polygons.json"
+            output_json.write_text(json.dumps(level_output, indent=2) + "\n", encoding="utf-8")
+            for area in level["areas"]:
+                color = colors[color_index]
+                color_index += 1
+                label = f"Floor {level['level']:03d}, area {area['area_id']:03d}"
+                legend.append(Patch(facecolor=(*color, 0.30), edgecolor=color, label=label))
+                rings = [np.asarray(ring, dtype=float) for ring in area["floor_polygon_rings_world_xz_m"]]
+                ring_areas = [_ring_area(ring) for ring in rings]
+                for index, ring in enumerate(rings):
+                    sample = ring[0]
+                    depth = sum(
+                        1 for other_index, other in enumerate(rings)
+                        if ring_areas[other_index] > ring_areas[index] and _inside(sample, other)
+                    )
+                    is_hole = depth % 2 == 1
+                    ax.add_patch(Polygon(
+                        ring, closed=True, facecolor="#f7f7f5" if is_hole else (*color, 0.30),
+                        edgecolor=color, linewidth=1.8, joinstyle="round", zorder=2 + depth,
+                    ))
+                    all_points.append(ring)
 
-            walls = np.asarray(area["regularized_wall_contour_world_xz_m"], dtype=float)
-            ax.plot(*np.vstack((walls, walls[0])).T, color="#171717", linestyle=(0, (4, 2)),
-                    linewidth=1.5, zorder=8)
-            all_points.append(walls)
-            for edge_index, item in enumerate(area["dimensions"]):
-                start = np.asarray(item["start_world_xz_m"], dtype=float)
-                end = np.asarray(item["end_world_xz_m"], dtype=float)
-                ax.plot([start[0], end[0]], [start[1], end[1]], color=color,
-                        linewidth=1.0 if item["source"] == "floor_polygon_boundary" else 1.6,
-                        zorder=5 if item["source"] == "floor_polygon_boundary" else 9)
-                fragments, _ = _unshared_floor_fragments(start, end, displayed_edges)
-                full_length_xz = max(float(np.linalg.norm(end - start)), 1e-9)
-                for fragment_index, (a, b) in enumerate(fragments):
-                    fragment_length_m = item["length_m"] * float(np.linalg.norm(b - a)) / full_length_xz
-                    if fragment_length_m < MIN_MEASUREMENT_LENGTH_M:
-                        continue
-                    displayed = {
-                        **item,
-                        "start_world_xz_m": a.tolist(),
-                        "end_world_xz_m": b.tolist(),
-                        "length_m": fragment_length_m,
-                        "_label": f"F{level['level']:02d} {item['id']}"
-                                 f"{chr(97 + fragment_index) if len(fragments) > 1 else ''}",
-                    }
-                    display_labels.append((displayed, color))
-                    displayed_edges.append((a, b))
+                walls = np.asarray(area["regularized_wall_contour_world_xz_m"], dtype=float)
+                ax.plot(*np.vstack((walls, walls[0])).T, color="#171717", linestyle=(0, (4, 2)),
+                        linewidth=1.5, zorder=8)
+                all_points.append(walls)
+                for edge_index, item in enumerate(area["dimensions"]):
+                    start = np.asarray(item["start_world_xz_m"], dtype=float)
+                    end = np.asarray(item["end_world_xz_m"], dtype=float)
+                    ax.plot([start[0], end[0]], [start[1], end[1]], color=color,
+                            linewidth=1.0 if item["source"] == "floor_polygon_boundary" else 1.6,
+                            zorder=5 if item["source"] == "floor_polygon_boundary" else 9)
+                    fragments, _ = _unshared_floor_fragments(start, end, displayed_edges)
+                    full_length_xz = max(float(np.linalg.norm(end - start)), 1e-9)
+                    for fragment_index, (a, b) in enumerate(fragments):
+                        fragment_length_m = item["length_m"] * float(np.linalg.norm(b - a)) / full_length_xz
+                        if fragment_length_m < MIN_MEASUREMENT_LENGTH_M:
+                            continue
+                        displayed = {
+                            **item,
+                            "start_world_xz_m": a.tolist(),
+                            "end_world_xz_m": b.tolist(),
+                            "length_m": fragment_length_m,
+                            "_label": f"F{level['level']:02d} {item['id']}"
+                                     f"{chr(97 + fragment_index) if len(fragments) > 1 else ''}",
+                        }
+                        display_labels.append((displayed, color))
+                        displayed_edges.append((a, b))
 
-    all_points_array = np.concatenate(all_points)
-    low, high = all_points_array.min(axis=0), all_points_array.max(axis=0)
-    padding = max(float(np.max(high - low)) * 0.08, 0.10)
-    ax.set_xlim(low[0] - padding, high[0] + padding)
-    ax.set_ylim(low[1] - padding, high[1] + padding)
-    ax.set_aspect("equal", adjustable="box")
-    ax.set_xlabel("World X (m)")
-    ax.set_ylabel("World Z (m)")
-    ax.set_title("Final floor polygons and regularized wall contours")
-    ax.grid(True, color="#cccccc", linewidth=0.5, alpha=0.45)
-    legend.extend([
-        Patch(facecolor="none", edgecolor="#555555", label="Final floor polygon boundary"),
-        Line2D([0], [0], color="#171717", linestyle=(0, (4, 2)), label="Regularized wall contour"),
-    ])
-    ax.legend(handles=legend, loc="upper center", bbox_to_anchor=(0.5, -0.08),
-              ncol=min(4, len(legend)), fontsize=8, frameon=False)
-    figure.tight_layout(rect=(0, 0.08, 1, 1))
-    _place_dimension_labels(ax, figure, display_labels)
-    output_image = level_dir / "floor_level_all_polygons_topdown.png"
-    figure.savefig(output_image, dpi=170, bbox_inches="tight")
-    plt.close(figure)
+        if not all_points:
+            raise ValueError("No floor or wall contour points available to overlay")
+        all_points_array = np.concatenate(all_points)
+        low, high = all_points_array.min(axis=0), all_points_array.max(axis=0)
+        padding = max(float(np.max(high - low)) * 0.08, 0.10)
+        ax.set_xlim(low[0] - padding, high[0] + padding)
+        ax.set_ylim(low[1] - padding, high[1] + padding)
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_xlabel("World X (m)")
+        ax.set_ylabel("World Z (m)")
+        ax.set_title("Final floor polygons and regularized wall contours")
+        ax.grid(True, color="#cccccc", linewidth=0.5, alpha=0.45)
+        legend.extend([
+            Patch(facecolor="none", edgecolor="#555555", label="Final floor polygon boundary"),
+            Line2D([0], [0], color="#171717", linestyle=(0, (4, 2)), label="Regularized wall contour"),
+        ])
+        ax.legend(handles=legend, loc="upper center", bbox_to_anchor=(0.5, -0.08),
+                  ncol=min(4, len(legend)), fontsize=8, frameon=False)
+        figure.tight_layout(rect=(0, 0.08, 1, 1))
+        _place_dimension_labels(ax, figure, display_labels)
+        output_image = level_dir / "floor_level_all_polygons_topdown.png"
+        figure.savefig(output_image, dpi=170, bbox_inches="tight")
+    finally:
+        plt.close(figure)
 
     current_jsons = {f"floor_level_{item['level']:03d}_polygons.json" for item in records}
     for path in level_dir.glob("floor_level_*_polygons.json"):

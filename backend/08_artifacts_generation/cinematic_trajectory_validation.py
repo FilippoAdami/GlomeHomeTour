@@ -73,6 +73,7 @@ def validate_trajectory(flight, plan, scene, vertices, faces, floor_scenes, attr
     moving = np.linalg.norm(vectors, axis=1) > 1e-9
     moving_indices = np.flatnonzero(moving)
     rays = np.column_stack((points[:-1][moving], vectors[moving])).astype(np.float32)
+    mesh_hit_count = 0
     if len(rays):
         hits = scene.list_intersections(o3d.core.Tensor(rays))
         distance_along = hits['t_hit'].numpy()
@@ -80,6 +81,7 @@ def validate_trajectory(flight, plan, scene, vertices, faces, floor_scenes, attr
         rays_hit = hits['ray_ids'].numpy()
         valid = (distance_along > 0) & (distance_along < 1)
         distance_along, ids, rays_hit = distance_along[valid], ids[valid], rays_hit[valid]
+        mesh_hit_count = len(ids)
         ray_frames = moving_indices[rays_hit]
         hit_points = points[ray_frames] + distance_along[:, None] * vectors[ray_frames]
         ceiling_hits = within_ceiling(hit_points, ray_frames)
@@ -218,7 +220,8 @@ def validate_trajectory(flight, plan, scene, vertices, faces, floor_scenes, attr
         doors.append({'panel_index': event['panel_index'], 'duration_seconds': (last - first) / flight['fps'],
                       'minimum_speed_m_s': float(np.min(speed[first:last], initial=np.inf)) if last > first else 0.,
                       'maximum_speed_m_s': float(np.max(speed[first:last], initial=0))})
-    return {'floor': levels.tolist(), 'minimum_non_door_clearance_m': float(distance[~allowed].min()),
+    min_clearance = float(distance[~allowed].min()) if np.any(~allowed) else None
+    return {'floor': levels.tolist(), 'minimum_non_door_clearance_m': min_clearance,
             'panorama_turns': panorama_turns,
             'max_speed_m_s': float(np.max(speed, initial=0)),
             'max_jerk_m_s3': float(np.max(jerk, initial=0)),
@@ -228,4 +231,4 @@ def validate_trajectory(flight, plan, scene, vertices, faces, floor_scenes, attr
             'inside_total_camera_rotation_degrees': float(np.degrees(inside_angular.sum()) / flight['fps']),
             'max_inside_acceleration_m_s2': float(np.max(acceleration, initial=0)),
             'max_total_acceleration_m_s2': float(np.max(all_acceleration, initial=0)),
-            'door_mesh_hits': int(len(ids)) if len(rays) else 0}
+            'door_mesh_hits': mesh_hit_count}

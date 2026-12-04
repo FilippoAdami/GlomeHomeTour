@@ -620,94 +620,96 @@ def _render_area(output_path: Path, original_output_path: Path, level_id: int, a
     plot_span = max(float(np.max(plot_high - plot_low)), 1.0)
     padding = max(plot_span * 0.02, 0.05)
     fig, ax = plt.subplots(figsize=(12, 10), dpi=160)
-    ax.set_facecolor("#f2f0ed")
+    try:
+        ax.set_facecolor("#f2f0ed")
 
-    degenerate_count = 0
-    for start in range(0, len(source_face_ids), PLANE_FACES_PER_BATCH):
-        face_ids = source_face_ids[start:start + PLANE_FACES_PER_BATCH]
-        triangles_2d = projected_vertices[triangles[face_ids]]
-        ab = triangles_2d[:, 1] - triangles_2d[:, 0]
-        ac = triangles_2d[:, 2] - triangles_2d[:, 0]
-        projected_area = np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]) * 0.5
-        visible = projected_area > 1e-10
-        face_colors = np.tile([0., 0., 0., 1.], (len(face_ids), 1))
-        batch_zorder = 2 + start // PLANE_FACES_PER_BATCH
-        if visible.any():
-            ax.add_collection(PolyCollection(
-                triangles_2d[visible], facecolors=face_colors[visible], edgecolors="none",
-                linewidths=0, antialiased=False, rasterized=True, zorder=batch_zorder,
-            ))
-
-        hidden = ~visible
-        if hidden.any():
-            degenerate_count += int(hidden.sum())
-            flat = triangles_2d[hidden]
-            pairs = np.array([[0, 1], [1, 2], [2, 0]])
-            endpoints = flat[:, pairs]
-            lengths_squared = np.sum((endpoints[:, :, 1] - endpoints[:, :, 0]) ** 2, axis=2)
-            longest = np.argmax(lengths_squared, axis=1)
-            segments = endpoints[np.arange(len(endpoints)), longest]
-            has_length = lengths_squared.max(axis=1) > 1e-12
-            if has_length.any():
-                ax.add_collection(LineCollection(
-                    segments[has_length], colors=face_colors[hidden][has_length],
-                    linewidths=0.55, rasterized=True, zorder=batch_zorder,
+        degenerate_count = 0
+        for start in range(0, len(source_face_ids), PLANE_FACES_PER_BATCH):
+            face_ids = source_face_ids[start:start + PLANE_FACES_PER_BATCH]
+            triangles_2d = projected_vertices[triangles[face_ids]]
+            ab = triangles_2d[:, 1] - triangles_2d[:, 0]
+            ac = triangles_2d[:, 2] - triangles_2d[:, 0]
+            projected_area = np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]) * 0.5
+            visible = projected_area > 1e-10
+            face_colors = np.tile([0., 0., 0., 1.], (len(face_ids), 1))
+            batch_zorder = 2 + start // PLANE_FACES_PER_BATCH
+            if visible.any():
+                ax.add_collection(PolyCollection(
+                    triangles_2d[visible], facecolors=face_colors[visible], edgecolors="none",
+                    linewidths=0, antialiased=False, rasterized=True, zorder=batch_zorder,
                 ))
 
-    whole_meter = lambda value, _position: f"{round(value):d}" if abs(value - round(value)) < 1e-8 else ""
-    ax.set_xlim(plot_low[0] - padding, plot_high[0] + padding)
-    ax.set_ylim(plot_low[1] - padding, plot_high[1] + padding)
-    ax.set_aspect("equal", adjustable="box")
-    ax.set_xlabel("Floor plane U (m)")
-    ax.set_ylabel("Floor plane V (m)")
-    ax.xaxis.set_major_locator(MultipleLocator(0.5))
-    ax.yaxis.set_major_locator(MultipleLocator(0.5))
-    ax.xaxis.set_minor_locator(MultipleLocator(0.1))
-    ax.yaxis.set_minor_locator(MultipleLocator(0.1))
-    ax.xaxis.set_major_formatter(plt.FuncFormatter(whole_meter))
-    ax.yaxis.set_major_formatter(plt.FuncFormatter(whole_meter))
-    tilt = float(np.rad2deg(np.arccos(np.clip(plane[1], -1.0, 1.0))))
-    ax.set_title(f"Floor level {level_id:03d}, area {area_id:03d} — vertically collapsed onto fitted plane ({tilt:.1f}°)")
-    fig.tight_layout()
-    fig.canvas.draw()
-    width, height = fig.canvas.get_width_height()
-    axis_bounds = ax.get_window_extent()
-    axis_bbox = (
-        max(0, int(np.floor(axis_bounds.x0))),
-        max(0, int(np.floor(height - axis_bounds.y1))),
-        min(width, int(np.ceil(axis_bounds.x1))),
-        min(height, int(np.ceil(height - axis_bounds.y0))),
-    )
-    image = Image.fromarray(np.asarray(fig.canvas.buffer_rgba())[..., :3].copy())
-    image.save(original_output_path)
-    morphology_metrics = None
-    holes_metrics = None
-    if morphology_candidate_path is not None:
-        data_origin = ax.transData.transform((0.0, 0.0))
-        pixels_per_meter = min(
-            np.linalg.norm(ax.transData.transform((1.0, 0.0)) - data_origin),
-            np.linalg.norm(ax.transData.transform((0.0, 1.0)) - data_origin),
+            hidden = ~visible
+            if hidden.any():
+                degenerate_count += int(hidden.sum())
+                flat = triangles_2d[hidden]
+                pairs = np.array([[0, 1], [1, 2], [2, 0]])
+                endpoints = flat[:, pairs]
+                lengths_squared = np.sum((endpoints[:, :, 1] - endpoints[:, :, 0]) ** 2, axis=2)
+                longest = np.argmax(lengths_squared, axis=1)
+                segments = endpoints[np.arange(len(endpoints)), longest]
+                has_length = lengths_squared.max(axis=1) > 1e-12
+                if has_length.any():
+                    ax.add_collection(LineCollection(
+                        segments[has_length], colors=face_colors[hidden][has_length],
+                        linewidths=0.55, rasterized=True, zorder=batch_zorder,
+                    ))
+
+        whole_meter = lambda value, _position: f"{round(value):d}" if abs(value - round(value)) < 1e-8 else ""
+        ax.set_xlim(plot_low[0] - padding, plot_high[0] + padding)
+        ax.set_ylim(plot_low[1] - padding, plot_high[1] + padding)
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_xlabel("Floor plane U (m)")
+        ax.set_ylabel("Floor plane V (m)")
+        ax.xaxis.set_major_locator(MultipleLocator(0.5))
+        ax.yaxis.set_major_locator(MultipleLocator(0.5))
+        ax.xaxis.set_minor_locator(MultipleLocator(0.1))
+        ax.yaxis.set_minor_locator(MultipleLocator(0.1))
+        ax.xaxis.set_major_formatter(plt.FuncFormatter(whole_meter))
+        ax.yaxis.set_major_formatter(plt.FuncFormatter(whole_meter))
+        tilt = float(np.rad2deg(np.arccos(np.clip(plane[1], -1.0, 1.0))))
+        ax.set_title(f"Floor level {level_id:03d}, area {area_id:03d} — vertically collapsed onto fitted plane ({tilt:.1f}°)")
+        fig.tight_layout()
+        fig.canvas.draw()
+        width, height = fig.canvas.get_width_height()
+        axis_bounds = ax.get_window_extent()
+        axis_bbox = (
+            max(0, int(np.floor(axis_bounds.x0))),
+            max(0, int(np.floor(height - axis_bounds.y1))),
+            min(width, int(np.ceil(axis_bounds.x1))),
+            min(height, int(np.ceil(height - axis_bounds.y0))),
         )
-        candidate, morphology_metrics = _regularize_black_mask(
-            image.copy(), axis_bbox, float(pixels_per_meter)
-        )
-        candidate = _draw_wall_contour(candidate, contour_uv, ax, axis_bbox)
-        candidate.save(morphology_candidate_path)
-        if morphology_holes_path is not None:
+        image = Image.fromarray(np.asarray(fig.canvas.buffer_rgba())[..., :3].copy())
+        image.save(original_output_path)
+        morphology_metrics = None
+        holes_metrics = None
+        if morphology_candidate_path is not None:
             data_origin = ax.transData.transform((0.0, 0.0))
-            pixels_per_meter_x = float(np.linalg.norm(ax.transData.transform((1.0, 0.0)) - data_origin))
-            pixels_per_meter_y = float(np.linalg.norm(ax.transData.transform((0.0, 1.0)) - data_origin))
-            rectangles, holes_metrics = _fit_wall_gap_rectangles(
-                candidate, axis_bbox, pixels_per_meter_x, pixels_per_meter_y,
-                max_black_fraction=max_hole_black_fraction,
+            pixels_per_meter = min(
+                np.linalg.norm(ax.transData.transform((1.0, 0.0)) - data_origin),
+                np.linalg.norm(ax.transData.transform((0.0, 1.0)) - data_origin),
             )
-            _draw_hole_rectangles(candidate, rectangles, axis_bbox).save(morphology_holes_path)
-    if apply_blur:
-        image = _blur_sharpen_plot(image, axis_bbox)
-    image, removed_black_pixels = _clean_black_artifacts(image, axis_bbox)
-    image = _draw_wall_contour(image, contour_uv, ax, axis_bbox)
-    image.save(output_path)
-    plt.close(fig)
+            candidate, morphology_metrics = _regularize_black_mask(
+                image.copy(), axis_bbox, float(pixels_per_meter)
+            )
+            candidate = _draw_wall_contour(candidate, contour_uv, ax, axis_bbox)
+            candidate.save(morphology_candidate_path)
+            if morphology_holes_path is not None:
+                data_origin = ax.transData.transform((0.0, 0.0))
+                pixels_per_meter_x = float(np.linalg.norm(ax.transData.transform((1.0, 0.0)) - data_origin))
+                pixels_per_meter_y = float(np.linalg.norm(ax.transData.transform((0.0, 1.0)) - data_origin))
+                rectangles, holes_metrics = _fit_wall_gap_rectangles(
+                    candidate, axis_bbox, pixels_per_meter_x, pixels_per_meter_y,
+                    max_black_fraction=max_hole_black_fraction,
+                )
+                _draw_hole_rectangles(candidate, rectangles, axis_bbox).save(morphology_holes_path)
+        if apply_blur:
+            image = _blur_sharpen_plot(image, axis_bbox)
+        image, removed_black_pixels = _clean_black_artifacts(image, axis_bbox)
+        image = _draw_wall_contour(image, contour_uv, ax, axis_bbox)
+        image.save(output_path)
+    finally:
+        plt.close(fig)
 
     result = {
         "area_id": area_id,

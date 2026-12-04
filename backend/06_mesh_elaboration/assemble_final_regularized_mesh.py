@@ -805,19 +805,33 @@ def assemble_final_regularized_mesh(workspace: Path, output: Path | None = None,
     ceiling_path = root / CEILING_NAME
     ceiling_manifest_path = root / CEILING_MANIFEST_NAME
     levels_path = levels_dir / "floor_level_intermediate_manifest.json"
-    for path in (wall_path, ceiling_path, ceiling_manifest_path, levels_path):
+    for path in (wall_path, ceiling_manifest_path, levels_path):
         if not path.is_file():
             raise FileNotFoundError(f"Run Phase 06 Steps 1–4 first; missing {path}")
 
     wall_raw = _mesh(wall_path)
-    ceiling_raw = _mesh(ceiling_path)
-    ceiling_association = _face_property(ceiling_path, "associated_floor_level", len(ceiling_raw.faces))
-    ceiling_groups = _face_property(ceiling_path, "ceiling_group_id", len(ceiling_raw.faces))
-    ceiling_areas = _face_property(ceiling_path, "support_area_id", len(ceiling_raw.faces))
-    ceiling_junctions = _face_property(
-        ceiling_path, "is_vertical_junction", len(ceiling_raw.faces), default=0
-    )
     ceiling_manifest = json.loads(ceiling_manifest_path.read_text(encoding="utf-8"))
+    has_ceilings = bool(ceiling_manifest.get("output_planes")) or ceiling_manifest.get("output_ply") is not None
+    if has_ceilings:
+        if not ceiling_path.is_file():
+            raise FileNotFoundError(f"Run Phase 06 Steps 1–4 first; missing {ceiling_path}")
+        ceiling_raw = _mesh(ceiling_path)
+        ceiling_association = _face_property(ceiling_path, "associated_floor_level", len(ceiling_raw.faces))
+        ceiling_groups = _face_property(ceiling_path, "ceiling_group_id", len(ceiling_raw.faces))
+        ceiling_areas = _face_property(ceiling_path, "support_area_id", len(ceiling_raw.faces))
+        ceiling_junctions = _face_property(
+            ceiling_path, "is_vertical_junction", len(ceiling_raw.faces), default=0
+        )
+    else:
+        ceiling_raw = trimesh.Trimesh(
+            vertices=np.empty((0, 3), dtype=np.float64),
+            faces=np.empty((0, 3), dtype=np.int32),
+            process=False,
+        )
+        ceiling_association = np.empty(0, dtype=np.int32)
+        ceiling_groups = np.empty(0, dtype=np.int32)
+        ceiling_areas = np.empty(0, dtype=np.int32)
+        ceiling_junctions = np.empty(0, dtype=np.uint8)
     floor_manifest = json.loads(levels_path.read_text(encoding="utf-8"))
     floor_levels = {int(item["level"]): item for item in floor_manifest.get("levels", [])}
     if not floor_levels:
@@ -837,9 +851,12 @@ def assemble_final_regularized_mesh(workspace: Path, output: Path | None = None,
     )
 
     non_junction_faces = ceiling_raw.faces[ceiling_junctions == 0]
-    if not len(non_junction_faces):
-        raise ValueError("No non-junction ceiling surface is available to define the upper boundary")
-    highest_ceiling_y = float(ceiling_raw.vertices[non_junction_faces, 1].max())
+    if has_ceilings:
+        if not len(non_junction_faces):
+            raise ValueError("No non-junction ceiling surface is available to define the upper boundary")
+        highest_ceiling_y = float(ceiling_raw.vertices[non_junction_faces, 1].max())
+    else:
+        highest_ceiling_y = float(wall_raw.vertices[:, 1].max())
     upper_ceiling_patches = []
     for patch in ceiling_manifest.get("output_planes", []):
         equation = np.asarray(patch.get("plane_equation"), dtype=np.float64)
@@ -864,8 +881,11 @@ def assemble_final_regularized_mesh(workspace: Path, output: Path | None = None,
         }
     else:
         wall_ceiling_plane = np.array([0.0, 1.0, 0.0, -highest_ceiling_y])
-        wall_ceiling_source = {"ceiling_group_id": None, "plane_equation": wall_ceiling_plane.tolist(),
-                               "fallback": "highest finalized ceiling vertex"}
+        wall_ceiling_source = {
+            "ceiling_group_id": None,
+            "plane_equation": wall_ceiling_plane.tolist(),
+            "fallback": "highest finalized ceiling vertex" if has_ceilings else "highest wall vertex (no ceilings)",
+        }
 
     pairs: dict[tuple[int, int], set[int]] = {}
     for patch in ceiling_manifest.get("output_planes", []):
@@ -1121,7 +1141,8 @@ def assemble_final_regularized_mesh(workspace: Path, output: Path | None = None,
     default_output = (root / OUTPUT_NAME).resolve()
     output_path = (output or default_output).resolve()
     manifest_path = output_path.with_name(MANIFEST_NAME)
-    inputs = [wall_path, ceiling_path, ceiling_manifest_path, levels_path,
+    inputs = [wall_path, ceiling_manifest_path, levels_path,
+              *( [ceiling_path] if has_ceilings else [] ),
               *[levels_dir / f"floor_level_{level_id:03d}_patterns_regularized.ply" for level_id in floor_levels]]
     if output_path in {path.resolve() for path in inputs} or manifest_path in {path.resolve() for path in inputs}:
         raise ValueError("Final output must not overwrite a Phase 06 input")
@@ -1168,7 +1189,7 @@ def assemble_final_regularized_mesh(workspace: Path, output: Path | None = None,
         "algorithm": "phase06_final_walls_floors_ceilings_and_associated_slabs",
         "output_ply": str(output_path),
         "source_wall_ply": str(wall_path),
-        "source_ceiling_ply": str(ceiling_path),
+        "source_ceiling_ply": (str(ceiling_path) if has_ceilings else None),
         "paired_slab_count": len(pairs),
         "slabs": slab_records,
         "counts": counts,

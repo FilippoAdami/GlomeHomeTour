@@ -544,15 +544,15 @@ class DepthPriorEstimator:
                     dt = time.time() - t0
                     print(f"[SlidingWindow] Computed chunk {c_idx + 1}/{num_chunks} [{w_start}:{w_end}] in {dt:.1f}s")
 
-                    raw_chunk_depths.append(d_list)
-                    raw_chunk_confs.append(c_list if c_list else [None] * len(d_list))
+                    raw_chunk_depths.append([np.asarray(d, dtype=np.float16) for d in d_list])
+                    raw_chunk_confs.append([np.asarray(c, dtype=np.float16) if c is not None else None for c in c_list] if c_list else [None] * len(d_list))
 
                     if chunk_cache_file:
-                        save_dict = {f"depth_{i}": d_list[i] for i in range(len(d_list))}
+                        save_dict = {f"depth_{i}": np.asarray(d_list[i], dtype=np.float16) for i in range(len(d_list))}
                         if c_list:
                             for i in range(len(c_list)):
                                 if c_list[i] is not None:
-                                    save_dict[f"conf_{i}"] = c_list[i]
+                                    save_dict[f"conf_{i}"] = np.asarray(c_list[i], dtype=np.float16)
                         io_pool.submit(np.savez, chunk_cache_file, **save_dict)
 
                     # Periodic GPU memory cleanup
@@ -585,6 +585,10 @@ class DepthPriorEstimator:
             [Sequence[tuple[int, int]], Sequence[Sequence[Optional[np.ndarray]]]],
             Sequence[Sequence[Optional[np.ndarray]]],
         ]] = None,
+        return_conf: bool = True,
+        return_uncertainty: bool = True,
+        consume_inputs: bool = False,
+        working_dtype: Any = np.float32,
     ) -> tuple[list[np.ndarray], Optional[list[np.ndarray]], list[np.ndarray]]:
         """Align cached window predictions and blend them into frame maps."""
         if len(windows) != len(raw_chunk_depths) or len(windows) != len(raw_chunk_confs):
@@ -594,17 +598,59 @@ class DepthPriorEstimator:
                for (start, end), depths, confs in zip(windows, raw_chunk_depths, raw_chunk_confs)):
             raise DepthEstimationError("A window range does not match its prediction chunk")
 
+        frame_shapes: list[tuple[int, int] | None] = [None] * n_frames
+        unaligned_fallback: dict[tuple[int, int], np.ndarray] = {}
+        can_consume_depths = bool(consume_inputs and isinstance(raw_chunk_depths, list))
+        can_consume_confs = bool(consume_inputs and isinstance(raw_chunk_confs, list))
+
         # 3. Bring every window onto a common metric scale before ensembling.
         # DA3's align_to_input_ext_scale is not enough on its own: windows disagree by up to
         # 2x in scale and metres in shift, and averaging that disagreement puts the frame at a
         # standoff no window predicted, which unprojects as a duplicate surface.
-        if align_fn is not None:
-            aligned_chunk_depths: list[list[Optional[np.ndarray]]] = [
-                list(align_fn(list(range(w_start, w_end)), raw_chunk_depths[c_idx]))
+        aligned_chunk_depths: list[list[Optional[np.ndarray]]] = []
+        for c_idx, (w_start, w_end) in enumerate(windows):
+            chunk_raw = raw_chunk_depths[c_idx]
+            for local_i, d in enumerate(chunk_raw):
+                global_i = w_start + local_i
+                if frame_shapes[global_i] is None:
+                    frame_shapes[global_i] = tuple(d.shape[:2])
+            if align_fn is not None:
+                aligned_c = list(align_fn(
+                    list(range(w_start, w_end)),
+                    [np.asarray(d, dtype=np.float32) for d in chunk_raw],
+                ))
+                converted_c: list[Optional[np.ndarray]] = []
+                for local_i, d_al in enumerate(aligned_c):
+                    if d_al is None:
+                        converted_c.append(None)
+                        unaligned_fallback[(c_idx, local_i)] = np.asarray(chunk_raw[local_i], dtype=working_dtype)
+                    else:
+                        converted_c.append(np.asarray(d_al, dtype=working_dtype))
+                aligned_chunk_depths.append(converted_c)
+            else:
+                aligned_chunk_depths.append([np.asarray(d, dtype=working_dtype) for d in chunk_raw])
+            if can_consume_depths:
+                raw_chunk_depths[c_idx] = []
+            if not return_conf and can_consume_confs:
+                raw_chunk_confs[c_idx] = []
+
+        # Safeguard: ensure frames without valid track alignment still have candidates for window alignment
+        for g_idx in range(n_frames):
+            has_pred = any(
+                aligned_chunk_depths[c_idx][g_idx - w_start] is not None
                 for c_idx, (w_start, w_end) in enumerate(windows)
-            ]
-        else:
-            aligned_chunk_depths = [list(c) for c in raw_chunk_depths]
+                if w_start <= g_idx < w_end
+            )
+            if not has_pred:
+                for c_idx, (w_start, w_end) in enumerate(windows):
+                    if w_start <= g_idx < w_end:
+                        local_i = g_idx - w_start
+                        if (c_idx, local_i) in unaligned_fallback:
+                            aligned_chunk_depths[c_idx][local_i] = unaligned_fallback[(c_idx, local_i)]
+                        elif len(raw_chunk_depths[c_idx]) > local_i:
+                            aligned_chunk_depths[c_idx][local_i] = np.asarray(
+                                raw_chunk_depths[c_idx][local_i], dtype=working_dtype)
+        unaligned_fallback.clear()
 
         if window_align_fn is not None:
             aligned_chunk_depths = [list(chunk) for chunk in
@@ -617,60 +663,79 @@ class DepthPriorEstimator:
                 )
 
         # 4. Multi-chunk Ensembling and Blending per Global Keyframe
-        frame_predictions: list[list[np.ndarray]] = [[] for _ in range(n_frames)]
-        frame_confs: list[list[Optional[np.ndarray]]] = [[] for _ in range(n_frames)]
+        frame_sources: list[list[tuple[int, int]]] = [[] for _ in range(n_frames)]
+        has_any_conf = False
 
         for c_idx, (w_start, w_end) in enumerate(windows):
             c_depths = aligned_chunk_depths[c_idx]
-            c_confs = raw_chunk_confs[c_idx]
+            c_confs = raw_chunk_confs[c_idx] if return_conf else ()
             for local_i, global_i in enumerate(range(w_start, w_end)):
                 if c_depths[local_i] is None:
                     continue
-                frame_predictions[global_i].append(c_depths[local_i])
-                if c_confs and c_confs[local_i] is not None:
-                    frame_confs[global_i].append(c_confs[local_i])
-
-        raw_templates: list[np.ndarray | None] = [None] * n_frames
-        for c_idx, (w_start, w_end) in enumerate(windows):
-            for local_i, global_i in enumerate(range(w_start, w_end)):
-                if raw_templates[global_i] is None:
-                    raw_templates[global_i] = raw_chunk_depths[c_idx][local_i]
-                if window_align_fn is None and not frame_predictions[global_i]:
-                    frame_predictions[global_i].append(raw_chunk_depths[c_idx][local_i])
+                frame_sources[global_i].append((c_idx, local_i))
+                if return_conf and c_confs and c_confs[local_i] is not None:
+                    has_any_conf = True
 
         fused_depths: list[np.ndarray] = []
         fused_confs: list[np.ndarray] = []
         uncertainties: list[np.ndarray] = []
-        has_any_conf = any(len(c) > 0 for c in frame_confs)
 
         for g_idx in range(n_frames):
-            preds = frame_predictions[g_idx]
-            confs = frame_confs[g_idx]
+            sources = frame_sources[g_idx]
+            preds: list[np.ndarray] = []
+            confs: list[Optional[np.ndarray]] = []
+            for c_idx, local_i in sources:
+                d_val = aligned_chunk_depths[c_idx][local_i]
+                aligned_chunk_depths[c_idx][local_i] = None
+                if d_val is not None:
+                    preds.append(np.asarray(d_val, dtype=np.float32))
+                if return_conf:
+                    c_confs = raw_chunk_confs[c_idx]
+                    c_val = c_confs[local_i] if (c_confs and local_i < len(c_confs)) else None
+                    if can_consume_confs and isinstance(c_confs, list) and local_i < len(c_confs):
+                        c_confs[local_i] = None
+                    if c_val is not None:
+                        confs.append(np.asarray(c_val, dtype=np.float32))
 
             if not preds:
-                template = raw_templates[g_idx]
-                if template is None:
+                shape = frame_shapes[g_idx]
+                if shape is None:
                     raise DepthEstimationError(f"No DA3 prediction covers frame index {g_idx}")
-                f_d = np.zeros_like(template, dtype=np.float32)
-                u_d = np.zeros_like(f_d)
+                f_d = np.zeros(shape, dtype=np.float32)
+                u_d = np.zeros(shape, dtype=np.float32) if return_uncertainty else None
             elif len(preds) == 1:
                 f_d = preds[0]
-                u_d = np.zeros_like(f_d, dtype=np.float32)
+                u_d = np.zeros_like(f_d, dtype=np.float32) if return_uncertainty else None
             elif len(preds) == 2:
-                # K=2: mean blend
-                stack_d = np.stack(preds, axis=0)
-                f_d = np.mean(stack_d, axis=0).astype(np.float32)
-                u_d = (np.abs(preds[0] - preds[1]) * 0.5).astype(np.float32)
+                # K=2: confidence-weighted & disagreement-aware blend
+                d0, d1 = preds[0], preds[1]
+                valid_c0 = confs[0] if (len(confs) > 0 and confs[0] is not None) else None
+                valid_c1 = confs[1] if (len(confs) > 1 and confs[1] is not None) else None
+                if valid_c0 is not None and valid_c1 is not None:
+                    w0 = np.clip(valid_c0, 0.05, 10.0)
+                    w1 = np.clip(valid_c1, 0.05, 10.0)
+                    blend = ((d0 * w0 + d1 * w1) / (w0 + w1)).astype(np.float32)
+                    rel_diff = np.abs(d0 - d1) / np.maximum(np.minimum(d0, d1), 0.1)
+                    disagree = rel_diff > 0.12
+                    if np.any(disagree):
+                        prefer_0 = w0 >= w1
+                        f_d = np.where(disagree, np.where(prefer_0, d0, d1), blend).astype(np.float32)
+                    else:
+                        f_d = blend
+                else:
+                    f_d = ((d0 + d1) * 0.5).astype(np.float32)
+                u_d = (np.abs(d0 - d1) * 0.5).astype(np.float32) if return_uncertainty else None
             else:
                 # K >= 3: median consensus ensembling + standard deviation uncertainty
                 stack_d = np.stack(preds, axis=0)
                 f_d = np.median(stack_d, axis=0).astype(np.float32)
-                u_d = np.std(stack_d, axis=0).astype(np.float32)
+                u_d = np.std(stack_d, axis=0).astype(np.float32) if return_uncertainty else None
 
             fused_depths.append(f_d if not preds else np.clip(f_d, self.min_depth, self.max_depth))
-            uncertainties.append(u_d)
+            if return_uncertainty and u_d is not None:
+                uncertainties.append(u_d)
 
-            if has_any_conf:
+            if return_conf and has_any_conf:
                 # Always append once per frame -- fused_confs must stay index-aligned
                 # with fused_depths, even for a frame whose windows all returned no
                 # confidence, or every later frame silently pairs with the wrong map.
@@ -682,7 +747,12 @@ class DepthPriorEstimator:
                 else:
                     fused_confs.append(np.ones_like(f_d, dtype=np.float32))
 
-        return fused_depths, (fused_confs if has_any_conf else None), uncertainties
+        if can_consume_depths:
+            raw_chunk_depths.clear()
+        if can_consume_confs:
+            raw_chunk_confs.clear()
+
+        return fused_depths, (fused_confs if (return_conf and has_any_conf) else None), uncertainties
 
     def estimate_depth(self, image_rgb: np.ndarray) -> np.ndarray:
         """Estimate metric depth map (H, W) in meters from an RGB image array (H, W, 3)."""
@@ -827,38 +897,95 @@ def robust_affine(d_pred: np.ndarray, z_gt: np.ndarray, inlier_tol_m: float = 0.
                   iters: int = 8, seed_pairs: int = 256) -> tuple[float, float, float]:
     """Trimmed fit of ``z_gt = s * d_pred + t``. Returns ``(s, t, residual_MAD over all points)``.
 
-    Seeded by a Theil-Sen median slope, then refit on its inliers a few times. Not Huber
-    IRLS: the outliers that matter here are depth sampled across an occlusion edge, which is
-    wrong in *d_pred*, and a downweighted high-leverage point still drags a weighted fit.
-    Hard trimming has no breakdown against them, and from a median-slope seed it lands on the
-    inliers directly.
+    Seeded by both a Theil-Sen median slope and RANSAC-style 2-point consensus over
+    ``seed_pairs``, plus a pure-scale seed, then refit on trimmed inliers. Hard trimming
+    has no breakdown against high-leverage occlusion-edge outliers, and consensus seeding
+    prevents >20% gross outliers (e.g. one corrupted frame in a window) from dragging
+    the initial slope.
 
     The returned MAD is over every point, not just the kept ones -- it is what the caller
     uses to decide the prediction is a wrong surface rather than a mis-scaled one, so it must
     not improve merely by discarding the evidence.
     """
+    d_pred = np.asarray(d_pred, dtype=np.float64)
+    z_gt = np.asarray(z_gt, dtype=np.float64)
     a = np.column_stack([d_pred, np.ones_like(d_pred)])
     n = len(d_pred)
+    if n < 2:
+        return 1.0, 0.0, float(np.median(np.abs(d_pred - z_gt))) if n else 0.0
+
     rng = np.random.RandomState(0)
     i, j = rng.randint(0, n, seed_pairs), rng.randint(0, n, seed_pairs)
     spread = d_pred[i] - d_pred[j]
     usable = np.abs(spread) > 1e-3
+
+    tol_seed = np.maximum(inlier_tol_m, 0.025 * np.maximum(z_gt, 0.5))
+    candidates: list[tuple[float, float]] = []
+    pos = d_pred > 1e-3
+    if np.any(pos):
+        s_pure = float(np.median(z_gt[pos] / d_pred[pos]))
+        if 0.05 <= s_pure <= 20.0:
+            candidates.append((s_pure, 0.0))
+
     if np.any(usable):
-        s0 = float(np.median((z_gt[i] - z_gt[j])[usable] / spread[usable]))
-        sol = np.array([s0, float(np.median(z_gt - s0 * d_pred))])
+        slopes = (z_gt[i] - z_gt[j])[usable] / spread[usable]
+        s0 = float(np.median(slopes))
+        if 0.05 <= s0 <= 20.0:
+            candidates.append((s0, float(np.median(z_gt - s0 * d_pred))))
+        # Sample up to 64 valid pairs to resist >25% gross frame outliers
+        valid_pairs = np.flatnonzero(usable)[:64]
+        for idx_p in valid_pairs:
+            s_c = float(slopes[idx_p])
+            if 0.05 <= s_c <= 20.0:
+                t_c = float(z_gt[i[usable][idx_p]] - s_c * d_pred[i[usable][idx_p]])
+                if abs(t_c) <= max(3.0, 1.5 * float(np.median(z_gt))):
+                    candidates.append((s_c, t_c))
+
+    if candidates:
+        cand_arr = np.asarray(candidates, dtype=np.float64)  # (C, 2)
+        preds_all = cand_arr[:, 0:1] * d_pred[None, :] + cand_arr[:, 1:2]  # (C, N)
+        errs_all = np.abs(preds_all - z_gt[None, :])
+        inlier_counts = np.sum(errs_all <= tol_seed[None, :], axis=1)
+        best_count = int(np.max(inlier_counts))
+        tied = np.flatnonzero(inlier_counts == best_count)
+        best_idx = int(tied[np.argmin(np.median(errs_all[tied], axis=1))])
+        sol = cand_arr[best_idx].copy()
     else:
         sol = np.array([1.0, 0.0])
 
     for _ in range(iters):
         resid = a @ sol - z_gt
-        cutoff = max(inlier_tol_m, 3.0 * float(np.median(np.abs(resid - np.median(resid)))))
+        med_r = float(np.median(resid))
+        mad_r = float(np.median(np.abs(resid - med_r)))
+        cutoff = max(inlier_tol_m, 2.5 * 1.4826 * mad_r) if mad_r > 0 else inlier_tol_m
         keep = np.abs(resid) <= cutoff
         if np.sum(keep) < 4:
             break
-        sol, _, _, _ = np.linalg.lstsq(a[keep], z_gt[keep], rcond=None)
+        new_sol, _, _, _ = np.linalg.lstsq(a[keep], z_gt[keep], rcond=None)
+        if np.isfinite(new_sol).all() and 0.05 <= new_sol[0] <= 20.0:
+            sol = new_sol
 
     resid = a @ sol - z_gt
     return float(sol[0]), float(sol[1]), float(np.median(np.abs(resid)))
+
+
+def _select_diverse_partners(
+    i: int,
+    cand: list[tuple[float, int]],
+    max_partners: int,
+    nonlocal_gap: int = 6,
+) -> list[int]:
+    """Select closest partners while reserving up to 2 slots for non-local views."""
+    if len(cand) <= max_partners or max_partners < 4:
+        return [j for _, j in cand[:max_partners]]
+    nonlocal_picks = [j for _, j in cand if abs(j - i) > nonlocal_gap][:2]
+    selected = list(nonlocal_picks)
+    for _, j in cand:
+        if j not in selected:
+            selected.append(j)
+        if len(selected) >= max_partners:
+            break
+    return selected[:max_partners]
 
 
 def cross_view_scale_outliers(
@@ -871,34 +998,25 @@ def cross_view_scale_outliers(
     max_camera_dist_m: float = 3.0,
     min_pixels: int = 300,
     min_partners: int = 3,
+    max_partners_per_frame: int = 24,
+    device: str | None = None,
 ) -> tuple[dict[str, float], list[str]]:
-    """Find frames whose depth disagrees in scale with every frame that overlaps them.
+    """Find frames whose depth disagrees in scale with overlapping registered views.
 
-    COLMAP tracks cannot catch this. A frame gets a handful of triangulated points,
-    clustered wherever the scene had texture; an affine fit to them can land inside
-    ``max_residual_m`` while the rest of the depth map is structurally wrong. Measured on
-    ``current_scene``: ``frame_01275.jpg`` fits its 56 tracks to under 8 cm and is still
-    28% out of scale against 67 overlapping frames. Unprojected, it lays a copy of the
-    wall 28 cm off the real one -- the duplicated facade.
-
-    Dense co-visible pixels are the evidence the tracks lack: hundreds of thousands of
-    them, spanning the scene's whole depth range, against every overlapping frame rather
-    than the nearest few (which are temporal neighbours sharing the same error). For each
-    pair the median ratio ``observed / reprojected`` is a relative scale; a frame's median
-    over its partners is its disagreement with consensus.
-
-    Returns ``(ratio per frame, names beyond tol)``. Outliers are reported for exclusion
-    rather than rescaled: their per-partner ratios scatter 2-6x more than a healthy
-    frame's, so the depth map is misshapen, not merely mis-scaled, and one scalar cannot
-    repair it.
+    Caps comparisons at ``max_partners_per_frame`` spatially/directionally closest
+    partners so complexity remains O(N), and runs batched projection on GPU when available.
+    Returns ``(ratio per frame, names beyond tol)``.
     """
+    n_frames = len(depths)
+    if n_frames == 0:
+        return {}, []
     K = np.asarray(intrinsics, dtype=np.float64)
     K = K[0] if K.ndim == 3 else K
     s = max(1, int(subsample))
     fx, fy = K[0, 0] / s, K[1, 1] / s
     cx, cy = K[0, 2] / s, K[1, 2] / s
-    small = [np.asarray(d)[::s, ::s] for d in depths]
-    h, w = small[0].shape[:2]
+    small_arr = np.stack([np.asarray(d, dtype=np.float32)[::s, ::s] for d in depths], axis=0)
+    h, w = small_arr.shape[1], small_arr.shape[2]
     vg, ug = np.mgrid[0:h, 0:w]
     ug = ug.ravel().astype(np.float64)
     vg = vg.ravel().astype(np.float64)
@@ -908,10 +1026,98 @@ def cross_view_scale_outliers(
     centres = c2w[:, :3, 3]
     optical_axes = c2w[:, :3, 2]  # +Z is viewing direction in OpenCV camera frame
 
+    # Scale-agnostic max camera distance when uncalibrated
+    valid_sample = small_arr[(small_arr > 0.2) & np.isfinite(small_arr)]
+    med_depth = float(np.median(valid_sample[::max(1, len(valid_sample) // 4096)])) if valid_sample.size else 2.0
+    eff_max_dist = max(max_camera_dist_m, 1.2 * med_depth)
+    eff_max_z = max(8.0, 3.5 * med_depth)
+
+    use_gpu = (device == "cuda") or (device is None and torch.cuda.is_available())
+    if use_gpu:
+        small_t = w2c_t = c2w_t = ug_t = vg_t = None
+        try:
+            dev = torch.device("cuda")
+            small_t = torch.from_numpy(small_arr).to(dev, dtype=torch.float32)  # (N, H, W)
+            w2c_t = torch.from_numpy(w2c.astype(np.float32)).to(dev)
+            c2w_t = torch.from_numpy(c2w.astype(np.float32)).to(dev)
+            ug_t = torch.from_numpy(ug.astype(np.float32)).to(dev)
+            vg_t = torch.from_numpy(vg.astype(np.float32)).to(dev)
+            ratios_gpu: dict[str, float] = {}
+            with torch.inference_mode():
+                for i in range(n_frames):
+                    z_i = small_t[i].reshape(-1)
+                    ok = torch.isfinite(z_i) & (z_i > 0.3) & (z_i < eff_max_z)
+                    if int(torch.sum(ok).item()) < min_pixels:
+                        continue
+                    dist = np.linalg.norm(centres - centres[i], axis=1)
+                    cos_sim = optical_axes @ optical_axes[i]
+                    cand = [
+                        (float(dist[j] / max(cos_sim[j], 0.2)), j)
+                        for j in range(n_frames)
+                        if j != i and 0.05 < dist[j] < eff_max_dist and cos_sim[j] >= 0.35
+                    ]
+                    if len(cand) < min_partners:
+                        continue
+                    cand.sort(key=lambda x: x[0])
+                    partner_idx = _select_diverse_partners(i, cand, max_partners_per_frame)
+                    P = len(partner_idx)
+                    z_ok = z_i[ok]
+                    pc_i = torch.stack([
+                        (ug_t[ok] - cx) * z_ok / fx,
+                        (vg_t[ok] - cy) * z_ok / fy,
+                        z_ok,
+                    ], dim=-1)  # (M, 3)
+                    pts_w = pc_i @ c2w_t[i, :3, :3].T + c2w_t[i, :3, 3]  # (M, 3)
+                    w2c_p = w2c_t[partner_idx]  # (P, 4, 4)
+                    # Standard 2D matmuls (P calls on small M <= ~15k points): ROCm-safe
+                    pts_w_h = torch.cat([pts_w, torch.ones((pts_w.shape[0], 1), device=dev, dtype=torch.float32)], dim=-1)
+                    w2c_cat = w2c_p.permute(2, 0, 1).reshape(4, P * 4)
+                    pc_p = (pts_w_h @ w2c_cat).reshape(pts_w.shape[0], P, 4).permute(1, 0, 2)  # (P, M, 4)
+                    pz = pc_p[..., 2]
+                    pu = pc_p[..., 0] * fx / torch.clamp(pz, min=1e-6) + cx
+                    pv = pc_p[..., 1] * fy / torch.clamp(pz, min=1e-6) + cy
+                    m = (pz > 0.3) & (pu >= 0) & (pu < w - 1) & (pv >= 0) & (pv < h - 1)
+                    v_int = torch.clamp(torch.round(pv).long(), 0, h - 1)
+                    u_int = torch.clamp(torch.round(pu).long(), 0, w - 1)
+                    p_idx_t = torch.tensor(partner_idx, device=dev, dtype=torch.long)[:, None].expand_as(v_int)
+                    obs = small_t[p_idx_t, v_int, u_int]
+                    g_not_occ = m & torch.isfinite(obs) & (obs > 0.3) & (obs >= 0.72 * pz)
+                    ratio_all = obs / torch.clamp(pz, min=1e-6)
+                    g_inlier = g_not_occ & (ratio_all < 1.40)
+                    g_shrunk = g_not_occ & (ratio_all >= 1.40) & (ratio_all < 5.0)
+                    not_occ_counts = torch.sum(g_not_occ, dim=1).cpu().numpy()
+                    inlier_counts = torch.sum(g_inlier, dim=1).cpu().numpy()
+                    shrunk_counts = torch.sum(g_shrunk, dim=1).cpu().numpy()
+                    per_pair = []
+                    for pi in range(P):
+                        cnt_in = int(inlier_counts[pi])
+                        cnt_no = int(not_occ_counts[pi])
+                        cnt_sh = int(shrunk_counts[pi])
+                        if cnt_in >= min_pixels:
+                            vals = ratio_all[pi, g_inlier[pi]].cpu().numpy()
+                            per_pair.append((float(np.median(vals)), cnt_in))
+                        elif cnt_no >= min_pixels and cnt_sh >= min_pixels and cnt_sh >= 0.60 * cnt_no:
+                            vals = ratio_all[pi, g_shrunk[pi]].cpu().numpy()
+                            per_pair.append((float(np.median(vals)), cnt_sh))
+                    if len(per_pair) >= min_partners:
+                        rr = np.array([x[0] for x in per_pair])
+                        wt = np.array([x[1] for x in per_pair], dtype=np.float64)
+                        o = np.argsort(rr)
+                        cw = np.cumsum(wt[o])
+                        ratios_gpu[str(names[i])] = float(rr[o][np.searchsorted(cw, cw[-1] / 2)])
+            outliers = [n for n, r in ratios_gpu.items() if abs(r - 1.0) > tol]
+            return ratios_gpu, sorted(outliers)
+        except Exception:
+            pass
+        finally:
+            del small_t, w2c_t, c2w_t, ug_t, vg_t
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
     world = []
-    for i, d in enumerate(small):
-        z = d.ravel().astype(np.float64)
-        ok = np.isfinite(z) & (z > 0.3) & (z < 8.0)
+    for i in range(n_frames):
+        z = small_arr[i].ravel().astype(np.float64)
+        ok = np.isfinite(z) & (z > 0.3) & (z < eff_max_z)
         pc = np.stack([(ug[ok] - cx) * z[ok] / fx, (vg[ok] - cy) * z[ok] / fy, z[ok]], -1)
         world.append(pc @ c2w[i][:3, :3].T + c2w[i][:3, 3])
 
@@ -921,12 +1127,16 @@ def cross_view_scale_outliers(
             return None
         dist = np.linalg.norm(centres - centres[i], axis=1)
         cos_sim = optical_axes @ optical_axes[i]
+        cand = [
+            (float(dist[j] / max(cos_sim[j], 0.2)), j)
+            for j in range(len(world))
+            if j != i and 0.05 < dist[j] < eff_max_dist and cos_sim[j] >= 0.35
+        ]
+        if len(cand) < min_partners:
+            return None
+        cand.sort(key=lambda x: x[0])
         per_pair = []
-        for j in range(len(world)):
-            # Optical axis co-visibility: skip cameras looking in divergent directions
-            # (e.g. ground floor looking forward vs mezzanine looking upward).
-            if j == i or not (0.05 < dist[j] < max_camera_dist_m) or cos_sim[j] < 0.35:
-                continue
+        for j in _select_diverse_partners(i, cand, max_partners_per_frame):
             pc = pts @ w2c[j][:3, :3].T + w2c[j][:3, 3]
             z = pc[:, 2]
             u = pc[:, 0] * fx / np.maximum(z, 1e-6) + cx
@@ -936,24 +1146,20 @@ def cross_view_scale_outliers(
                 continue
             v_int = np.clip(np.round(v[m]).astype(int), 0, h - 1)
             u_int = np.clip(np.round(u[m]).astype(int), 0, w - 1)
-            obs = small[j][v_int, u_int]
-            # Mutual visibility gate: if obs < 0.72 * z, camera j sees a foreground occluder
-            # in front of camera i's surface (e.g. mezzanine floor blocking view of the roof),
-            # so the ray cannot measure scale consensus.
+            obs = small_arr[j][v_int, u_int]
             g = np.isfinite(obs) & (obs > 0.3) & (obs >= 0.72 * z[m])
-            if int(g.sum()) < min_pixels:
+            not_occ_cnt = int(g.sum())
+            if not_occ_cnt < min_pixels:
                 continue
-            r = obs[g] / z[m][g]
-            # Keep scale-like ratios only; the rest is occlusion
-            r = r[(r > 0.72) & (r < 1.40)]
-            if len(r) < min_pixels:
-                continue
-            per_pair.append((float(np.median(r)), len(r)))
+            r_all = obs[g] / z[m][g]
+            r_in = r_all[(r_all > 0.72) & (r_all < 1.40)]
+            if len(r_in) >= min_pixels:
+                per_pair.append((float(np.median(r_in)), len(r_in)))
+            else:
+                r_sh = r_all[(r_all >= 1.40) & (r_all < 5.0)]
+                if len(r_sh) >= min_pixels and len(r_sh) >= 0.60 * not_occ_cnt:
+                    per_pair.append((float(np.median(r_sh)), len(r_sh)))
         if len(per_pair) >= min_partners:
-            # Weighted by co-visible pixels, not one vote per partner. A frame overlaps a
-            # few partners on the wall it misplaces (thousands of pixels each) and many
-            # more on a sliver of floor; unweighted, the slivers outvote the evidence and
-            # a 20%-off frame scores 1.00.
             rr = np.array([x[0] for x in per_pair])
             wt = np.array([x[1] for x in per_pair], dtype=np.float64)
             o = np.argsort(rr)
@@ -962,7 +1168,7 @@ def cross_view_scale_outliers(
         return None
 
     ratios: dict[str, float] = {}
-    max_workers = min(16, max(1, os.cpu_count() or 4))
+    max_workers = min(4, max(1, os.cpu_count() or 4))
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         for res in executor.map(_eval_frame, range(len(world))):
             if res is not None:
@@ -1018,12 +1224,43 @@ class ChunkTrackAligner:
         self.frame_kept: dict[str, int] = {n: 0 for n in self.names}
         self.frame_scale: dict[str, float] = {}
         self.image_size = image_size
+        self._explicit_image_size = image_size is not None
         if self.image_size is None and colmap_cameras:
             cam = next(iter(colmap_cameras.values()))
             self.image_size = (int(cam["width"]), int(cam["height"]))
+            self._explicit_image_size = True
+
+        # Filter zero/micro-baseline COLMAP triangulations on real multi-position scans
+        cam_centers: dict[str, np.ndarray] = {}
+        for img_name, img in colmap_images.items():
+            R_w2c = np.asarray(img["R_w2c"], dtype=np.float64)
+            t_w2c = np.asarray(img["t_w2c"], dtype=np.float64)
+            cam_centers[img_name] = -(R_w2c.T @ t_w2c)
+        if len(cam_centers) >= 2:
+            all_c = np.stack(list(cam_centers.values()), axis=0)
+            scene_cam_diameter = float(2.0 * np.max(np.linalg.norm(all_c - all_c.mean(axis=0), axis=1)))
+        else:
+            scene_cam_diameter = 0.0
+
+        micro_baseline_pids: set[int] = set()
+        if scene_cam_diameter > 0.25:
+            pid_obs_centers: dict[int, list[np.ndarray]] = {}
+            for img_name, img in colmap_images.items():
+                c_pos = cam_centers[img_name]
+                for pid in np.asarray(img["p3d_ids"]):
+                    pid_i = int(pid)
+                    if pid_i >= 0 and pid_i in points_3d:
+                        pid_obs_centers.setdefault(pid_i, []).append(c_pos)
+            for pid_i, c_list in pid_obs_centers.items():
+                if len(c_list) >= 2:
+                    c_arr = np.stack(c_list, axis=0)
+                    diam = float(2.0 * np.max(np.linalg.norm(c_arr - c_arr.mean(axis=0), axis=1)))
+                    if diam < 0.05:
+                        micro_baseline_pids.add(pid_i)
 
         # Triangulated (pixel, z_camera) pairs per frame, built once.
         self._tracks: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._track_pids: dict[int, np.ndarray] = {}
         max_obs_x = 0.0
         max_obs_y = 0.0
         for idx, name in enumerate(self.names):
@@ -1031,7 +1268,10 @@ class ChunkTrackAligner:
             if img is None:
                 continue
             ids = np.asarray(img["p3d_ids"])
-            keep = np.array([pid >= 0 and pid in points_3d for pid in ids], dtype=bool)
+            keep = np.array(
+                [pid >= 0 and pid in points_3d and int(pid) not in micro_baseline_pids for pid in ids],
+                dtype=bool,
+            )
             if not np.any(keep):
                 continue
             ids = ids[keep]
@@ -1043,6 +1283,7 @@ class ChunkTrackAligner:
             if np.any(good):
                 obs = np.asarray(img["obs_xy"])[keep][good]
                 self._tracks[idx] = (obs, z_gt[good])
+                self._track_pids[idx] = ids[good].astype(np.int64)
                 max_obs_x = max(max_obs_x, float(np.max(obs[:, 0])))
                 max_obs_y = max(max_obs_y, float(np.max(obs[:, 1])))
 
@@ -1051,51 +1292,113 @@ class ChunkTrackAligner:
 
         self._history_scales: list[float] = []
         self._history_shifts: list[float] = []
+        self.degenerate_windows: int = 0
 
-    def _sample(self, idx: int, dmap: np.ndarray) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    def _sample_with_pids(self, idx: int, dmap: np.ndarray) -> Optional[tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]]:
         tr = self._tracks.get(idx)
         if tr is None:
             return None
         uv, z_gt = tr
         h, w = dmap.shape[:2]
 
-        orig_w, orig_h = self.image_size if self.image_size is not None else (w, h)
-        sx = w / float(orig_w) if orig_w > 0 else 1.0
-        sy = h / float(orig_h) if orig_h > 0 else 1.0
+        if self._explicit_image_size and self.image_size is not None:
+            orig_w, orig_h = self.image_size
+            sx = w / float(orig_w) if orig_w > 0 else 1.0
+            sy = h / float(orig_h) if orig_h > 0 else 1.0
+        elif self.image_size is not None and (self.image_size[0] > w or self.image_size[1] > h):
+            orig_w, orig_h = self.image_size
+            sx = w / float(orig_w) if orig_w > 0 else 1.0
+            sy = h / float(orig_h) if orig_h > 0 else 1.0
+        else:
+            sx = sy = 1.0
 
         u = np.clip(np.round(uv[:, 0] * sx).astype(int), 0, w - 1)
         v = np.clip(np.round(uv[:, 1] * sy).astype(int), 0, h - 1)
         d = dmap[v, u]
         ok = np.isfinite(d) & (d > 0.15)
-        return (d[ok], z_gt[ok]) if np.any(ok) else None
+        if not np.any(ok):
+            return None
+        pids = self._track_pids.get(idx)
+        ok_pids = pids[ok] if (pids is not None and len(pids) == len(ok)) else None
+        return d[ok], z_gt[ok], ok_pids
+
+    def _sample(self, idx: int, dmap: np.ndarray) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        res = self._sample_with_pids(idx, dmap)
+        if res is None:
+            return None
+        return res[0], res[1]
 
     def __call__(self, frame_indices: Sequence[int],
                  depths: Sequence[np.ndarray]) -> list[Optional[np.ndarray]]:
         samples = {}
+        unique_pids: set[int] = set()
+        has_pid_tracking = False
         for gi, dmap in zip(frame_indices, depths):
-            s = self._sample(gi, dmap)
-            if s is not None:
-                samples[gi] = s
+            res = self._sample_with_pids(gi, dmap)
+            if res is not None:
+                d_ok, z_ok, ok_pids = res
+                samples[gi] = (d_ok, z_ok)
+                if ok_pids is not None:
+                    has_pid_tracking = True
+                    unique_pids.update(int(p) for p in ok_pids)
+        def_s = float(np.median(self._history_scales)) if self._history_scales else 1.0
+        def_t = float(np.median(self._history_shifts)) if self._history_shifts else 0.0
+
+        is_degenerate = False
+        pooled_s, pooled_t, pooled_mad = def_s, def_t, 0.0
+        n_unique_pts = 0
+        scale_ratio = 1.0
         if not samples:
-            # Zero ground truth tracks in this window (e.g. looking up at smooth ceiling/roof)
-            # Use sequence's robust median scale & shift from preceding windows so ceiling
-            # is metrically aligned and preserved rather than discarded.
-            def_s = float(np.median(self._history_scales)) if self._history_scales else 1.0
-            def_t = float(np.median(self._history_shifts)) if self._history_shifts else 0.0
+            is_degenerate = True
+        else:
+            all_d_pred = np.concatenate([s[0] for s in samples.values()])
+            all_z_gt = np.concatenate([s[1] for s in samples.values()])
+            n_unique_pts = len(unique_pids) if has_pid_tracking else len(all_z_gt)
+            med_z = float(np.median(all_z_gt))
+            z_span = float(np.ptp(all_z_gt))
+            if z_span < 0.25 * max(med_z, 0.5) or len(all_z_gt) < 6:
+                pooled_s = float(np.median(all_z_gt / np.maximum(all_d_pred, 1e-4)))
+                pooled_t = 0.0
+                pooled_mad = float(np.median(np.abs(pooled_s * all_d_pred - all_z_gt)))
+            else:
+                pooled_s, pooled_t, pooled_mad = robust_affine(all_d_pred, all_z_gt)
+
+            scale_ratio = pooled_s / max(def_s, 1e-4)
+            tol_pooled = max(self.max_residual_m, 0.03 * med_z)
+            if not np.isfinite(pooled_s) or pooled_s <= 0.05 or pooled_s > 20.0:
+                is_degenerate = True
+            elif bool(self._history_scales) and n_unique_pts < 8 and (scale_ratio < 0.60 or scale_ratio > 1.65):
+                is_degenerate = True
+            elif (scale_ratio < 0.25 or scale_ratio > 4.0) and pooled_mad > tol_pooled:
+                is_degenerate = True
+            elif len(all_z_gt) < 8 and med_z < 0.35 and (not self._history_scales or def_s > 0.6):
+                is_degenerate = True
+            elif med_z < 0.85 and float(np.median(all_d_pred)) > 1.5 and pooled_mad > tol_pooled:
+                is_degenerate = True
+
+        if is_degenerate:
+            self.degenerate_windows += 1
             out_fallback: list[Optional[np.ndarray]] = []
             for gi, dmap in zip(frame_indices, depths):
                 name = self.names[gi]
+                sample = samples.get(gi)
+                if sample is not None and len(sample[1]) >= 12:
+                    fb_mad = float(np.median(np.abs(def_s * sample[0] + def_t - sample[1])))
+                    if fb_mad < self.frame_residual_m.get(name, math.inf):
+                        self.frame_residual_m[name] = fb_mad
+                        self.frame_scale[name] = def_s
+                    tol = max(self.max_residual_m, 0.04 * float(np.median(sample[1])))
+                    if fb_mad > tol:
+                        out_fallback.append(None)
+                        continue
                 self.frame_kept[name] += 1
                 self.frame_scale[name] = def_s
                 out_fallback.append((def_s * dmap + def_t).astype(np.float32))
             return out_fallback
 
-        pooled_s, pooled_t, pooled_mad = robust_affine(
-            np.concatenate([s[0] for s in samples.values()]),
-            np.concatenate([s[1] for s in samples.values()]),
-        )
-        self._history_scales.append(pooled_s)
-        self._history_shifts.append(pooled_t)
+        if n_unique_pts >= 12 or not self._history_scales or (0.60 <= scale_ratio <= 1.65):
+            self._history_scales.append(pooled_s)
+            self._history_shifts.append(pooled_t)
 
         out: list[Optional[np.ndarray]] = []
         for gi, dmap in zip(frame_indices, depths):
@@ -1109,7 +1412,22 @@ class ChunkTrackAligner:
             if mad < self.frame_residual_m.get(name, math.inf):
                 self.frame_residual_m[name] = mad
                 self.frame_scale[name] = pooled_s
-            if mad > self.max_residual_m and sample is not None:
+            frame_tol = (
+                max(self.max_residual_m, 0.03 * float(np.median(sample[1])))
+                if sample is not None else self.max_residual_m
+            )
+            if mad > frame_tol and sample is not None:
+                # Detect degenerate collapsed tracks on genuinely sparse frames only
+                d_sample, z_sample = sample
+                sample_is_collapsed = (
+                    (len(z_sample) < 8 and mad > 0.25) or
+                    (len(z_sample) < 12 and float(np.median(z_sample)) < 0.85 and float(np.median(d_sample)) > 1.5)
+                )
+                if sample_is_collapsed:
+                    self.frame_kept[name] += 1
+                    self.frame_scale[name] = def_s
+                    out.append((def_s * dmap + def_t).astype(np.float32))
+                    continue
                 out.append(None)
                 continue
             self.frame_kept[name] += 1
@@ -1495,39 +1813,44 @@ def compute_surface_normals(
     h, w = depth_metric.shape[:2]
     sx = w / float(intrinsics.w) if intrinsics.w > 0 else 1.0
     sy = h / float(intrinsics.h) if intrinsics.h > 0 else 1.0
-    fx, fy = intrinsics.fl_x * sx, intrinsics.fl_y * sy
-    cx, cy = intrinsics.cx * sx, intrinsics.cy * sy
-
-    y_grid, x_grid = np.mgrid[0:h, 0:w].astype(np.float32)
-
-    # 3D coordinates in camera space: P = [ (x - cx)/fx * d, -(y - cy)/fy * d, -d ]
-    x_cam = (x_grid - cx) * depth_metric / fx
-    y_cam = -(y_grid - cy) * depth_metric / fy
-    z_cam = -depth_metric
-
-    p_cam = np.stack([x_cam, y_cam, z_cam], axis=-1).astype(np.float32)  # (H, W, 3)
+    fx, fy = float(intrinsics.fl_x) * sx, float(intrinsics.fl_y) * sy
+    cx, cy = float(intrinsics.cx) * sx, float(intrinsics.cy) * sy
 
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    points = torch.from_numpy(p_cam).to(device)
-    valid = torch.from_numpy(depth_metric > 1e-6).to(device)
-    depth_t = torch.from_numpy(depth_metric.astype(np.float32)).to(device)
+    depth_cpu = np.asarray(depth_metric, dtype=np.float32)
 
-    normal, _residual, _count = fit_plane_normals(
-        points, valid,
-        radius=SURFACE_NORMAL_PLANE_FIT_RADIUS,
-        dist_thresh_abs=SURFACE_NORMAL_DIST_TOL_ABS_M,
-        dist_thresh_rel=SURFACE_NORMAL_DIST_TOL_REL,
-        depth=depth_t,
-    )
+    with torch.inference_mode():
+        depth_t = torch.from_numpy(depth_cpu).to(device=device, dtype=torch.float32)
+        y_grid, x_grid = torch.meshgrid(
+            torch.arange(h, device=device, dtype=torch.float32),
+            torch.arange(w, device=device, dtype=torch.float32),
+            indexing="ij",
+        )
+        # 3D coordinates in camera space: P = [ (x - cx)/fx * d, -(y - cy)/fy * d, -d ]
+        points = torch.stack([
+            (x_grid - cx) * depth_t / fx,
+            -(y_grid - cy) * depth_t / fy,
+            -depth_t,
+        ], dim=-1)
+        valid = depth_t > 1e-6
 
-    # OpenGL camera convention (+Z out of the screen, camera at origin): the ray
-    # from camera to surface is +z_cam is negative-forward, so p_cam itself is
-    # that ray. Orient toward camera, matching the previous cross-product's
-    # "flip so +Z" convention.
-    ray_dir = torch.nn.functional.normalize(points, dim=-1, eps=1e-8)
-    normal = orient_towards(normal, ray_dir)
+        normal, _residual, _count = fit_plane_normals(
+            points, valid,
+            radius=SURFACE_NORMAL_PLANE_FIT_RADIUS,
+            dist_thresh_abs=SURFACE_NORMAL_DIST_TOL_ABS_M,
+            dist_thresh_rel=SURFACE_NORMAL_DIST_TOL_REL,
+            depth=depth_t,
+        )
 
-    return normal.cpu().numpy().astype(np.float32)
+        # OpenGL camera convention (+Z out of the screen, camera at origin): the ray
+        # from camera to surface is +z_cam is negative-forward, so p_cam itself is
+        # that ray. Orient toward camera, matching the previous cross-product's
+        # "flip so +Z" convention.
+        ray_dir = torch.nn.functional.normalize(points, dim=-1, eps=1e-8)
+        normal = orient_towards(normal, ray_dir)
+        out = normal.cpu().numpy().astype(np.float32)
+
+    return out
 
 
 def extract_and_polish_normals(
@@ -1610,6 +1933,8 @@ class GlobalDepthGraphOptimizer:
         anchor_weight: float = 500.0,
         reg_scale_weight: float = 0.5,
         reg_shift_weight: float = 0.05,
+        smooth_weight: float = 5.0,
+        unverified_weight: float = 20.0,
     ):
         self.min_depth = min_depth
         self.max_depth = max_depth
@@ -1620,12 +1945,15 @@ class GlobalDepthGraphOptimizer:
         self.anchor_weight = anchor_weight
         self.reg_scale_weight = reg_scale_weight
         self.reg_shift_weight = reg_shift_weight
+        self.smooth_weight = smooth_weight
+        self.unverified_weight = unverified_weight
 
     def optimize(
         self,
         keyframes: Sequence[Keyframe],
         raw_depth_maps: Sequence[np.ndarray],
         intrinsics: CameraIntrinsics,
+        unverified_indices: Sequence[int] | set[int] | None = None,
     ) -> GlobalDepthGraphResult:
         n_frames = len(keyframes)
         if n_frames == 0 or len(raw_depth_maps) != n_frames:
@@ -1672,6 +2000,7 @@ class GlobalDepthGraphOptimizer:
         residuals_record = []
         num_temporal_edges = 0
         num_loop_edges = 0
+        frame_edge_count = [0] * n_frames
 
         def add_constraint(i_idx: int, j_idx: int, di: float, dj: float, alpha: float, beta: float, weight: float = 1.0):
             nonlocal row_idx
@@ -1685,6 +2014,8 @@ class GlobalDepthGraphOptimizer:
             ])
             b_vec.append(float(weight * beta))
             row_idx += 1
+            frame_edge_count[i_idx] += 1
+            frame_edge_count[j_idx] += 1
 
         # 1. Sequential Temporal Edges (offsets 1 and 2)
         for i in range(n_frames):
@@ -1847,10 +2178,29 @@ class GlobalDepthGraphOptimizer:
         rows.append(row_idx); cols.append(0); data.append(float(self.anchor_weight)); b_vec.append(float(self.anchor_weight * 1.0)); row_idx += 1
         rows.append(row_idx); cols.append(1); data.append(float(self.anchor_weight)); b_vec.append(0.0); row_idx += 1
 
-        # 5. Soft Prior Regularization for all frames
+        # 5. Adjacent Frame Smoothness Regularization (s_k - s_{k+1} = 0, t_k - t_{k+1} = 0)
+        if self.smooth_weight > 0.0:
+            for k in range(n_frames - 1):
+                rows.extend([row_idx, row_idx])
+                cols.extend([2 * k, 2 * (k + 1)])
+                data.extend([float(self.smooth_weight), float(-self.smooth_weight)])
+                b_vec.append(0.0)
+                row_idx += 1
+
+                rows.extend([row_idx, row_idx])
+                cols.extend([2 * k + 1, 2 * (k + 1) + 1])
+                data.extend([float(self.smooth_weight), float(-self.smooth_weight)])
+                b_vec.append(0.0)
+                row_idx += 1
+
+        # 6. Soft Prior Regularization for all frames
+        unverified_set = set(unverified_indices) if unverified_indices is not None else set()
         for k in range(n_frames):
-            rows.append(row_idx); cols.append(2 * k); data.append(float(self.reg_scale_weight)); b_vec.append(float(self.reg_scale_weight * 1.0)); row_idx += 1
-            rows.append(row_idx); cols.append(2 * k + 1); data.append(float(self.reg_shift_weight)); b_vec.append(0.0); row_idx += 1
+            is_unverified = (k in unverified_set) or (frame_edge_count[k] < 8)
+            w_scale = self.unverified_weight if is_unverified else self.reg_scale_weight
+            w_shift = self.unverified_weight if is_unverified else self.reg_shift_weight
+            rows.append(row_idx); cols.append(2 * k); data.append(float(w_scale)); b_vec.append(float(w_scale * 1.0)); row_idx += 1
+            rows.append(row_idx); cols.append(2 * k + 1); data.append(float(w_shift)); b_vec.append(0.0); row_idx += 1
 
         # Assemble sparse system
         A = sp.csr_matrix((data, (rows, cols)), shape=(row_idx, 2 * n_frames))

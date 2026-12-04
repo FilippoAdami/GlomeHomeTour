@@ -97,3 +97,41 @@ def test_exhausted_retained_routes_reports_spatial_candidate_cap(monkeypatch):
                         lambda *_, **__: (_ for _ in ()).throw(ValueError('blocked after smoothing')))
     with pytest.raises(ValueError, match='spatial route search was capped'):
         generator.validated_trajectory(plan, None, None, None, {}, None)
+
+
+def test_edited_tour_validates_shots_without_traversing_the_cuts():
+    floor = o3d.geometry.TriangleMesh.create_box(width=6, height=.02, depth=4)
+    floor.translate([-3, -.02, -2])
+    wall = o3d.geometry.TriangleMesh.create_box(width=.1, height=2, depth=4)
+    wall.translate([-.05, 0, -2])
+    mesh = floor + wall
+
+    def ray_scene(part):
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(part))
+        return scene
+
+    floor_scene = ray_scene(floor)
+    pose = np.eye(4)
+    pose[:3, 3] = [-1, 1, 0]
+    plan = {
+        'checkpoints': [{'number': 1, 'kind': 'photo', 'scan': 'scan_0', 'floor': 'BASE',
+                         'position': [-1, 1, 0], 'camera_to_world': pose.tolist()},
+                        {'number': 2, 'kind': 'panorama', 'scan': 'scan_1', 'floor': 'BASE',
+                         'position': [1, 1, 0], 'minimum_turn_degrees': 240},
+                        {'number': 3, 'kind': 'panorama', 'scan': 'scan_2', 'floor': 'BASE',
+                         'position': [7, 1, 0], 'minimum_turn_degrees': 240}],
+        'edges': [{'from_checkpoint': 1, 'to_checkpoint': 2, 'pieces': [], 'cut_reason': 'No paired door'},
+                  {'from_checkpoint': 2, 'to_checkpoint': 3, 'pieces': [], 'cut_reason': 'No paired door'}],
+    }
+    selected, flight, checks, _ = generator.validated_tour(
+        plan, ray_scene(mesh), np.asarray(mesh.vertices), np.asarray(mesh.triangles),
+        {(scan, 'BASE'): floor_scene for scan in ('scan_0', 'scan_1', 'scan_2')}, None,
+    )
+    assert [c['number'] for c in selected['checkpoints']] == [1, 2]
+    assert [c['checkpoint'] for c in checks['omitted_checkpoints']] == [3]
+    assert flight['cut_frames'] == [60]
+    assert not flight['door_crossings']
+    assert [shot['checkpoints'] for shot in checks['shots']] == [[1], [2]]
+    assert flight['checkpoints'][1]['turn_start_frame'] == 60
+    assert checks['shots'][1]['validation']['panorama_turns'][0]['actual_degrees'] == pytest.approx(240)

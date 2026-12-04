@@ -7,6 +7,7 @@ or Inria Gaussian Splatting modules.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -182,6 +183,8 @@ def restore_source_frame_cameras(workspace: str | Path, cameras: list[dict]) -> 
     if transform.shape != (4, 4) or not np.isfinite(transform).all():
         raise ValueError(f"Invalid Phase 04 camera transform in {report}")
     for camera in cameras:
+        if camera.get("recovered_frame"):
+            continue
         camera["viewmat"] = (camera["viewmat"].astype(np.float64) @ transform).astype(np.float32)
     return cameras
 
@@ -224,7 +227,10 @@ def add_validated_recovery_cameras(
             rejected_pose_names.add(name)
         if not (row.get("pose_valid") and row.get("color_training_eligible")):
             continue
-        sidecar = (depth_root / row["recovered_data"]).resolve()
+        rel_sidecar = row.get("recovered_data")
+        if not isinstance(rel_sidecar, str) or not rel_sidecar:
+            continue
+        sidecar = (depth_root / rel_sidecar).resolve()
         if not sidecar.is_relative_to(depth_root.resolve()) or not sidecar.is_file():
             continue
         with np.load(sidecar, allow_pickle=False) as data:
@@ -258,11 +264,15 @@ def add_validated_recovery_cameras(
         camera["K"] = np.asarray(((K[0, 0] * sx, 0, K[0, 2] * sx),
                                   (0, K[1, 1] * sy, K[1, 2] * sy),
                                   (0, 0, 1)), dtype=np.float32)
+        rejected_pose_names.discard(Path(row["image_name"]).name)
+        rejected_pose_names.discard(name)
+        normal_path = depth_root / "normal_maps" / f"{Path(name).stem}.npy"
+        normal_available = normal_path.is_file()
         camera["recovered_frame"] = True
         camera["depth_supervision_available"] = depth_valid
-        camera["normal_supervision_available"] = False
+        camera["normal_supervision_available"] = normal_available
         camera["depth_map_path"] = sidecar if depth_valid else None
-        camera["normal_map_path"] = None
+        camera["normal_map_path"] = normal_path if normal_available else None
 
     return [camera for camera in cameras if camera["image_path"].name not in rejected_pose_names]
 
@@ -388,7 +398,8 @@ def _map_tensor(root: Path, camera: dict, channels: int, device: torch.device,
         if camera.get(availability_key) is not False and path.is_file():
             if path.suffix == ".npz":
                 with np.load(path, allow_pickle=False) as archive:
-                    data = np.asarray(archive["depth"], dtype=np.float32)
+                    dtype_np = np.float16 if channels == 1 else np.float32
+                    data = np.asarray(archive["depth"], dtype=dtype_np)
             else:
                 data = np.load(path, allow_pickle=False)
             expected_shape = "(H, W)" if channels == 1 else f"(H, W, {channels})"
@@ -410,7 +421,7 @@ def _map_tensor(root: Path, camera: dict, channels: int, device: torch.device,
                 value = F.interpolate(value.float().permute(2, 0, 1)[None], size, mode="bilinear", align_corners=False)[0].permute(1, 2, 0)
             value = value.contiguous()
         size_bytes = 0 if value is None else value.numel() * value.element_size()
-        limit = cache.get("limit", 8 * 1024**3)
+        limit = cache.get("limit", 16 * 1024**3)
         while maps and cache["bytes"] + size_bytes > limit:
             _, old = maps.popitem(last=False)
             if old is not None:
@@ -596,7 +607,13 @@ def _export_ply(path: Path, splats: torch.nn.ParameterDict) -> None:
     for i in range(3): out[f"scale_{i}"] = state["scales"][:, i]
     for i in range(4): out[f"rot_{i}"] = state["quats"][:, i]
     path.parent.mkdir(parents=True, exist_ok=True)
-    PlyData([PlyElement.describe(out, "vertex")], text=False).write(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, suffix=".ply") as file:
+        temporary = Path(file.name)
+    try:
+        PlyData([PlyElement.describe(out, "vertex")], text=False).write(temporary)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _atomic_checkpoint(path: Path, payload: dict) -> None:
@@ -660,8 +677,10 @@ def _optimizer_due(step: int, name: str) -> bool:
 
 
 def train(args: argparse.Namespace) -> Path:
-    if getattr(args, "target_cache_mb", 8192) < 0:
+    if getattr(args, "target_cache_mb", 16384) < 0:
         raise ValueError("--target-cache-mb must be nonnegative")
+    if getattr(args, "max_gaussians", 3_000_000) < 0:
+        raise ValueError("--max-gaussians must be nonnegative")
     if args.iterations < 1:
         raise ValueError("--iterations must be positive")
     geometry_until = getattr(args, "geometry_until", None)
@@ -670,13 +689,14 @@ def train(args: argparse.Namespace) -> Path:
     if geometry_until < 1:
         raise ValueError("--geometry-until must be positive")
     workspace, model_dir = Path(args.source).resolve(), Path(args.model).resolve()
-    cameras = add_validated_recovery_cameras(
+    cameras = restore_source_frame_cameras(
         workspace,
         load_cameras(workspace, args.resolution,
                      normalize_exposure=getattr(args, "normalize_exposure", True)),
-        resolution=args.resolution,
     )
-    cameras = restore_source_frame_cameras(workspace, cameras)
+    cameras = add_validated_recovery_cameras(workspace, cameras, resolution=args.resolution)
+    if not cameras:
+        raise RuntimeError(f"No usable training cameras remain in {workspace} after recovery/rejection filtering")
     cloud = _training_inputs(workspace, cameras, not getattr(args, "no_depth_cloud", False),
                              args.depth_supervision, args.normal_supervision)
     try:
@@ -701,13 +721,13 @@ def train(args: argparse.Namespace) -> Path:
     scene_scale = _scene_scale(cameras)
     rates = {"means": 1.6e-4 * scene_scale, "scales": 5e-3, "quats": 1e-3, "opacities": .025, "sh0": 2.5e-3, "shN": .00025}
     optimizers = {key: torch.optim.Adam([value], lr=rates[key], eps=1e-15, fused=True) for key, value in splats.items()}
-    strategy = FastGSStrategy(verbose=args.verbose)
+    strategy = FastGSStrategy(max_gaussians=getattr(args, "max_gaussians", 3_000_000), verbose=args.verbose)
     strategy.check_sanity(splats, optimizers)
     strategy_state = strategy.initialize_state(scene_scale=scene_scale)
     depth_root = workspace / "depth" / "depth_maps"
     normal_root = workspace / "depth" / "normal_maps"
     map_cache = {"values": OrderedDict(), "bytes": 0,
-                 "limit": getattr(args, "target_cache_mb", 8192) * 1024**2}
+                 "limit": getattr(args, "target_cache_mb", 16384) * 1024**2}
     loss_function = _training_loss if getattr(args, "eager_loss", False) else torch.compile(_training_loss, fullgraph=True)
     pending_cameras = []
     for iteration in range(args.iterations):
@@ -741,6 +761,13 @@ def train(args: argparse.Namespace) -> Path:
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
         if args.verbose and (iteration + 1) % 100 == 0: print(f"{iteration + 1}/{args.iterations}: loss={loss.item():.5f}, splats={len(splats['means'])}", flush=True)
+    del optimizers, strategy_state, map_cache, pending_cameras
+    for camera in cameras:
+        camera.pop("rgb", None)
+        camera.pop("_tensors", None)
+        camera.pop("_maps", None)
+    gc.collect()
+    torch.cuda.empty_cache()
     if getattr(args, "sor_floater_removal", True):
         if getattr(args, "verbose", False):
             print(f"Running SOR floater removal (min_cluster_size={args.sor_min_cluster_size}, min_distance={args.sor_min_distance} world units)...", flush=True)
@@ -765,13 +792,12 @@ def _write_model(model_dir: Path, splats, degree: int, resolution: int) -> Path:
 
 def _self_check(args: argparse.Namespace) -> None:
     workspace = Path(args.source).resolve()
-    cameras = add_validated_recovery_cameras(
+    cameras = restore_source_frame_cameras(
         workspace,
         load_cameras(workspace, args.resolution,
                      normalize_exposure=getattr(args, "normalize_exposure", True)),
-        resolution=args.resolution,
     )
-    cameras = restore_source_frame_cameras(workspace, cameras)
+    cameras = add_validated_recovery_cameras(workspace, cameras, resolution=args.resolution)
     cloud = _training_inputs(workspace, cameras, not args.no_depth_cloud,
                              args.depth_supervision, args.normal_supervision)
     xyz, _ = _load_points(cloud, args.max_points, args.seed)
@@ -792,6 +818,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--footprint-multiplier", type=float, default=.5,
                         help="FastGS compact ellipse level (0 < value <= 1; 1 keeps full gsplat support)")
     parser.add_argument("--max-points", type=int, default=300_000)
+    parser.add_argument("--max-gaussians", type=int, default=3_000_000,
+                        help="hard cap on total Gaussians during densification (0 disables cap; default: 3000000)")
     parser.add_argument("--no-depth-cloud", action="store_true",
                         help="initialize from sparse/0/points3D.ply instead of depth/points3D_depth.ply")
     parser.add_argument("--depth-supervision", action="store_true")
@@ -805,7 +833,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--depth-loss", choices=("pearson", "l1", "log_l1", "scale_shift"), default="pearson")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--verbose", action="store_true")
-    parser.add_argument("--target-cache-mb", type=int, default=8192, help="CPU depth/normal cache ceiling (0 disables caching)")
+    parser.add_argument("--target-cache-mb", type=int, default=16384, help="CPU depth/normal cache ceiling (0 disables caching)")
     parser.add_argument("--eager-loss", action="store_true", help="disable loss fusion for debugging and comparison")
     parser.add_argument("--normalize-exposure", action=argparse.BooleanOptionalAction, default=True,
                         help="normalize per-frame exposure to median scene illumination (default: True)")

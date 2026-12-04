@@ -31,6 +31,14 @@ keep their products under `Generate Floor Plans/`, `Extract Best Views/`, `Gener
 other standalone utilities retain their documented per-product output paths. Existing outputs are
 not moved automatically; rerun the relevant macro step to create its products under the new path.
 
+### Partial outputs and recovery
+
+- Floor plans can recover a missing floor element from horizontal support near the base of its aligned regularized mesh. Unusable scans are recorded and omitted from floor slices when other scans can still be sliced. Missing ceiling ownership keeps the normal geometric cut and disables additional removal of unassigned faces.
+- The floor-plan manifest marks completed base plans as `partial` when optional furnishing, category checks, or measurements fail. Only products from the current run are linked. If the browser cannot rasterize the furnished plan for measurements, the regularized projection supplies the annotation-placement background.
+- Best Views and 360 Pictures keep valid galleries or scan-floor reports when a peer fails and report the macro as `partial`. Panoramas use the published floor meshes even if floor-plan image generation failed. Best Views in auto device mode retries GPU memory exhaustion on CPU. Gaussian panorama rendering still requires CUDA or ROCm.
+- The interactive viewer can publish the available plan styles and validated photos and panoramas, including a plans-only viewer. Available styles and measurements vary by floor. Failed rebuilds preserve the previous publication. A present media manifest with conflicting alignment or panorama provenance still fails validation.
+- Possible Views records omitted scan slices and failed renders while retaining the cutaways it can generate. The unified runner continues through remaining Phase 08 producers after an artifact failure, records the attempt status and timing, and returns a nonzero exit code at the end. It can reuse panorama outputs limited only by coverage and edited cinematics with both final videos. Phase 07 and earlier failures stop the run.
+
 ## Macro step 1: Generate floor plans
 
 Phase 08 is still in progress. Its first macro step is **Generate floor plans**; run it after Phase 07
@@ -74,8 +82,8 @@ categorization reports, final instance associations, unmeasured furnished SVGs, 
 under `current_scene/artifacts/Generate Floor Plans/`. `generate_floor_plans_manifest.json` in that
 folder links the outputs and summarizes the run. Its macro status is complete on success;
 `phase_status` remains `in_progress` because
-Phase 08 has further macro steps to come. Measurement placement requires Chrome or Chromium on
-`PATH`. `--alignment-dir` selects another Phase 07 output, and `--resolution` sets the square
+Phase 08 has further macro steps to come. Chrome or Chromium on `PATH` enables placement against
+the furnished image. `--alignment-dir` selects another Phase 07 output, and `--resolution` sets the square
 projection resolution (default 1024 px).
 
 The final per-instance data for the next Phase 08 step is in
@@ -123,11 +131,12 @@ object/unknown foreground (>40%), and known single-surface (>75%) framings are
 excluded. These gates reduce unusable captures; they cannot turn the existing
 photographs into landscape or retouched listing images.
 
-When accepted scan categories include anything beyond doors and windows, every
-selected image must adequately show at least one such categorized object (feature
-adequacy ≥0.5). Door/window-only scans keep the existing image eligibility rule.
-If no acquired image can meet the object requirement, that scan fails explicitly
-and its previous gallery is preserved. Supplements are also skipped when at least
+When a quality-qualified image adequately shows a categorized object other than
+a door or window (feature adequacy ≥0.5), the selector uses only images that meet
+that condition. If the threshold is unattainable, it ranks the surviving images
+with the existing view selector and records the fallback in the gallery and
+selection manifests. Door/window-only scans keep the existing eligibility rule.
+Supplements are also skipped when at least
 50% of the smaller image's visible acquisition-mesh samples are visible in any
 already selected image. The report records qualifying categories, per-image
 object visibility, overlap rejections, and the maximum selected-pair overlap.
@@ -245,7 +254,9 @@ Gaussian model and vertex-colored mesh. `--width` selects another width divisibl
 height is half the width. +Y is up, longitude zero faces +X, and longitude increases toward
 +Z. The renderer loads Phase 07's filtered per-scan sealed Gaussian PLY, restores its
 geometry and cameras to the source frame for SH evaluation, and preserves all filtering.
-Six overlapping pinhole faces provide Gaussian RGB/alpha; chunked exact raycasts render
+Cube-map faces (`panorama_rendering.py` / `generate_360_pictures.py`) are rasterized
+sequentially one face at a time, and renderer/model GPU memory is explicitly freed inside
+`try/finally` blocks to cap peak VRAM on large scans. Chunked exact raycasts render
 the mesh. The macro validates appended mirror and window triangles against the Phase 07
 panel manifest and traces secondary rays from each visible panel pixel. Rays use all aligned
 sealed scan meshes with every classified panel face removed, so windows can show geometry
@@ -264,8 +275,10 @@ support. The aggregate `generate_360_pictures_manifest.json` records input hashe
 per-floor triangle coverage, counts and runtimes. Schema version 5 also records the panel
 manifest hash and per-panorama optical pixel and secondary-hit counts. Each point records
 its actual selected height. A completed floor below 70% is published as
-`coverage_limited`; the aggregate status is `partial` and the CLI exits nonzero.
-Execution failures are reported per scan and preserve already published floor outputs.
+`coverage_limited` and the aggregate status is `partial`. The command succeeds when
+every processed scan-floor slice publishes at least one panorama and has no execution
+failures. Missing outputs or execution failures still return a nonzero exit code and
+preserve already published floor outputs.
 `--alignment-dir` and `--output-dir` follow the other Phase 08 macro conventions.
 
 The command streams timestamped progress logs to the terminal and writes the same run to
@@ -308,7 +321,7 @@ door, the scan uses capture-start distance for all its cameras. Photos and 360°
 equally, and numbering starts at 1 and continues across scans. The tour, static image labels,
 static image paths, and camera markers use that same sequence. Interactive and exported plan and
 minimap markers display only camera numbers; scan and floor identifiers come from the input
-manifests. Plans use each projection's own
+manifests (`[A-Za-z0-9_+-]+`, supporting multi-story names such as `+1`). Plans use each projection's own
 saved grid; photo directions use aligned COLMAP poses and horizontal calibration. Panorama
 longitude zero is +X and positive longitude is +Z. The minimap is cropped to the current
 scan's attributed floor geometry. The floor plan's **Show measurements** control starts off and
@@ -365,11 +378,18 @@ backend/.venv/bin/python backend/08_artifacts_generation/generate_cinematic_flyt
 ```
 
 Reconstruction compares saved relative rotations and aligned-panel source identities, but cannot
-prove that inputs still match the original Phase 07 run. A missing or ambiguous connection fails
-with the affected checkpoint numbers rather than reordering or cutting the tour.
+prove that inputs still match the original Phase 07 run.
 
-The generator follows the viewer's published numbers, passes through each saved photo pose without
-stopping, and passes within 31 cm of each panorama. It uses a fixed 70° horizontal field of view at
+A partial viewer can supply a cinematic tour when its published checkpoints, referenced
+photo selections and images, and Standard minimap images are usable. Preflight checks
+the measured, panel-backed scan graph before loading the render models. Disconnected
+transitions are reported by checkpoint number and scan, with details of unmatched
+measured door pairs. The generator inserts a cut at those transitions and follows the
+published checkpoint order within and between shots. Cuts also appear in the manifest
+and break the path drawn on the minimap.
+
+On a continuous flight, the generator passes through each saved photo pose without stopping and
+passes within 31 cm of each panorama. It uses a fixed 70° horizontal field of view at
 30 fps. Between photo poses, it chooses viewing directions using mesh visibility and a preference
 for the direction of travel, while fully preserving cinematic sideways or backward viewing when
 open-space geometry warrants it.
@@ -397,6 +417,10 @@ and 2.4 m, then tries a scan-wide fine grid if its cell limit permits. It compar
 for length, clearance, turning, and door crossings; the selected route is not necessarily globally
 optimal. If smoothing, retiming, ascent planning or sampled validation fails, it tries combinations
 of retained alternatives, ordered by their spatial scores, up to 16 full trajectory attempts.
+When a continuous flight remains infeasible, the generator validates shorter shots with
+moving routes or stationary checkpoint views. If a standalone checkpoint fails geometry
+validation, it is omitted and recorded with its reason. Both final videos use the same cuts,
+and the manifest reports the edited tour as `partial`. The command fails if no shot validates.
 Retiming uses an F1-inspired curvature-aware velocity scheduler:
 - Peak cruise velocity: **1.25 m/s** (configurable via `speed`).
 - Apex velocity: $v_{\text{apex}} = \min(v_{\text{max}}, \sqrt{a_{\text{lat}} / \max(\kappa, 10^{-8})})$, holding a steady, fast pace through turns.
@@ -439,6 +463,7 @@ A measured end-to-end run on `current_scene` (1,911 trajectory frames, 63.7s vid
 - **Combined Active Wall Time**: **100.38 s** (~1 min 40 s) for 3,822 frames (7,644 total video frames across mesh and Gaussian channels), a **33.82 s (25%) speedup** over the 134.20 s baseline.
 
 Preview and final hash all input assets, calibration, code, and encoders; inputs are verified before and after each render.
+Trajectory/floor-scene arrays are released immediately after validation and CUDA caches are cleared between preview and final passes.
 The manifest records structured atomic timings, validation metrics, and trajectory hashes.
 The videos are silent, 270×480 previews and 540×960 finals.
 
@@ -478,8 +503,11 @@ backend/.venv/bin/python backend/08_artifacts_generation/generate_floor_level_me
 Standalone output is written to `current_scene/artifacts/floor_level_meshes/`; the macro writes under
 `current_scene/artifacts/Generate Floor Plans/floor_level_meshes/`: one `floor_<name>_regularized.ply` and one
 `floor_<name>_sealed.ply` for each overall floor name. Both outputs contain every aligned scan. A scan without
-that floor carries forward its previous regularized and sealed geometry. If it has no floor at the current
-level, its most recent lower-floor cut is carried forward and the entire carried scan component is grayscale.
+that floor carries forward its previous regularized and sealed geometry. If a scan has no floor at the current
+level, its most recent lower-floor cut is carried forward and the entire carried scan component is grayscale (upper-story-only scans with no prior floor on lower levels are recorded as `not_present_on_floor_level`).
+
+If a floor slice would lose all faces for a scan, the generator retains that scan's uncut geometry
+at the level and records the fallback in the slice manifest.
 
 The hard ceiling cut is offset 20 cm along the fitted plane normal, so tilted planes keep the same
 clearance; crossing unowned triangles are clipped. The regularized ceiling element is removed (for
@@ -713,10 +741,10 @@ floor elements fill holes in the scanned floor. Where both are
 present, the scanned floor colors take precedence. The first floor allows 5 cm
 below its floor plane; a missing ceiling falls back to the mesh upper bound.
 
-Scan slices are assembled once, then scans render concurrently on CPU (one worker
-per represented scan); the GPU is not used because this environment's Open3D
-raycasting runtime has no GPU device. The full-size view render stays at the
-requested resolution, while the cutaway seed pass is capped at 3072 px. Compared
+Scan slices are assembled once, then scans render concurrently on CPU via a bounded
+`ThreadPoolExecutor` (`min(2, len(scans))` workers) to bound peak host RAM; the GPU is not
+used because this environment's Open3D raycasting runtime has no GPU device. The full-size view
+render stays at the requested resolution, while the cutaway seed pass is capped at 3072 px. Compared
 with full-resolution cutaway sampling, this changed at most 0.08% of pixels per image;
 all 12 selected view IDs and each slice's coverage-target outcome were preserved.
 Geometry and provenance NPZ archives are written without ZIP compression to avoid
@@ -769,3 +797,9 @@ Per-slice coverage uses actual visible scan faces and excludes the supplemental
 fitted floors from its area totals to avoid counting overlapping floor area twice.
 Greedy selection uses the visible face areas within each scan. The manifest
 reports attainable coverage and an individual stopping reason for each slice.
+
+## Scene-Agnostic & Robustness Updates
+
+- **Multi-floor partial-scan occupancy (`not_present_on_floor_level`):** `generate_floor_level_meshes.py`, `generate_floor_level_projections.py`, `generate_floorplan_instance_overlays.py`, and `generate_360_pictures.py` skip scans marked `not_present_on_floor_level` cleanly when indexing per-scan triangles and generating footprints.
+- **Empty-room & panel-optional scenes:** `generate_floor_level_meshes.py` warns and uses empty masks instead of failing when Phase 05 object or wall instance PLYs are absent; `generate_cinematic_flythrough.py`, `cinematic_flythrough_plan.py`, and `cinematic_flythrough_preflight.py` treat `aligned_door_panels.json` and `phase07_region_replacements.json` as optional and clamp tight doorway margins non-negatively.
+- **Natural scan order, fallback floor assignment & resource cleanup:** `extract_best_views.py`, `generate_360_pictures.py`, and `generate_possible_views.py` sort `scan_N` numerically; `extract_best_views.py` defaults to `--device auto` with `np.clip` sample indexing and GPU cleanup; `generate_360_pictures.py` and `generate_interactive_viewer.py` add horizontal floor-assignment fallbacks and explicit log/model cleanup; `generate_cinematic_flythrough.py` / `cinematic_minimap.py` / `cinematic_drone_path.py` / `cinematic_trajectory_validation.py` handle missing `DejaVuSans-Bold.ttf`, dynamic base-floor names, empty initial frames, and empty non-door distance masks safely.

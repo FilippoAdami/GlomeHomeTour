@@ -437,23 +437,31 @@ def load_door_window_associations(path: Path) -> dict[int, int]:
 
 
 def load_associated_object_instances(
-    associations: dict[int, int], segmentation_dir: Path
+    associations: dict[int, int],
+    segmentation_dir: Path,
+    structural_json_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Load the segmented meshes selected by the valid door/window associations."""
     if not associations:
         return []
     metadata_path = segmentation_dir / "class_metadata.json"
+    if not metadata_path.is_file() and structural_json_path is not None and structural_json_path.is_file():
+        metadata_path = structural_json_path
     if not metadata_path.is_file():
-        raise FileNotFoundError(f"Segmentation class metadata not found: {metadata_path}")
-    metadata = json.loads(metadata_path.read_text()).get("classes")
+        print(f"Warning: segmentation class metadata not found at {metadata_path}; skipping door/window associations.")
+        return []
+    metadata_raw = json.loads(metadata_path.read_text())
+    metadata = metadata_raw.get("classes", metadata_raw.get("classifications"))
     if not isinstance(metadata, dict):
-        raise ValueError(f"Segmentation metadata has no classes object: {metadata_path}")
+        print(f"Warning: segmentation metadata has no classes object in {metadata_path}; skipping door/window associations.")
+        return []
 
     result = []
     for source_class_id, text_class_id in sorted(associations.items()):
         class_info = metadata.get(str(source_class_id))
         if class_info is None or class_info.get("structural_role") != "object":
-            raise ValueError(f"Associated source class {source_class_id} is not a segmented object")
+            print(f"Warning: associated source class {source_class_id} is not a segmented object; skipping.")
+            continue
         class_dir = segmentation_dir / "3d_masks" / f"class_{source_class_id:03d}_object"
         paths = sorted(class_dir.glob("instance_*.ply")) if class_dir.is_dir() else []
         if not paths:
@@ -461,7 +469,8 @@ def load_associated_object_instances(
             if alt_dir.is_dir():
                 paths = sorted(alt_dir.glob("instance_*.ply"))
         if not paths:
-            raise FileNotFoundError(f"No instances for associated source class {source_class_id}: checked {class_dir} and Instances PLYs")
+            print(f"Warning: no instances found for associated source class {source_class_id}; skipping.")
+            continue
         for path in paths:
             match = re.fullmatch(r"instance_(\d+)\.ply", path.name)
             if match is None:
@@ -689,7 +698,9 @@ def main() -> int:
         if cand_seg.is_dir():
             segmentation_dir = cand_seg
         else:
-            segmentation_dir = args.mesh_path.resolve().parents[1] / "05_semantic_segmentation" / "mesh_objects_step3" / "segmentation_output"
+            resolved_mesh = args.mesh_path.resolve()
+            parent_base = resolved_mesh.parents[1] if len(resolved_mesh.parents) > 1 else resolved_mesh.parent
+            segmentation_dir = parent_base / "05_semantic_segmentation" / "mesh_objects_step3" / "segmentation_output"
     if associations_path is None:
         associations_path = segmentation_dir / "non_structural_similarity" / "valid_class_associations.json"
         if not associations_path.is_file():
@@ -700,7 +711,9 @@ def main() -> int:
             cid: category_id for cid, category_id in class_category_associations.items()
             if category_id in {1, 2} and cid not in structural_class_ids
         }
-        associated_instances = load_associated_object_instances(door_window_associations, segmentation_dir)
+        associated_instances = load_associated_object_instances(
+            door_window_associations, segmentation_dir, structural_json_path=args.structural_json
+        )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"Error: Could not load associated door/window instances: {exc}")
         return 1

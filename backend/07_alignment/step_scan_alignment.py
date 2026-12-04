@@ -238,6 +238,7 @@ def run_pipeline(
     # Stage 3: Coaxial Portal Registration
     logger.info("\n[Stage 3/5] Solving coaxial door alignment and wall clearance...")
     transforms_doors, door_metrics = door_engine.solve_coaxial_alignment(scans, door_pairings)
+    door_pairings = door_engine.active_door_pairings
 
     # Stage 4: Generic All-Plane Coplanar Alignment (Floors & Walls)
     logger.info("\n[Stage 4/5] Discovering and snapping coplanar planes (walls, floors, ceilings)...")
@@ -248,8 +249,13 @@ def run_pipeline(
         logger.info(f"  Discovered Candidate: {c.description} | Gap: {c.distance_before_cm:.1f} cm")
 
     transforms_final, coplanar_report = coplanar_engine.optimize_all_planes(
-        scans, transforms_doors, candidates, door_pairings=door_pairings, all_scan_planes=all_facets
+        scans, transforms_doors, candidates, door_pairings=door_pairings, all_scan_planes=all_facets,
+        anchor_scan=door_engine.root_scan,
+        layout_validator=door_engine.passage_layout.validate_adjustment if door_engine.passage_layout else None,
+        local_footprints=door_engine.passage_layout.floors if door_engine.passage_layout else None,
     )
+    if door_engine.passage_layout is not None:
+        coplanar_report["inferred_passages"] = door_engine.passage_layout.report(transforms_final)
 
     # Stage 5: Unified Multi-Asset Synchronization & Export
     logger.info("\n[Stage 5/5] Synchronizing and exporting all 3D assets & manifests...")

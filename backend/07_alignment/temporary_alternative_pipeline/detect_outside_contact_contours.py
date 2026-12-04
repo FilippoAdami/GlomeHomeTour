@@ -14,8 +14,10 @@ import trimesh
 
 ALIGNMENT_DIR = Path(__file__).resolve().parents[1]
 CONTACT_DIR = ALIGNMENT_DIR / "temporary_object_contact_contours"
-sys.path.insert(0, str(ALIGNMENT_DIR))
-sys.path.insert(0, str(CONTACT_DIR))
+if str(ALIGNMENT_DIR) not in sys.path:
+    sys.path.insert(0, str(ALIGNMENT_DIR))
+if str(CONTACT_DIR) not in sys.path:
+    sys.path.insert(0, str(CONTACT_DIR))
 
 from object_alignment_geometry import (  # noqa: E402
     MIN_ELONGATED_ASPECT_RATIO,
@@ -36,7 +38,7 @@ from discover_contact_contours import (  # noqa: E402
 )
 
 
-DEFAULT_ALIGNMENT_DIR = ALIGNMENT_DIR.parent / "current_scene" / "multi_room_alignment" / "temporary_alternative_pipeline"
+DEFAULT_ALIGNMENT_DIR = ALIGNMENT_DIR.parent / "current_scene" / "multi_room_alignment"
 
 
 def load_colored_mesh(path: Path) -> o3d.geometry.TriangleMesh:

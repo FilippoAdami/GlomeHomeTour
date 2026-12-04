@@ -3,6 +3,8 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import logging
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -15,12 +17,18 @@ from generate_floor_level_meshes import DEFAULT_ALIGNMENT_DIR, _plane, _plane_gr
 from panorama_rendering import panel_faces
 
 MACRO = 'Generate Possible Views'
+LOGGER = logging.getLogger(__name__)
 FLOOR_ALLOWANCE = 0.05
 CUTAWAY_RADIUS = 0.15
 PANEL_CONTEXT_RADIUS = 0.30
 MIN_PIXELS = 2
 # shortcut: cutaway seeds are sampled at <=3072px; use render resolution if thin surfaces need denser first-hit sampling.
 CUTAWAY_MAX_RESOLUTION = 3072
+
+
+def _scan_sort_key(scan_id):
+    match = re.fullmatch(r"scan_(\d+)", str(scan_id))
+    return (0, int(match.group(1)), str(scan_id)) if match else (1, 0, str(scan_id))
 
 
 def targets(metadata):
@@ -32,7 +40,7 @@ def targets(metadata):
                 raise ValueError(f'Invalid {key}: {name!r}')
         groups.setdefault((floor['scan_id'], floor['floor_level_name']), []).append(floor)
     result = []
-    for (scan, level), floors in sorted(groups.items()):
+    for (scan, level), floors in sorted(groups.items(), key=lambda item: (_scan_sort_key(item[0][0]), item[0][1])):
         names = {f['scan_level_name'] for f in floors}
         heights = {f['height_group_index'] for f in floors}
         if len(names) != 1 or len(heights) != 1:
@@ -94,8 +102,8 @@ def panel_context_neighbors(vertices, faces, panel_ids, radius=PANEL_CONTEXT_RAD
     result = {}
     for panel_id in np.unique(panel_ids[panel_ids >= 0]):
         panel_faces = np.flatnonzero(panel_ids == panel_id)
-        nearby = tree.query_ball_point(centers[panel_faces], radius)
-        result[int(panel_id)] = np.unique(ordinary[np.concatenate(nearby)]) if any(len(x) for x in nearby) else np.empty(0, np.int64)
+        nearby = [hits for hits in tree.query_ball_point(centers[panel_faces], radius) if len(hits)]
+        result[int(panel_id)] = np.unique(ordinary[np.concatenate(nearby)]) if nearby else ordinary[:0]
     return result
 
 
@@ -378,10 +386,20 @@ def run(alignment_dir, metadata_path, output_dir, resolution=4096, threshold=.7,
         for folder in ('views', 'scan_levels', 'contact_sheets'): (stage / folder).mkdir()
         vertices_list=[]; faces_list=[]; colors_list=[]; owner_list=[]; source_list=[]; source_index_list=[]; protected_list=[]; optical_list=[]; panel_id_list=[]; offset=0
         cache={}; slices=[]
-        for index, entry in enumerate(entries):
+        failures = []
+        unavailable = set()
+        for entry in entries:
             scan=entry['scan_id']; source=alignment_dir/'scans'/scan/'mesh.ply'
+            if scan in unavailable:
+                continue
             if scan not in cache:
-                v,f,c = _read_mesh(source)
+                try:
+                    v,f,c = _read_mesh(source)
+                except (OSError, ValueError) as error:
+                    LOGGER.warning("Skipping %s cutaways: %s", scan, error)
+                    failures.append({'scan_id': scan, 'error': str(error)})
+                    unavailable.add(scan)
+                    continue
                 panel_kinds, panel_ids = panel_faces(scan, v, f, regions)
                 cache[scan] = (v,f,c,panel_kinds,panel_ids)
             v,f,c,panel_kinds,panel_ids=cache[scan]; normal, off, _ = _plane_group(entry['floors'])
@@ -406,7 +424,11 @@ def run(alignment_dir, metadata_path, output_dir, resolution=4096, threshold=.7,
                 upper_record={'plane_id':None, 'equation':[0,1,0,-float(v[:,1].max()+1e-5)], 'fallback':True}
             sv,sf,sc,ids=clip_band(v,f,c,lower,upper)
             clipped_count = len(sf)
-            if not len(sf): raise ValueError(f'Empty slice {scan}/{entry["floor_level_name"]}')
+            if not len(sf):
+                LOGGER.warning("Skipping empty cutaway slice %s/%s", scan, entry['floor_level_name'])
+                failures.append({'scan_id': scan, 'floor_level_name': entry['floor_level_name'],
+                                 'error': 'Empty sealed mesh slice'})
+                continue
             used, inverse = np.unique(sf.reshape(-1), return_inverse=True)
             sv, sc, sf = sv[used], sc[used], inverse.reshape(-1, 3).astype(np.int32)
             optical = panel_kinds[ids]
@@ -419,10 +441,16 @@ def run(alignment_dir, metadata_path, output_dir, resolution=4096, threshold=.7,
                 floor_groups.setdefault(record['source_mesh'], []).append(record)
             for floor_path, floor_records in floor_groups.items():
                 floor_source = alignment_dir / floor_path
-                fv, ff, fc = _read_mesh(floor_source)
-                floor_ids = np.flatnonzero(floor_faces(fv, ff, floor_records, .03, .996, whole_triangle=True))
-                if not len(floor_ids):
-                    raise ValueError(f'No floor-plane triangles in {floor_source}')
+                try:
+                    fv, ff, fc = _read_mesh(floor_source)
+                    floor_ids = np.flatnonzero(floor_faces(fv, ff, floor_records, .03, .996, whole_triangle=True))
+                    if not len(floor_ids):
+                        raise ValueError(f'No floor-plane triangles in {floor_source}')
+                except (OSError, ValueError) as error:
+                    LOGGER.warning("Keeping the sealed cutaway without its fitted floor fill: %s", error)
+                    failures.append({'scan_id': scan, 'floor_level_name': entry['floor_level_name'],
+                                     'error': str(error)})
+                    continue
                 floor_used, floor_inverse = np.unique(ff[floor_ids].reshape(-1), return_inverse=True)
                 sf = np.concatenate((sf, floor_inverse.reshape(-1, 3).astype(np.int32) + len(sv)))
                 sv = np.concatenate((sv, fv[floor_used])); sc = np.concatenate((sc, fc[floor_used]))
@@ -438,9 +466,11 @@ def run(alignment_dir, metadata_path, output_dir, resolution=4096, threshold=.7,
             np.savez(stage / slice_path, vertices=sv, faces=sf, colors=sc, source_face_id=ids, source_mesh_index=mesh_indices, floor_protected=protected, optical_type=optical, optical_panel_id=optical_panel_ids)
             face_offset = sum(len(part) for part in owner_list)
             vertices_list.append(sv); faces_list.append(sf+offset); colors_list.append(sc); offset+=len(sv)
-            owner_list.append(np.full(len(sf), index, np.int32)); source_list.append(ids)
+            owner_list.append(np.full(len(sf), len(slices), np.int32)); source_list.append(ids)
             source_index_list.append(mesh_indices); protected_list.append(protected); optical_list.append(optical); panel_id_list.append(optical_panel_ids)
             slices.append({k:entry[k] for k in ('scan_id','floor_level_name','floor_plane_ids','scan_level_name','height_group_index')} | {'source_mesh':str(source), 'source_meshes':source_meshes, 'protected_floor_face_count':int(protected.sum()), 'slice_mesh':slice_path.as_posix(), 'composite_face_offset':face_offset, 'floor_plane_sources': [{'plane_id': x['plane_id'], 'source_mesh': str(alignment_dir / x['source_mesh']), 'equation': x['plane_equation']} for x in entry['floors']], 'source_face_count':len(f), 'clipped_face_count':clipped_count, 'lower_cut_source':lower_source, 'lower_cut_equation':np.r_[lower[0],lower[1]].tolist(), 'upper_cut':upper_record, 'vertex_count':len(sv), 'face_count':len(sf), 'bounds':bounds.tolist()})
+        if not slices:
+            raise ValueError(f'No usable cutaway slices: {failures}')
         v=np.concatenate(vertices_list); f=np.concatenate(faces_list); c=np.concatenate(colors_list); owners=np.concatenate(owner_list); source_ids=np.concatenate(source_list); source_indices=np.concatenate(source_index_list); floor_protected=np.concatenate(protected_list); optical_types=np.concatenate(optical_list); optical_panel_ids=np.concatenate(panel_id_list)
         if len(f) >= np.iinfo(np.int32).max: raise ValueError('Too many composite faces for pixel provenance')
         areas=np.linalg.norm(np.cross(v[f[:,1]]-v[f[:,0]],v[f[:,2]]-v[f[:,0]]),axis=1)*.5
@@ -526,9 +556,17 @@ def run(alignment_dir, metadata_path, output_dir, resolution=4096, threshold=.7,
             return records, scan_record, scan_selected, chosen_paths, scan_render_time, time.perf_counter()-selection_start
 
         render_wall_start = time.perf_counter()
-        # Open3D ray casts release the GIL; each scan owns its scenes and output paths.
-        with ThreadPoolExecutor(max_workers=len(scans)) as pool:
-            for records, scan_record, scan_selected, chosen_paths, scan_render_time, scan_selection_time in pool.map(process_scan, scans):
+        # Open3D ray casts release the GIL; cap concurrent scans to avoid TBB/OpenMP oversubscription & BVH spikes.
+        scan_workers = min(2, max(1, len(scans)))
+        with ThreadPoolExecutor(max_workers=scan_workers) as pool:
+            futures = {scan: pool.submit(process_scan, scan) for scan in scans}
+            for scan, future in futures.items():
+                try:
+                    records, scan_record, scan_selected, chosen_paths, scan_render_time, scan_selection_time = future.result()
+                except Exception as error:
+                    LOGGER.exception("Cutaway rendering failed for %s", scan)
+                    failures.append({'scan_id': scan, 'error': str(error)})
+                    continue
                 candidate_records.extend(records)
                 scan_records.append(scan_record)
                 selected_ids.extend(scan_selected)
@@ -536,9 +574,12 @@ def run(alignment_dir, metadata_path, output_dir, resolution=4096, threshold=.7,
                 render_time += scan_render_time
                 selection_time += scan_selection_time
         scan_work_wall_time = time.perf_counter()-render_wall_start
+        if failures and not selected_ids:
+            raise RuntimeError(f'No usable cutaway views: {failures}')
         sheet(selected_paths,stage/'contact_sheets'/'selected.png')
-        manifest={'schema_version':3,'status':'complete','inputs':{'metadata':str(metadata_path),'alignment_dir':str(alignment_dir),'panel_manifest':str(panel_manifest) if panel_manifest.is_file() else None},
-                  'settings':{'resolution':resolution,'cutaway_sampling_resolution':min(resolution,CUTAWAY_MAX_RESOLUTION),'geometry_archive_compression':'none','scan_workers':len(scans),'raycast_device':'CPU','coverage_threshold':threshold,'minimum_marginal_fraction_of_best_initial_view':min_gain,'minimum_pixels_per_triangle':MIN_PIXELS,'coverage_excludes_supplemental_floor_faces':True,'floor_allowance':FLOOR_ALLOWANCE,'cutaway_radius':CUTAWAY_RADIUS, 'cutaway_proximity_tolerance':0.005,'panel_neighbor_radius':PANEL_CONTEXT_RADIUS,'panel_removal_requires_majority_neighbor_removal':True,'window_blend':{'transmission':0.75,'reflection':0.10,'gray_tint':0.15,'gray_rgb':[150,160,170]}},
+        status = 'partial' if failures else 'complete'
+        manifest={'schema_version':3,'status':status,'macro_step_status':status,'failures':failures,'inputs':{'metadata':str(metadata_path),'alignment_dir':str(alignment_dir),'panel_manifest':str(panel_manifest) if panel_manifest.is_file() else None},
+                  'settings':{'resolution':resolution,'cutaway_sampling_resolution':min(resolution,CUTAWAY_MAX_RESOLUTION),'geometry_archive_compression':'none','scan_workers':scan_workers,'raycast_device':'CPU','coverage_threshold':threshold,'minimum_marginal_fraction_of_best_initial_view':min_gain,'minimum_pixels_per_triangle':MIN_PIXELS,'coverage_excludes_supplemental_floor_faces':True,'floor_allowance':FLOOR_ALLOWANCE,'cutaway_radius':CUTAWAY_RADIUS, 'cutaway_proximity_tolerance':0.005,'panel_neighbor_radius':PANEL_CONTEXT_RADIUS,'panel_removal_requires_majority_neighbor_removal':True,'window_blend':{'transmission':0.75,'reflection':0.10,'gray_tint':0.15,'gray_rgb':[150,160,170]}},
                   'scans':scan_records,'slices':slices,'candidates':candidate_records,'selected_pose_ids':selected_ids,
                   'stop_reason':'per_scan','selected_contact_sheet':'contact_sheets/selected.png','face_provenance':'face_provenance.npz','timings_seconds':{'build_slices':build_time,'render':render_time,'scan_work_wall':scan_work_wall_time,'selection':selection_time,'total':time.perf_counter()-start}}
         (stage/'generate_possible_views_manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
@@ -551,7 +592,7 @@ def run(alignment_dir, metadata_path, output_dir, resolution=4096, threshold=.7,
     return manifest
 
 
-def main():
+def main(argv: list[str] | None = None) -> int:
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--alignment-dir',type=Path,default=DEFAULT_ALIGNMENT_DIR)
     parser.add_argument('--metadata',type=Path)
@@ -559,8 +600,9 @@ def main():
     parser.add_argument('--resolution',type=int,default=4096)
     parser.add_argument('--coverage-threshold',type=float,default=.7)
     parser.add_argument('--minimum-gain',type=float,default=.1)
-    args=parser.parse_args(); scene=args.alignment_dir.resolve().parent
+    args=parser.parse_args(argv); scene=args.alignment_dir.resolve().parent
     result=run(args.alignment_dir,args.metadata or scene/'artifacts'/'Generate Floor Plans'/'floor_level_metadata.json',args.output_dir or scene/'artifacts'/MACRO,args.resolution,args.coverage_threshold,args.minimum_gain)
     print(f"Selected {len(result['selected_pose_ids'])} views; {result['stop_reason']}; {result['timings_seconds']['total']:.1f}s")
+    return 0
 
-if __name__ == '__main__': main()
+if __name__ == '__main__': raise SystemExit(main())

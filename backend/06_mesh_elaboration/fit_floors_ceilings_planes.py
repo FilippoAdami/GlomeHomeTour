@@ -136,9 +136,10 @@ def fit_robust_plane(
     if (normal[1] < 0) == prefer_normal_up:
         normal, d = -normal, -d
     inliers = np.abs(points @ normal + d) <= distance_threshold
-    normal, d = _weighted_plane(points[inliers], weights[inliers])
-    if (normal[1] < 0) == prefer_normal_up:
-        normal, d = -normal, -d
+    if inliers.any():
+        normal, d = _weighted_plane(points[inliers], weights[inliers])
+        if (normal[1] < 0) == prefer_normal_up:
+            normal, d = -normal, -d
     refined_score = float(weights[np.abs(points @ normal+d) <= distance_threshold].sum())
     if refined_score < initial_score:
         normal, d = initial_normal, initial_d

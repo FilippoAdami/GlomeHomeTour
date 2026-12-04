@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -14,8 +17,10 @@ import trimesh
 
 ALIGNMENT_DIR = Path(__file__).resolve().parents[1]
 CONTACT_DIR = ALIGNMENT_DIR / "temporary_object_contact_contours"
-sys.path.insert(0, str(ALIGNMENT_DIR))
-sys.path.insert(0, str(CONTACT_DIR))
+if str(ALIGNMENT_DIR) not in sys.path:
+    sys.path.insert(0, str(ALIGNMENT_DIR))
+if str(CONTACT_DIR) not in sys.path:
+    sys.path.insert(0, str(CONTACT_DIR))
 
 from detect_large_outside_surface_patches import closest_surface_scene, room_center  # noqa: E402
 from align_contours_to_regularized_planes import CONTACT_EPSILON_M  # noqa: E402
@@ -45,6 +50,9 @@ REFINE_STEP_M = 0.0001
 REFINE_RADIUS_M = 0.001
 MAX_QUERY_POINTS = 100_000
 IMPROVEMENT_EPSILON_M = 1e-8
+REVALIDATION_BACKOFFS_M = (0.0001, 0.0005, 0.001)
+FIT_REPORT_NAME = "nearest_plane_fit_report.json"
+FIT_REPORT_STATUS = "contours_moved_toward_nearest_regularized_plane"
 
 
 def load_shell(path: Path):
@@ -59,25 +67,35 @@ def load_shell(path: Path):
 
 
 def lowest_floor_height(regularized_path: Path) -> float:
-    floor_paths = sorted((regularized_path.parent / "elements").glob(
-        "floor_level_000_area_*.ply"
-    ))
+    elements_dir = regularized_path.parent / "elements"
+    floor_paths = sorted(elements_dir.glob("floor_level_*.ply")) if elements_dir.is_dir() else []
     if not floor_paths:
-        raise FileNotFoundError(
-            f"Missing lowest regularized floor elements beside {regularized_path}"
-        )
-    heights = []
+        mesh = trimesh.load(regularized_path, process=False)
+        if not isinstance(mesh, trimesh.Trimesh) or not len(mesh.vertices):
+            raise FileNotFoundError(
+                f"Missing regularized floor elements beside {regularized_path}"
+            )
+        return float(mesh.vertices[:, FLOOR_AXIS].min())
+
+    level_medians: list[tuple[float, np.ndarray]] = []
     for path in floor_paths:
         floor = trimesh.load(path, process=False)
         if not isinstance(floor, trimesh.Trimesh) or not len(floor.faces):
-            raise ValueError(f"Invalid regularized floor element: {path}")
+            continue
         upward = floor.face_normals[:, FLOOR_AXIS] > 0.9
         if not upward.any():
-            raise ValueError(f"Floor element has no upward-facing surface: {path}")
-        heights.extend(floor.triangles_center[upward, FLOOR_AXIS])
-    heights = np.asarray(heights, dtype=np.float64)
-    floor_y = float(np.median(heights))
-    if np.percentile(np.abs(heights - floor_y), 99) > 0.03:
+            continue
+        pts_y = np.asarray(floor.triangles_center[upward, FLOOR_AXIS], dtype=np.float64)
+        level_medians.append((float(np.median(pts_y)), pts_y))
+    if not level_medians:
+        mesh = trimesh.load(regularized_path, process=False)
+        if not isinstance(mesh, trimesh.Trimesh) or not len(mesh.vertices):
+            raise ValueError(f"No upward-facing floor elements beside {regularized_path}")
+        return float(mesh.vertices[:, FLOOR_AXIS].min())
+    min_med = min(med for med, _ in level_medians)
+    lowest_heights = np.concatenate([pts for med, pts in level_medians if abs(med - min_med) <= 0.30])
+    floor_y = float(np.median(lowest_heights))
+    if np.percentile(np.abs(lowest_heights - floor_y), 99) > 0.03:
         raise ValueError(
             f"Lowest floor is not a flat Y-up plane within 3 cm: {regularized_path}"
         )
@@ -96,10 +114,15 @@ def candidate_metrics(samples: np.ndarray, contour_vertices: np.ndarray,
                       face_count: int, scene, axes: np.ndarray,
                       outward_signs: np.ndarray,
                       sorted_object_y: np.ndarray,
-                      floor_y: float) -> list[dict]:
+                      floor_y: float,
+                      current_translation: np.ndarray | None = None) -> list[dict]:
     """Score centroid distances and constrain unique vertices of red contour faces."""
-    flat_samples = np.asarray(samples, dtype=np.float32).reshape(-1, 3)
-    flat_contour_vertices = np.asarray(contour_vertices, dtype=np.float32).reshape(-1, 3)
+    flat_samples = np.asarray(samples, dtype=np.float64).reshape(-1, 3)
+    flat_contour_vertices = np.asarray(contour_vertices, dtype=np.float64).reshape(-1, 3)
+    if current_translation is None:
+        current_translation = np.zeros(3, dtype=np.float64)
+    else:
+        current_translation = np.asarray(current_translation, dtype=np.float64)
     if not face_count:
         return [{
             "axis": axis,
@@ -113,7 +136,7 @@ def candidate_metrics(samples: np.ndarray, contour_vertices: np.ndarray,
             "floor_below_count": int(np.searchsorted(
                 sorted_object_y,
                 floor_y - FLOOR_NUMERICAL_TOLERANCE_M
-                - (direction * amount if axis == FLOOR_AXIS else 0.0),
+                - (current_translation[FLOOR_AXIS] + (direction * amount if axis == FLOOR_AXIS else 0.0)),
                 side="left",
             )),
             "floor_point_count": int(len(sorted_object_y)),
@@ -123,9 +146,9 @@ def candidate_metrics(samples: np.ndarray, contour_vertices: np.ndarray,
     results = []
     for start in range(0, len(candidates), candidates_per_batch):
         batch = candidates[start:start + candidates_per_batch]
-        offsets = np.zeros((len(batch), 3), dtype=np.float32)
+        offsets = np.broadcast_to(current_translation, (len(batch), 3)).copy()
         rows = np.arange(len(batch))
-        offsets[rows, [item[0] for item in batch]] = [
+        offsets[rows, [item[0] for item in batch]] += [
             direction * distance for _, direction, distance in batch
         ]
         moved_samples = flat_samples[None, :, :] + offsets[:, None, :]
@@ -134,7 +157,7 @@ def candidate_metrics(samples: np.ndarray, contour_vertices: np.ndarray,
         outside, signed_distance, _, _ = classify_shell_points(moved, scene, axes, outward_signs)
         outside = outside.reshape(len(batch), queries_per_candidate)
         outside_samples = outside[:, :len(flat_samples)].reshape(len(batch), face_count, 4)
-        outside_faces = outside_samples[:, :, :3].any(axis=2).sum(axis=1)
+        outside_faces = outside_samples.any(axis=2).sum(axis=1)
         outside_vertices = outside[:, len(flat_samples):].sum(axis=1)
         signed_samples = signed_distance.reshape(len(batch), queries_per_candidate)
         distances = np.abs(
@@ -143,7 +166,7 @@ def candidate_metrics(samples: np.ndarray, contour_vertices: np.ndarray,
         for index, (axis, direction, amount) in enumerate(batch):
             constraint_count = outside_vertices[index]
             constraint_sample_count = len(flat_contour_vertices)
-            vertical_delta = direction * amount if axis == FLOOR_AXIS else 0.0
+            vertical_delta = offsets[index, FLOOR_AXIS]
             floor_below_count = int(np.searchsorted(
                 sorted_object_y,
                 floor_y - FLOOR_NUMERICAL_TOLERANCE_M - vertical_delta,
@@ -162,6 +185,14 @@ def candidate_metrics(samples: np.ndarray, contour_vertices: np.ndarray,
                 "floor_point_count": int(len(sorted_object_y)),
             })
     return results
+
+
+def object_metrics(item: dict, candidates, translation: np.ndarray) -> list[dict]:
+    return candidate_metrics(
+        item["samples"], item["contour_vertices"], candidates, int(item["contour"].sum()),
+        item["scene"], item["axes"], item["signs"], item["sorted_object_y"],
+        item["floor_y"], translation,
+    )
 
 
 def feasible(result: dict, outside_fraction_limit: float,
@@ -201,12 +232,7 @@ def find_group_translation(items: list[dict], outside_fraction_limit: float
         raise ValueError("Cannot fit an empty contact group")
     def evaluate(candidate_list: list[tuple[int, int, float]],
                  current: np.ndarray) -> list[dict]:
-        member_rows = [candidate_metrics(
-            item["samples"] + current, item["contour_vertices"] + current,
-            candidate_list, int(item["contour"].sum()),
-            item["scene"], item["axes"], item["signs"],
-            item["sorted_object_y"] + current[FLOOR_AXIS], item["floor_y"],
-        ) for item in items]
+        member_rows = [object_metrics(item, candidate_list, current) for item in items]
         combined = []
         for candidate_index, candidate in enumerate(candidate_list):
             rows = [values[candidate_index] for values in member_rows]
@@ -354,6 +380,68 @@ def check_wall_group_medians() -> None:
     assert medians[("scan_1", 0, 1, 12)] == 0.10
 
 
+def revalidate_group(items: list[dict], outside_fraction_limit: float) -> None:
+    """Keep touching instances rigid when a proposed placement must be reduced."""
+    first = items[0]
+    proposed = first["translation"]
+    steps = first["translation_steps"]
+    initial = first["initial_translation"]
+    magnitude = float(np.linalg.norm(proposed))
+    variants = [(proposed, steps, 1.0, True, "verified")]
+    for backoff in REVALIDATION_BACKOFFS_M:
+        if magnitude > backoff:
+            scale = (magnitude - backoff) / magnitude
+            variants.append((proposed * scale, steps, scale, True, "backed_off"))
+    variants.append((initial, steps, 1.0, False, "before_wall_median"))
+    if len(steps) > 1:
+        step = steps[0]
+        first_axis = np.zeros(3)
+        first_axis[step["axis"]] = step["direction"] * step["distance_m"]
+        variants.append((first_axis, steps[:1], 1.0, False, "first_plane_only"))
+    variants.append((np.zeros(3), [], 1.0, False, "inside_fit_only"))
+
+    evaluated = {}
+    for translation, retained_steps, scale, keep_median, status in variants:
+        key = tuple(translation)
+        if key not in evaluated:
+            evaluated[key] = [object_metrics(item, [(0, 1, 0.0)], translation)[0] for item in items]
+        rows = evaluated[key]
+        if all(feasible(row, outside_fraction_limit) for row in rows):
+            break
+    else:
+        # Retain the floor-corrected inside fit with its unresolved contour metrics.
+        status = "unresolved_inside_fit"
+        if any(row["floor_below_count"] for row in rows):
+            raise RuntimeError(f"Inside-fit fallback violates the floor guard: {first['contact_group_id']}")
+
+    for item, row in zip(items, rows):
+        if status != "verified":
+            median = item["median_adjustment_translation"] * scale if keep_median else np.zeros(3)
+            item["translation"] = translation.copy()
+            item["initial_translation"] = translation - median
+            item["median_adjustment_translation"] = median
+            item["translation_steps"] = [
+                {**step, "distance_m": step["distance_m"] * scale} for step in retained_steps
+            ]
+            item["translation_magnitude_m"] = float(np.linalg.norm(translation))
+            wall_step = next((step for step in retained_steps if "wall_target" in step), {})
+            item["wall_target"] = wall_step.get("wall_target")
+            item["wall_coordinate"] = wall_step.get("wall_coordinate_m")
+            if item["median_adjustment"] == "applied":
+                item["median_adjustment"] = "reduced_on_revalidation"
+                item["median_adjustment_reason"] = ["proposed_pose_failed_final_validation"]
+        item["placement_revalidation"] = status
+        item["metrics"].update(
+            selected_average_distance_m=row["average_distance"],
+            outside_triangle_count_after=row["outside_triangle_count"],
+            outside_contour_vertex_count_after=row["outside_contour_vertex_count"],
+            constraint_outside_count_after=row["constraint_outside_count"],
+            constraint_sample_count=row["constraint_sample_count"],
+            floor_below_count_after=row["floor_below_count"],
+            feasible_translation_found=feasible(row, outside_fraction_limit),
+        )
+
+
 def run(alignment_dir: Path, *,
         outside_fraction_limit: float = OUTSIDE_FRACTION_LIMIT,
         source_report_path: Path | None = None,
@@ -362,16 +450,52 @@ def run(alignment_dir: Path, *,
     if not 0.0 <= outside_fraction_limit <= 1.0:
         raise ValueError("outside_fraction_limit must be between 0 and 1")
     output_name = Path(output_dir_name)
-    if output_name.is_absolute() or ".." in output_name.parts:
+    if not output_name.parts or output_name.is_absolute() or ".." in output_name.parts:
         raise ValueError(f"Invalid output directory name: {output_dir_name!r}")
     if source_report_path is None:
         source_report_path = alignment_dir / "contour_inside_fit" / "contour_inside_fit_report.json"
     source_report_path = source_report_path.resolve()
-    source_dir = source_report_path.parent
     if not source_report_path.is_file():
         raise FileNotFoundError(f"Run contour shell fitting first: {source_report_path}")
+    target = alignment_dir / output_name
+    if (target.is_symlink() or not target.resolve().is_relative_to(alignment_dir)
+            or source_report_path.is_relative_to(target.resolve())):
+        raise ValueError(f"Invalid nearest-plane output directory: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.with_name(f".{target.name}.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(f"Nearest-plane fitting is already running for {target}") from error
+        return _publish_fit(target, source_report_path, outside_fraction_limit)
+
+
+def _publish_fit(target: Path, source_report_path: Path, outside_fraction_limit: float) -> dict:
+    if target.exists() and (not target.is_dir() or any(target.iterdir())):
+        marker = target / FIT_REPORT_NAME
+        if not marker.is_file() or json.loads(marker.read_text()).get("status") != FIT_REPORT_STATUS:
+            raise ValueError(f"Refusing to replace unrecognized nearest-plane output: {target}")
+    with tempfile.TemporaryDirectory(prefix=f".{target.name}-", dir=target.parent) as temporary:
+        staged = Path(temporary) / "result"
+        staged.mkdir()
+        report = _fit(staged, source_report_path, outside_fraction_limit)
+        previous = Path(f"{temporary}.previous")
+        if target.exists():
+            target.rename(previous)
+        try:
+            staged.rename(target)
+        except BaseException:
+            if previous.exists():
+                previous.rename(target)
+            raise
+        if previous.exists():
+            shutil.rmtree(previous, ignore_errors=True)
+    return report
+
+
+def _fit(output_dir: Path, source_report_path: Path, outside_fraction_limit: float) -> dict:
+    source_dir = source_report_path.parent
     source_report = json.loads(source_report_path.read_text())
-    output_dir = alignment_dir / output_dir_name
     shell_by_scan = {}
     pending = []
     check_wall_group_medians()
@@ -555,14 +679,7 @@ def run(alignment_dir: Path, *,
                 continue
             delta = median - current
             candidate = (axis, direction, delta)
-            trials = [candidate_metrics(
-                item["samples"] + item["translation"],
-                item["contour_vertices"] + item["translation"], [candidate],
-                int(item["contour"].sum()), item["scene"], item["axes"],
-                item["signs"],
-                item["sorted_object_y"] + item["translation"][FLOOR_AXIS],
-                item["floor_y"],
-            )[0] for item in members]
+            trials = [object_metrics(item, [candidate], item["translation"])[0] for item in members]
             reasons = []
             if delta > MAX_MEDIAN_ADJUSTMENT_M + 1e-9:
                 reasons.append("15_cm_median_adjustment_limit")
@@ -580,20 +697,14 @@ def run(alignment_dir: Path, *,
             adjustment = np.zeros(3, dtype=np.float64)
             adjustment[axis] = direction * delta
             wall_step["translation_magnitude_m"] = median
-            for item, trial in zip(members, trials):
+            for item in members:
                 item["translation"] += adjustment
                 item["median_adjustment_translation"] += adjustment
                 item["translation_magnitude_m"] = float(np.linalg.norm(item["translation"]))
                 item["median_adjustment"] = "applied"
-                metrics = item["metrics"]
-                metrics["selected_average_distance_m"] = trial["average_distance"]
-                metrics["outside_triangle_count_after"] = trial["outside_triangle_count"]
-                metrics["outside_contour_vertex_count_after"] = trial[
-                    "outside_contour_vertex_count"
-                ]
-                metrics["constraint_outside_count_after"] = trial["constraint_outside_count"]
-                metrics["constraint_sample_count"] = trial["constraint_sample_count"]
-                metrics["floor_below_count_after"] = trial["floor_below_count"]
+
+    for members in contact_groups.values():
+        revalidate_group(members, outside_fraction_limit)
 
     output_meshes, records = [], []
     for item in pending:
@@ -604,59 +715,7 @@ def run(alignment_dir: Path, *,
         translation = floor_correction + nearest_translation
         nearest_magnitude = float(np.linalg.norm(plane_translation))
         magnitude = float(np.linalg.norm(translation))
-        samples = item["samples"]
         metrics = item["metrics"]
-        if len(samples):
-            flat_samples = samples.reshape(-1, 3) + nearest_translation
-            contour_vertices = item["contour_vertices"] + nearest_translation
-            all_samples = np.concatenate((flat_samples, contour_vertices), axis=0)
-            outside, signed_distance, _, _ = classify_shell_points(
-                all_samples, item["scene"], item["axes"], item["signs"]
-            )
-            outside_samples = outside[:len(flat_samples)].reshape(-1, 4)
-            outside_triangle_count = int(outside_samples.any(axis=1).sum())
-            outside_vertex_count = int(outside[len(flat_samples):].sum())
-            average_distance = float(np.abs(
-                signed_distance[:len(flat_samples)].reshape(-1, 4)[:, 3]
-            ).mean())
-            constraint_outside_count = outside_vertex_count
-            constraint_sample_count = len(item["contour_vertices"])
-            maximum_outside = int(np.floor(
-                constraint_sample_count * outside_fraction_limit + 1e-9
-            ))
-            floor_below_after = int(np.searchsorted(
-                item["sorted_object_y"],
-                item["floor_y"] - FLOOR_NUMERICAL_TOLERANCE_M
-                - nearest_translation[FLOOR_AXIS],
-                side="left",
-            ))
-            maximum_below_floor = int(np.floor(
-                len(item["sorted_object_y"]) * MAX_BELOW_FLOOR_FRACTION + 1e-9
-            ))
-            if metrics["feasible_translation_found"] and (
-                constraint_outside_count > maximum_outside
-                or floor_below_after > maximum_below_floor
-            ):
-                raise RuntimeError(f"Final object translation violates a hard constraint: {item['source_path']}")
-            if abs(average_distance - metrics["selected_average_distance_m"]) > 1e-6:
-                raise RuntimeError(f"Selected pose distance changed on final check: {item['source_path']}")
-            metrics["outside_triangle_count_after"] = outside_triangle_count
-            metrics["outside_contour_vertex_count_after"] = outside_vertex_count
-            metrics["constraint_outside_count_after"] = constraint_outside_count
-            metrics["constraint_sample_count"] = constraint_sample_count
-            metrics["floor_below_count_after"] = floor_below_after
-            metrics["feasible_translation_found"] = (
-                constraint_outside_count <= maximum_outside
-                and floor_below_after <= maximum_below_floor
-            )
-        else:
-            floor_below_after = int(np.searchsorted(
-                item["sorted_object_y"],
-                item["floor_y"] - FLOOR_NUMERICAL_TOLERANCE_M
-                - nearest_translation[FLOOR_AXIS],
-                side="left",
-            ))
-            metrics["floor_below_count_after"] = floor_below_after
 
         step_axes = [step["axis"] for step in item["translation_steps"]]
         if (len(item["translation_steps"]) > MAX_PLANE_TRANSLATIONS
@@ -733,6 +792,7 @@ def run(alignment_dir: Path, *,
             "median_wall_translation_m": item["median_wall_translation_m"],
             "median_adjustment": item["median_adjustment"],
             "median_adjustment_reason": item["median_adjustment_reason"],
+            "placement_revalidation": item["placement_revalidation"],
         }
         records.append(record)
 
@@ -765,7 +825,7 @@ def run(alignment_dir: Path, *,
         for scan, axis, direction, plane_bin in [key]
     }
     report = {
-        "status": "contours_moved_toward_nearest_regularized_plane",
+        "status": FIT_REPORT_STATUS,
         "maximum_outside_fraction": outside_fraction_limit,
         "outside_measure": "unique vertex positions belonging to red contour triangles",
         "maximum_plane_translation_per_axis_m": MAX_TRANSLATION_M,
@@ -829,6 +889,9 @@ def run(alignment_dir: Path, *,
         "contact_group_count": len(contact_groups),
         "touching_contact_group_count": sum(len(items) > 1 for items in contact_groups.values()),
         "contact_group_translation_consistent": True,
+        "placement_revalidation_by_group": {
+            group_id: members[0]["placement_revalidation"] for group_id, members in contact_groups.items()
+        },
         "floor_correction_group_count": sum(
             item["floor_correction_magnitude_m"] > 1e-9 for item in group_representatives
         ),
@@ -892,7 +955,7 @@ def run(alignment_dir: Path, *,
         },
         "objects": records,
     }
-    (output_dir / "nearest_plane_fit_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    (output_dir / FIT_REPORT_NAME).write_text(json.dumps(report, indent=2) + "\n")
     return report
 
 

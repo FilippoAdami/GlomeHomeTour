@@ -37,8 +37,17 @@ def _window_classes(scans: dict[str, Any]) -> tuple[dict[str, set[int]], set[str
             continue
         data = json.loads(path.read_text())
         available.add(scan_id)
-        classes[scan_id] = {int(image_id) for image_id, text_id in data.get("associations", [])
-                            if int(text_id) == WINDOW_TEXT_CLASS_ID}
+        entries = data.get("valid_associations", data.get("associations", []))
+        scan_classes: set[int] = set()
+        for entry in entries:
+            if isinstance(entry, dict):
+                text_id = int(entry.get("text_class_id", 0))
+                image_id = int(entry.get("image_class_id", entry.get("source_class_id", 0)))
+            else:
+                image_id, text_id = map(int, entry[:2])
+            if text_id == WINDOW_TEXT_CLASS_ID:
+                scan_classes.add(image_id)
+        classes[scan_id] = scan_classes
     return classes, available
 
 
@@ -200,7 +209,7 @@ def run(workspace: Path, alignment_dir: Path | None = None,
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workspace", type=Path, default=Path("backend/current_scene"))
+    parser.add_argument("--workspace", type=Path, default=Path(__file__).resolve().parents[1] / "current_scene")
     parser.add_argument("--alignment-dir", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
     args = parser.parse_args()

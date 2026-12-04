@@ -24,7 +24,7 @@ from fill_mesh_holes import boundary_loops, export_ply_with_face_attributes, rea
 from planar_pattern_regularization import regularize_planar_patches
 from regularize_floor_level_patterns import _polygon_with_holes
 from structural_geometry import polygon_triangles
-from surface_footprints import regularize_orthogonal_footprint
+from surface_footprints import polygons, regularize_orthogonal_footprint, validate_orthogonal_footprint
 from mesh_elaboration_inputs import resolve_elaboration_output_dir
 
 OUTPUT_NAME = "ceiling_planes_fitted_to_support_contours_regularized.ply"
@@ -347,6 +347,12 @@ def _wall_support_for_level(records: list[dict], wall_mesh: o3d.geometry.Triangl
         for record, hull in zip(records, hulls)
     )
     slice_y = lowest_ceiling_y - WALL_SLICE_BELOW_CEILING_M
+    wall_verts = np.asarray(wall_mesh.vertices)
+    if len(wall_verts):
+        wall_min_y = float(wall_verts[:, 1].min())
+        wall_max_y = float(wall_verts[:, 1].max())
+        if wall_max_y - wall_min_y > 0.10:
+            slice_y = min(max(slice_y, wall_min_y + 0.05), wall_max_y - 0.05)
     contours = _wall_contours_at(wall_mesh, slice_y)
     candidates = list(contours.geoms) if hasattr(contours, "geoms") else [contours]
     selected = [polygon for polygon in candidates
@@ -382,9 +388,47 @@ def _partition_support(polygon, records: list[dict]) -> list[tuple[dict, object]
     return assigned
 
 
+def _regularized_ceiling_partition(support, records):
+    """Rebuild a noisy partition inside the same floor or wall outline."""
+    measured = [(record, support.intersection(record["source"]["projected_footprint"]))
+                for record in records]
+    measured.sort(key=lambda pair: pair[1].area, reverse=True)
+    if len(measured) < 2:
+        raise ValueError("No competing ceiling footprints to regularize")
+    remaining = support
+    result = []
+    for record, observed in measured[1:]:
+        # Remove fragments below the minimum feature size before fitting shared cuts.
+        cleaned = unary_union([
+            Polygon(part.exterior, [ring.coords for ring in part.interiors if Polygon(ring).area >= 0.01])
+            for part in polygons(observed) if part.area >= 0.01
+        ])
+        cleaned = cleaned.buffer(0.075, join_style=2, mitre_limit=2).buffer(
+            -0.075, join_style=2, mitre_limit=2)
+        fitted = regularize_orthogonal_footprint(cleaned)
+        region = remaining.intersection(fitted)
+        validate_orthogonal_footprint(region)
+        if (region.intersection(observed).area < 0.65 * observed.area
+                or region.difference(observed.buffer(0.15)).area > 1e-6):
+            raise ValueError(f"Ceiling group {record['group']['group_id']} would lose measured support or grow beyond it")
+        result.append((record, region))
+        remaining = remaining.difference(region)
+    validate_orthogonal_footprint(remaining)
+    dominant, observed = measured[0]
+    if remaining.intersection(observed).area < 0.65 * observed.area:
+        raise ValueError(f"Ceiling group {dominant['group']['group_id']} would lose measured support")
+    result.append((dominant, remaining))
+    return result
+
+
+class CeilingFootprintError(ValueError):
+    """A ceiling group's planned support does not meet its footprint constraints."""
+
+
 def _supports_for_level(records: list[dict], floor_polygons: dict,
                          wall_mesh: o3d.geometry.TriangleMesh | None,
-                         wall_top_equation: np.ndarray | None = None) -> list[tuple[dict, dict]]:
+                         wall_top_equation: np.ndarray | None = None, *,
+                         repair_partition: bool = False) -> list[tuple[dict, dict]]:
     floor_level = records[0]["group"].get("associated_floor_level")
     if floor_level is None:
         supports = _wall_support_for_level(records, wall_mesh)
@@ -397,10 +441,11 @@ def _supports_for_level(records: list[dict], floor_polygons: dict,
                      "support_height_y_m": None,
                      "wall_top_plane_equation": wall_top_equation}
                     for area in floor_polygons[floor_level]["areas"]]
-    return [(record, {**support, "polygon": region,
+    partition = _regularized_ceiling_partition if repair_partition else _partition_support
+    return [(record, {**support, "polygon": region, "partition_repaired": repair_partition,
                       "wall_top_plane_equation": wall_top_equation})
             for support in supports
-            for record, region in _partition_support(support["polygon"], records)]
+            for record, region in partition(support["polygon"], records)]
 
 
 def _clearance_adjustment(polygon, equation: np.ndarray, floor_equation: np.ndarray):
@@ -535,11 +580,22 @@ def _vertical_junctions(patches: list[dict]) -> list[dict]:
                         mesh=mesh, face_colors=np.tile(rgba, (len(mesh.faces), 1))
                     )
                     cross = np.cross(vertices[1] - vertices[0], vertices[2] - vertices[0])
-                    normal = cross / np.linalg.norm(cross)
+                    cross_norm = float(np.linalg.norm(cross))
+                    if cross_norm <= 1e-12:
+                        cross = np.cross(vertices[2] - vertices[0], vertices[3] - vertices[0])
+                        cross_norm = float(np.linalg.norm(cross))
+                    if cross_norm <= 1e-12:
+                        edge_vec = np.array([end[0] - start[0], 0.0, end[1] - start[1]], dtype=np.float64)
+                        cross = np.cross(edge_vec, np.array([0.0, 1.0, 0.0], dtype=np.float64))
+                        cross_norm = float(np.linalg.norm(cross))
+                    if cross_norm <= 1e-12:
+                        continue
+                    normal = cross / cross_norm
                     equation = np.r_[normal, -float(normal @ vertices[0])]
                     junctions.append({
                         "name": f"ceiling_junction_{first['group_id']:03d}_{second['group_id']:03d}",
-                        "group_id": first["group_id"], "associated_floor_level": first["floor_level"],
+                        "group_id": first["group_id"], "floor_level": first["floor_level"],
+                        "area_id": first.get("area_id"),
                         "level_key": first["level_key"],
                         "polygon": LineString(xz), "plane_equation": equation.tolist(), "mesh": mesh,
                         "support_centers": np.empty((0, 3)), "support_areas": np.empty(0),
@@ -552,9 +608,17 @@ def _fit_group_patches(record: dict, support: dict) -> dict:
     group = record["group"]
     group_mesh = record["source"]
     equation = record["equation"]
-    polygon = regularize_orthogonal_footprint(
-        support["polygon"], min_edge=0.10, tolerance=0.02
-    )
+    polygon = support["polygon"]
+    try:
+        try:
+            validate_orthogonal_footprint(polygon)
+        except ValueError:
+            polygon = regularize_orthogonal_footprint(polygon)
+    except ValueError as error:
+        raise CeilingFootprintError(
+            f"Ceiling group {group['group_id']}, floor {group.get('associated_floor_level')}, "
+            f"support area {support.get('area_id')} ({support.get('support_source')}): {error}"
+        ) from error
     if polygon.is_empty or polygon.area <= 1e-8:
         raise ValueError(f"Ceiling group {group['group_id']} has no usable support contour")
     plane_equation, translation = equation.copy(), np.zeros(3)
@@ -575,6 +639,7 @@ def _fit_group_patches(record: dict, support: dict) -> dict:
         )
         wall_top_clearance = float(clearances.min())
         wall_top_max_clearance = float(clearances.max())
+    wall_top_clearance_before = wall_top_clearance
     wall_top_fit = {"applied": False}
     if wall_top_equation is not None and wall_top_max_clearance >= -MAX_WALL_TOP_CONTACT_GAP_M:
         plane_equation, wall_top_fit = _fit_plane_above_wall_top(
@@ -593,6 +658,7 @@ def _fit_group_patches(record: dict, support: dict) -> dict:
         "level_key": record["level_key"],
         "area_id": support.get("area_id"),
         "support_source": support["support_source"],
+        "support_partition_repaired": support.get("partition_repaired", False),
         "support_height_y_m": support.get("support_height_y_m"),
         "polygon": polygon,
         "mesh": _plane_mesh(polygon, plane_equation),
@@ -607,7 +673,7 @@ def _fit_group_patches(record: dict, support: dict) -> dict:
         "floor_equation": floor_equation,
         "wall_top_plane_equation": (None if wall_top_equation is None
                                      else np.asarray(wall_top_equation).tolist()),
-        "wall_top_clearance_before_m": wall_top_clearance,
+        "wall_top_clearance_before_m": wall_top_clearance_before,
         "wall_top_max_clearance_before_m": wall_top_max_clearance,
         "wall_top_clearance_after_m": wall_top_clearance,
         "wall_top_plane_fit": wall_top_fit,
@@ -692,8 +758,22 @@ def regularize_ceiling_planes(workspace: Path, output: Path | None = None,
     wall_path = wall_support or elaboration_dir / "wall_enclosing_planes_fitted_to_regularized_contours.ply"
     groups_data = json.loads(groups_path.read_text(encoding="utf-8"))
     groups = groups_data.get("groups")
-    if not isinstance(groups, list) or not groups:
-        raise ValueError(f"No fitted ceiling groups found in {groups_path}")
+    if not isinstance(groups, list):
+        raise ValueError(f"Invalid fitted ceiling groups list in {groups_path}")
+    if not groups:
+        manifest_path = output.with_name(MANIFEST_NAME) if output is not None else elaboration_dir / MANIFEST_NAME
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        empty_manifest = {
+            "algorithm": "support_contour_ceiling_fit_above_extracted_wall_top_with_plane_clearance_and_pattern_regularization",
+            "source_ceiling_groups_manifest": str(groups_path),
+            "wall_support_ply": str(wall_path),
+            "ceiling_group_count": 0,
+            "vertical_junction_count": 0,
+            "output_planes": [],
+            "output_ply": None,
+        }
+        manifest_path.write_text(json.dumps(empty_manifest, indent=2) + "\n", encoding="utf-8")
+        return {"output_ply": None, "manifest": manifest_path, **empty_manifest}
     floor_polygons = _floor_supports(elaboration_dir)
     if not wall_path.is_file():
         raise FileNotFoundError(
@@ -763,10 +843,20 @@ def regularize_ceiling_planes(workspace: Path, output: Path | None = None,
             record["level_key"] = f"orphan:{level_index}"
         levels.append(members)
     for members in levels:
-        for record, support in _supports_for_level(
-            members, floor_polygons, wall_mesh, wall_top_equation,
-        ):
-            patches.append(_fit_group_patches(record, support))
+        try:
+            level_patches = [_fit_group_patches(record, support) for record, support in
+                             _supports_for_level(members, floor_polygons, wall_mesh, wall_top_equation)]
+        except CeilingFootprintError as original:
+            if len(members) < 2:
+                raise
+            try:
+                level_patches = [_fit_group_patches(record, support) for record, support in
+                                 _supports_for_level(members, floor_polygons, wall_mesh, wall_top_equation,
+                                                     repair_partition=True)]
+            except ValueError as error:
+                raise CeilingFootprintError(f"{original}. Partition repair rejected: {error}") from error
+            print(f"[ceiling finalization] repaired support partition for {members[0]['level_key']}")
+        patches.extend(level_patches)
 
     regularize_planar_patches(patches, max_edge=PATTERN_MAX_EDGE_M)
     for patch in patches:
@@ -810,6 +900,7 @@ def regularize_ceiling_planes(workspace: Path, output: Path | None = None,
                 "associated_floor_level": patch["floor_level"],
                 "support_area_id": patch["area_id"],
                 "support_source": patch["support_source"],
+                "support_partition_repaired": patch["support_partition_repaired"],
                 "support_height_y_m": patch["support_height_y_m"],
                 "support_polygon_area_m2": float(patch["polygon"].area),
                 "support_polygon_bounds_xz_m": list(patch["polygon"].bounds),

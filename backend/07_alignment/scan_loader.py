@@ -16,13 +16,19 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import shapely
 import trimesh
 from shapely.affinity import affine_transform
 from shapely.geometry import MultiPoint, Polygon
-from shapely.ops import unary_union
 
 logger = logging.getLogger("scan_loader")
 DOOR_TEXT_CLASS_ID = 1
+
+
+def natural_scan_key(scan_id: str) -> Tuple[int, str]:
+    """Sort scan identifiers numerically when digits are present, else alphabetically."""
+    digits = "".join(filter(str.isdigit, scan_id))
+    return (int(digits) if digits else 999999, scan_id)
 
 
 def _read_door_matches(path: Optional[Path]) -> Optional[Dict[Tuple[int, int], Dict[str, Any]]]:
@@ -61,9 +67,13 @@ def _split_oversized_door_mesh(mesh: trimesh.Trimesh) -> Optional[List[Dict[str,
          "Horizontal", [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
         ("east", (normals[:, 0] > 0.7) & (centers[:, 0] > bmax[0] - 0.35),
          "Vertical", [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+        ("south", (normals[:, 2] < -0.7) & (centers[:, 2] < bmin[2] + 0.35),
+         "Horizontal", [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
     )
     parts = []
     for name, mask, orientation, normal, tangent in masks:
+        if name == "south" and any(p["name"] == "north" for p in parts):
+            continue
         face_ids = np.flatnonzero(mask)
         if not len(face_ids):
             continue
@@ -181,6 +191,8 @@ def _write_door_scene_metadata(paths: ScanAssetPaths, matches: Dict[Tuple[int, i
         if source is None:
             continue
         part = trimesh.load(source, process=False)
+        if not isinstance(part, trimesh.Trimesh) or not len(part.vertices) or not len(part.faces):
+            continue
         bmin, bmax = part.bounds
         door_instances.append({
             "instance_key": f"door_{class_id}_{instance_id}",
@@ -226,6 +238,11 @@ class ScanAssetPaths:
     trajectory_csv_path: Optional[Path] = None
     colmap_images_txt_path: Optional[Path] = None
     transforms_json_path: Optional[Path] = None
+    approximate_wall_closure: bool = False
+    tracking_to_mesh: Optional[np.ndarray] = None
+    tracking_endpoints: Optional[np.ndarray] = None
+    tracking_times_s: Optional[Tuple[float, float]] = None
+    tracking_entry_dy: float = 0.0
 
 
 @dataclass
@@ -254,9 +271,11 @@ def regularized_floor_footprint(scan: ScanData):
         edge_a = triangles[:, 1] - triangles[:, 0]
         edge_b = triangles[:, 2] - triangles[:, 0]
         areas = np.abs(edge_a[:, 0] * edge_b[:, 1] - edge_a[:, 1] * edge_b[:, 0]) / 2.0
-        polygons.extend(Polygon(triangle) for triangle in triangles[areas > 1e-10])
+        selected = triangles[areas > 1e-10]
+        if len(selected):
+            polygons.append(shapely.polygons(selected))
     if polygons:
-        return unary_union(polygons)
+        return shapely.union_all(np.concatenate(polygons))
 
     mesh_path = scan.info.regularized_complete_mesh_path or scan.info.sealed_mesh_path
     if mesh_path and mesh_path.is_file():
@@ -275,11 +294,25 @@ def transform_floor_footprint(footprint, transform: np.ndarray):
     )
 
 
+def discover_scan_directories(workspace: Path) -> List[Path]:
+    candidates = [
+        path for path in workspace.iterdir()
+        if path.is_dir() and (path.name.startswith("scan_") or (path / "mesh.ply").is_file())
+    ]
+    if not candidates and (
+        (workspace / "mesh.ply").is_file()
+        or (workspace / "mesh_elaboration" / "complete.ply").is_file()
+    ):
+        return [workspace]
+    return sorted(candidates, key=lambda path: natural_scan_key(path.name))
+
+
 class ScanDataset:
     """Discovers, validates, and loads all room scans in a scene workspace."""
 
-    def __init__(self, workspace: Path):
+    def __init__(self, workspace: Path, *, load_registration: bool = True):
         self.workspace = Path(workspace).resolve()
+        self.load_registration = load_registration
         if not self.workspace.is_dir():
             raise FileNotFoundError(f"Workspace directory does not exist: {self.workspace}")
         self.scans: Dict[str, ScanData] = {}
@@ -301,21 +334,8 @@ class ScanDataset:
         return self.scans
 
     def _find_scan_directories(self) -> List[Path]:
-        """Finds all scan subdirectories matching 'scan_*' or containing 'mesh.ply'."""
-        candidates = []
-        for p in self.workspace.iterdir():
-            if not p.is_dir():
-                continue
-            if p.name.startswith("scan_") or (p / "mesh.ply").is_file():
-                candidates.append(p)
-
-        # Sort naturally by numerical index if available
-        def sort_key(path: Path) -> Tuple[int, str]:
-            digits = "".join(filter(str.isdigit, path.name))
-            val = int(digits) if digits else 999999
-            return (val, path.name)
-
-        return sorted(candidates, key=sort_key)
+        """Finds all scan subdirectories matching 'scan_*' or containing 'mesh.ply', or single-scan workspace."""
+        return discover_scan_directories(self.workspace)
 
     def _load_single_scan(self, scan_dir: Path) -> Optional[ScanData]:
         """Resolves all asset paths and loads geometric summaries for one scan."""
@@ -385,6 +405,13 @@ class ScanDataset:
             comp_p = reg_dir / "complete.ply"
             if comp_p.is_file():
                 paths.regularized_complete_mesh_path = comp_p
+                stats_path = reg_dir.parent / "pipeline_stats.json"
+                if stats_path.is_file():
+                    try:
+                        phase06 = json.loads(stats_path.read_text()).get("mesh_elaboration", {})
+                        paths.approximate_wall_closure = bool(phase06.get("floor_projected_closure"))
+                    except (OSError, ValueError, AttributeError):
+                        logger.warning("Could not read Phase 06 closure provenance for %s", scan_id)
             elem_dir = reg_dir / "elements"
             if elem_dir.is_dir():
                 paths.regularized_elements_dir = elem_dir
@@ -413,9 +440,15 @@ class ScanDataset:
         # Load mesh metadata
         base_mesh_p = paths.sealed_mesh_path or paths.regularized_complete_mesh_path
         m = trimesh.load(base_mesh_p, process=False)
+        if not isinstance(m, trimesh.Trimesh) or not len(m.vertices) or not len(m.faces):
+            logger.warning(f"Scan {scan_id} base mesh {base_mesh_p} is empty or invalid; skipping.")
+            return None
         bmin, bmax = m.bounds
         v_count = len(m.vertices)
         f_count = len(m.faces)
+
+        if not self.load_registration:
+            return ScanData(paths, (bmin, bmax), v_count, f_count)
 
         # Resolve Phase 05 Door Classes
         door_classes = self._extract_door_classes(paths)
@@ -467,18 +500,12 @@ class ScanDataset:
 
         if door_classes:
             return sorted(set(door_classes))
-        if not metadata_available and instance_matches:
+        if instance_matches:
             return sorted({class_id for class_id, _ in instance_matches})
 
-        # Fallback heuristic if not resolved
-        if paths.scan_id.endswith("_0"):
-            door_classes = [22]
-        elif paths.scan_id.endswith("_1"):
-            door_classes = [5]
-        elif paths.scan_id.endswith("_2"):
-            door_classes = [11]
-
-        return sorted(list(set(door_classes)))
+        if not metadata_available:
+            logger.warning("No door class or instance metadata found for %s; returning empty door class list.", paths.scan_id)
+        return []
 
     @staticmethod
     def _load_trajectories(paths: ScanAssetPaths) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
@@ -499,6 +526,11 @@ class ScanDataset:
                     ar_exp.append(row.get("exported", "0").strip() == "1")
 
             ar_poses = np.array(ar_poses, dtype=np.float64)
+            if len(ar_poses) and ar_times[0] > 0 and ar_times[-1] >= ar_times[0]:
+                paths.tracking_endpoints = ar_poses[[0, -1]].copy()
+                paths.tracking_times_s = (ar_times[0] / 1e9, ar_times[-1] / 1e9)
+                if any(ar_exp):
+                    paths.tracking_entry_dy = float(ar_poses[ar_exp.index(True), 1] - ar_poses[0, 1])
 
             # Check if COLMAP sparse images.txt exists to map ARCore into Phase 04 mesh frame
             colmap_path = paths.colmap_images_txt_path
@@ -546,6 +578,11 @@ class ScanDataset:
                         Vt[2, :] *= -1
                         R_fit = Vt.T @ U.T
                     t_fit = c_cm - R_fit @ c_ar
+                    residual = np.linalg.norm((P_ar @ R_fit.T) + t_fit - P_cm, axis=1)
+                    if len(P_ar) >= 6 and float(np.median(residual)) <= .30:
+                        paths.tracking_to_mesh = np.eye(4)
+                        paths.tracking_to_mesh[:3, :3] = R_fit
+                        paths.tracking_to_mesh[:3, 3] = t_fit
                     ar_poses = (ar_poses @ R_fit.T) + t_fit
 
             exp_indices = [i for i, exp in enumerate(ar_exp) if exp]
@@ -582,7 +619,7 @@ class ScanDataset:
                     if raw_door_matches is not None else None
                 )
                 accepted_door_matches = {}
-                instance_ids = sorted(door_matches) if door_matches else None
+                instance_ids = sorted(door_matches) if door_matches is not None else None
                 if instance_ids is None:
                     instance_ids = [
                         (class_id, int(path.stem.removeprefix("instance_")) - 1)
@@ -707,6 +744,8 @@ class ScanDataset:
         description: str,
         instance_idx: int,
     ) -> Optional[Dict[str, Any]]:
+        if not isinstance(mesh, trimesh.Trimesh) or not len(mesh.vertices) or not len(mesh.faces):
+            return None
         bmin, bmax = mesh.bounds
         span = bmax - bmin
         if not door_geometry and span[1] < 1.20:

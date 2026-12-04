@@ -85,9 +85,9 @@ scan_N/
 
 | Input relative to one scan | Convention | Processing |
 | --- | --- | --- |
-| `gaussian_splat/checkpoint.pt` | Torch checkpoint with `format="gsplat-stage03-v1"`, `resolution`, active `sh_degree` and `splats`. | Load on CPU with `weights_only=True`, check format, move render parameters to CUDA/ROCm. Other checkpoint formats fail explicitly. |
+| `gaussian_splat/checkpoint.pt` | Torch checkpoint with `format="gsplat-stage03-v1"`, `resolution`, active `sh_degree` and `splats`. | Load on CPU with `weights_only=True`, check format, move only rendering parameters (`means`, `quats`, `scales`, `opacities`; omitting unused `sh0`/`shN`) to CUDA/ROCm. Other checkpoint formats fail explicitly. |
 | `gaussian_splat/gaussian_splat.ply` | Original Gaussian PLY, not a mesh or RGB surfel cloud. | Check presence and record provenance; rendering reads checkpoint tensors. |
-| `sparse/0/cameras.txt` | Refined pinhole intrinsics and source image dimensions. | Reuse stage 03 camera loading; scale intrinsics and image dimensions together. |
+| `sparse/0/cameras.txt` | Refined pinhole intrinsics and source image dimensions. | Reuse stage 03 camera loading (`load_cameras` + `add_validated_recovery_cameras`); scale intrinsics and image dimensions together. `step_mesh.py` validates `sparse/0` presence before processing. |
 | `sparse/0/images.txt`, `points3D.txt` | COLMAP poses and sparse points. Before Phase 04 they are in the Stage 01 frame; after Phase 04 they are aligned in place. | Preserve file order/names/tracks while applying the rigid mesh transform. Forced rebuilds invert the recorded prior transform before processing. |
 | `images/<name>` | Photographs referenced by registered cameras. | Decode RGB and resize to rendered depth dimensions; missing images fail explicitly. |
 | `transforms.json`, depth/normal NPY maps, initialization clouds, metric reports | Other upstream artifacts. | Not alternative inputs here; never rewrite, regenerate or rescale them for meshing. `depth/poses_da3.npz`, when present, is aligned in place with the mesh. |
@@ -125,17 +125,20 @@ allocated SH slots even when short training uses fewer active bands.
    `ScalableTSDFVolume`, using `depth_scale=1.0` and RGB8 color. Write a temporary
    working mesh, leaving any accepted final mesh untouched during processing.
 4. **Filter component candidates.** Keep the largest raw connected triangle
-   component. Other candidates need at least 4,000 triangles, area 0.15, PCA
-   thickness 0.04, hull/OBB volume ratio 0.36 and boundary openness at most
-   0.065. Required SOR uses 30 neighbors/std-ratio 2.0; retain a triangle with
-   at least two inlier vertices. Filtered geometry stays in memory.
-5. **Seal and select components.** Trace directed rims, project to fitted planes,
-   use constrained Delaunay caps, split conflicting internal edges and use fan
-   fallbacks where needed. Zero-length rim edges can move slightly; cap centers
-   recess by at most 0.015 scene units. Original faces precede appended fill faces.
-   Sample new colors from nearby source faces with progressively relaxed
-   plane/normal gates. Require all loops filled and every final edge used twice,
-   then retain the largest sealed
+   component. Other candidates reject components smaller than `min_triangles` before
+   building per-component boolean masks (aggregating tiny crumbs) and otherwise need at
+   least 4,000 triangles, area 0.15, PCA thickness 0.04, hull/OBB volume ratio 0.36, and
+   boundary openness at most 0.065. Required SOR uses 30 neighbors/std-ratio 2.0; retain
+   a triangle with at least two inlier vertices. Filtered geometry stays in memory.
+5. **Seal and select components.** Sanitize pre-seal mesh topology (duplicated/degenerate
+   triangles, non-manifold edges, unreferenced vertices), then trace directed rims,
+   project to fitted planes, use constrained Delaunay caps, split conflicting internal
+   edges and use fan fallbacks where needed (with a 1× re-seal retry if boundary edges
+   remain). Zero-length rim edges can move slightly; cap centers recess by at most 0.015
+   scene units. Original faces precede appended fill faces. `fill_mesh(...,
+   return_infill_colors=True)` reuses derived coplanar infill colors directly during
+   cleanup instead of rebuilding a second sampler. Require all loops filled and every
+   final edge used twice, then retain the largest sealed
    component and other sealed components whose vertices and face centers lie inside
    it. The largest is chosen by triangle count. Exterior detached components are
    removed even if they passed candidate geometry checks. Occupancy uses ray casting
@@ -152,21 +155,25 @@ allocated SH slots even when short training uses fewer active bands.
    neighborhood statistics (normal power 12; 500,000-face chunks), isolated
    speckle blending, strength-1.4 unsharp masking above detail threshold 0.004,
    then 6% luminance contrast around median luminance. Clamp RGB and preserve
-   supported face properties. Read the export back and verify identical positions,
-   triangle indices and cap flags before replacement.
+   supported face properties using single-pass binary PLY I/O. Read the written export
+   back in one binary pass and verify identical positions, triangle indices and cap flags
+   before replacement, releasing temporary arrays immediately afterward.
 8. **Align the final world frame.** Estimate up from major wall-normal families,
    oriented toward COLMAP camera up; align the dominant wall direction to X/Z and
    translate the supported floor reference plane to `Y=0`. Apply that rigid
-   transform to the sealed Gaussian checkpoint/PLY, COLMAP poses/sparse points,
-   and optional Stage 02 camera poses. The pose files are updated in their
-   existing folders; no alignment output folder is created. The transform in
-   `mesh.json` lets Stage 03 and forced Phase 04 rebuilds recover source-frame
-   cameras. Stage 05 and Stage 06 consume the aligned frame directly.
-9. **Publish and clean.** Replace the sealed Gaussian siblings and final `mesh.ply`,
-   then publish the aligned poses and consolidated report. Remove the former
-   `phase04_alignment/` sidecar after success. Failed processing preserves the
-   accepted mesh, report and Gaussian pair. Individual replacements are atomic;
-   the complete output set is not one filesystem transaction.
+   transform (via vectorized binary `transform_mesh_ply` with `PlyData` fallback) to the
+   sealed Gaussian checkpoint/PLY, COLMAP poses/sparse points, and optional Stage 02
+   camera poses. The pose files are updated in their existing folders; no alignment
+   output folder is created. The transform in `mesh.json` lets Stage 03 and forced
+   Phase 04 rebuilds recover source-frame cameras. Stage 05 and Stage 06 consume the
+   aligned frame directly.
+9. **Publish and clean.** Stage the sealed Gaussian siblings and final mesh on the
+   destination filesystems before `publish_aligned_poses`, then replace outputs and
+   publish the consolidated report. Inter-scan runs trigger `gc.collect()` and
+   `torch.cuda.empty_cache()`. Remove the former `phase04_alignment/` sidecar after
+   success. Failed processing preserves the accepted mesh, report and Gaussian pair.
+   Individual replacements are atomic; the complete output set is not one filesystem
+   transaction.
 
 ## Outputs and downstream interface
 
@@ -316,17 +323,17 @@ produce selected/automatic/all-hole and red diagnostic meshes outside production
 | `mesh_cleanup.profile_component_geometry(component_tris, all_vertices, tri_areas, comp_tri_indices)` | One component's faces/area indices → counts, area, PCA thickness, hull/OBB solidity, open-edge fraction, centroid and extents; handles insufficient/degenerate points. |
 | `clean_mesh_floaters(input_mesh_path, output_dir, gsplat_model_path, thresholds, ..., output_mesh_path, gsplat_output_dir)` | Raw triangle PLY and cleanup/infill settings → one sealed mesh and a report dictionary; filters components/SOR, caps boundaries, keeps the largest sealed component plus contained components, validates edge counts, and exports the required Gaussian derivative beside the original model or in the caller's temporary model directory. The source checkpoint is required; missing input fails explicitly. |
 | `mesh_cleanup.main(argv)` | CLI → diagnostic cleanup and `0`; requires an explicit raw input, resolves the source checkpoint, writes mesh.json and invalidates full completion. Does not discover a parent of multiple scans. |
-| `fill_mesh_holes.export_ply_with_face_attributes(file_path, vertices, triangles, vertex_colors, face_attributes)` | Arrays plus named `uchar`/`int` face properties → binary little-endian triangular PLY and `True`; converts normalized RGB to uint8. I/O/unsupported-property errors propagate. |
-| `read_ply_face_flags(ply_path, property_name)` | ASCII/binary triangle PLY → copied face-property array; returns `None` for absent file/face/property, rejects malformed PLY through the existing plyfile reader. Fixed three-index faces permit memory mapping for binary meshes. |
+| `fill_mesh_holes.export_ply_with_face_attributes(file_path, vertices, triangles, vertex_colors, face_attributes)` | Arrays plus named `uchar`/`int` face properties → vectorized `.tofile()` binary little-endian triangular PLY and `True`; converts normalized RGB to uint8. I/O/unsupported-property errors propagate. |
+| `read_ply_face_flags(ply_path, property_name)`, `read_ply_face_properties(ply_path, property_names)` | ASCII/binary triangle PLY → copied single-pass face-property array(s); returns `None`/empty for absent file/face/property. Uses single-pass binary little-endian offset reading (`_parse_binary_le_ply_layout`) with `plyfile` fallback. |
 | `read_ply_face_property` | Alias of `read_ply_face_flags`; used for `fill_r/g/b` as well as flags. |
 | `boundary_loops(triangles, vertices)` | Indexed faces and optional positions → simple boundary vertex loops; finds edges used once, matches directed continuations at junctions, splits repeated-vertex cycles. |
 | `loop_geometry(points)` | Rim positions → planar 2D projection, maximum plane deviation, SVD axes. |
 | `patch_loop(loop, vertices)` | Boundary vertex IDs/positions → consistently oriented cap faces, or `None`; constrains Delaunay triangles to the projected polygon and verifies count/vertex correspondence. |
 | `edge_keys(triangles)` | Faces → packed uint64 undirected edge IDs for uniqueness, incidence and conflict checks. |
 | `CoplanarTextureSampler.__init__(vertices, triangles, source_colors, normal_threshold, plane_tolerance)` | Source geometry/RGB → cached nondegenerate face centroids, normals, mean colors and KD-tree; disables sampling without valid colors/faces. |
-| `CoplanarTextureSampler.query(positions, normals, k)` | Target points/normals → interpolated RGB array, or `None` if disabled; inverse-distance samples nearest source faces, relaxing geometric gates before nearest-face fallback. |
+| `CoplanarTextureSampler.query(positions, normals, k, chunk_size)` | Target points/normals → interpolated RGB array, or `None` if disabled; chunked vectorized inverse-distance sampling (`chunk_size=50_000`) over nearest source faces, relaxing geometric gates before nearest-face fallback. |
 | `derive_infilled_face_textures(mesh, source_triangle_count, normal_threshold, plane_tolerance)` | Colored sealed mesh and original-face prefix length → per-added-face RGB, empty array with no added faces, or `None` without colors. |
-| `fill_mesh(mesh, regions, auto, seal_all, normal_threshold, plane_tolerance)` | Mesh, optional region boxes and one fill policy → mesh plus per-loop decision records; triangulates/splits/recesses caps and colors new vertices. No accepted patches returns the input mesh. |
+| `fill_mesh(mesh, regions, auto, seal_all, normal_threshold, plane_tolerance, return_infill_colors)` | Mesh, optional region boxes and one fill policy → mesh plus per-loop decision records (and derived `infill_face_colors` when `return_infill_colors=True`); triangulates/splits/recesses caps and colors new vertices. No accepted patches returns the input mesh. |
 | `fill_mesh.add_patch(patch, loop, geometry)` | Candidate cap and rim → method name or `None`; stages local vertices/colors, resolves edge conflicts, rejects degenerate triangles, appends accepted patch data. |
 | `add_patch.point(index)` | Existing/staged vertex ID → its position during cap construction. |
 | `add_patch.color(index)` | Existing/staged vertex ID → color; currently unused. |
@@ -402,8 +409,8 @@ they do not run the actual restoration models.
 | TSDF throughput | Profile render, device-to-host copies, RGB decoding, integration, extraction and export separately. | Current fusion has progress notes, not a phase breakdown. Establish the bottleneck before changing the implementation. |
 | View cost | Increase `--resolution` downscale or `--frame-stride`; consider coverage-aware view selection. | Less rendering/fusion work can miss thin geometry or texture detail. Compare coverage, boundaries, geometry and color on the same scene. |
 | Volume size | Increase voxel width and choose a corresponding truncation band. | Lower spatial detail and memory demand; inspect thin structures, room corners and reconstruction bias. |
-| Component classification | Group face indices by component once and precompute component areas. | The current per-component `clusters == cid` mask scans all faces repeatedly, including tiny rejected components. A grouped implementation can remove that repeated work; verify identical retained faces/decisions before timing. |
-| Coplanar sampling | Batch/vectorize the per-query fallback selection; reuse source-face/KD-tree work where lifetimes allow. | Preserve strict-to-relaxed fallback ordering and compare sampled colors. Avoid replacing it with unrestricted nearest-color transfer. |
+| Component classification | Tiny components below `min_triangles` are now filtered before constructing per-component masks, and small crumbs are aggregated directly. Measure end-to-end cleanup speedup on high-polygon TSDF meshes. | Verify identical retained faces/decisions on additional multi-million-triangle scans. |
+| Coplanar sampling | `CoplanarTextureSampler.query` now batches fallback evaluation in 50,000-query chunks and `fill_mesh(..., return_infill_colors=True)` passes derived infill colors directly to cleanup. | Preserve strict-to-relaxed fallback ordering; measure memory vs speed if changing `chunk_size`. |
 | RGB pass | Reuse or recompute cached edge/normal weights after measuring the memory tradeoff. | Two passes intentionally use different color fields; blindly merging them changes the algorithm. Reusing adjacency costs memory on large meshes. |
 | Gaussian derivative | Profile/batch centroid queries, sampling and checkpoint/PLY export while retaining every pass. | Verify identical targets, counts and output tensors; required infill cannot be skipped to save time. |
 | Restoration | Tune tile sizes/tagger placement only in the separate benchmark. | Image sharpness does not prove reconstruction accuracy; generated detail needs multi-view consistency and geometry checks before integration into training/fusion. |
@@ -432,10 +439,11 @@ establish full-resolution quality or throughput improvements.
   as deficient, while a global area budget gives larger regions more samples.
   The rounded, minimum-one budget is not a strict fractional ceiling for tiny
   models. Tightening this needs explicit sampling/coverage regression checks.
-- **Repeated color work:** `fill_mesh()` computes an `infill_face_colors` local
-  result that is not returned; cleanup subsequently rebuilds a sampler to derive
-  face colors. Its nested `color()` helper is unused. These are cleanup targets;
-  retain vertex-color generation and face-order guarantees when simplifying.
+- **Derived infill color reuse:** `fill_mesh(..., return_infill_colors=True)`
+  returns `infill_face_colors` directly so `mesh_cleanup.py` avoids building a
+  duplicate `CoplanarTextureSampler` pass unless an explicit caller omits them. Its
+  nested `color()` helper remains unused. Retain vertex-color generation and face-order
+  guarantees if refactoring further.
 - **Shared exporters:** Gaussian PLY/checkpoint export logic overlaps stage 03.
   Keep the boundary stable; consider a shared exporter only if both stages are
   changed together in a separately authorized task. The stage 04 exporter pads

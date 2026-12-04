@@ -79,7 +79,7 @@ def _orientation_rotation(
         pairwise[index] = np.degrees(np.arccos(np.clip(cosines, -1.0, 1.0)))
     seed_index = int(np.argmin(np.median(pairwise, axis=1)))
     seed_residuals = pairwise[seed_index]
-    seed_limit = _robust_limit(seed_residuals, floor=2.0, ceiling=10.0)
+    seed_limit = _robust_limit(seed_residuals, floor=3.5, ceiling=10.0)
     inliers = seed_residuals <= seed_limit
     if int(inliers.sum()) < max(3, n // 2):
         inliers = np.argsort(seed_residuals)[:max(3, (n * 4) // 5)]
@@ -90,7 +90,7 @@ def _orientation_rotation(
     residuals = np.array([
         _rotation_angle_degrees(candidate @ rotation.T) for candidate in relative
     ])
-    limit = _robust_limit(residuals, floor=2.0, ceiling=10.0)
+    limit = _robust_limit(residuals, floor=3.5, ceiling=10.0)
     inliers = residuals <= limit
     if int(inliers.sum()) >= 3:
         rotation = _project_to_rotation(relative[inliers].sum(axis=0))
@@ -127,6 +127,7 @@ def fit_similarity(
     target_rotations: np.ndarray,
     *,
     min_anchors: int = 12,
+    min_inliers: int | None = None,
     min_center_condition_ratio: float = 1e-4,
 ) -> SimilarityFit:
     """Robustly fit Sim(3) using corresponding camera centers and orientations.
@@ -150,11 +151,14 @@ def fit_similarity(
             source_centers, target_centers, source_rotations, target_rotations)):
         raise ValueError("Similarity inputs contain non-finite values")
 
+    if min_inliers is None:
+        min_inliers = min(min_anchors, 3) if min_anchors <= 4 else max(3, min(min_anchors, int(np.ceil(0.75 * min_anchors))))
+
     rotation, orientation_residuals = _orientation_rotation(
         source_rotations, target_rotations)
-    orientation_limit = _robust_limit(orientation_residuals, floor=2.0, ceiling=10.0)
+    orientation_limit = _robust_limit(orientation_residuals, floor=3.5, ceiling=10.0)
     orientation_inliers = orientation_residuals <= orientation_limit
-    if int(orientation_inliers.sum()) < min_anchors:
+    if int(orientation_inliers.sum()) < min_inliers:
         raise ValueError(
             f"Only {int(orientation_inliers.sum())}/{n} anchor orientations agree "
             f"within {orientation_limit:.2f} degrees"
@@ -178,7 +182,7 @@ def fit_similarity(
             scale * rotated_source + translation - target_centers, axis=1)
         center_limit = _robust_limit(residuals[inliers], floor=center_floor, ceiling=max(center_floor, extent * 0.15))
         refined = orientation_inliers & (residuals <= center_limit)
-        if int(refined.sum()) < min_anchors:
+        if int(refined.sum()) < min_inliers:
             raise ValueError(
                 f"Only {int(refined.sum())}/{n} anchor centers agree within "
                 f"{center_limit:.4f} target-world units"

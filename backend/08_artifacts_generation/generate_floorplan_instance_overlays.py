@@ -75,7 +75,11 @@ def _scan_footprint_masks(
     masks = {}
     face_offset = 0
     for scan in scans:
-        face_count = int(scan["regularized"]["output_triangles"])
+        reg_info = scan.get("regularized")
+        if not reg_info:
+            masks[str(scan["scan_id"])] = np.zeros((resolution, resolution), dtype=bool)
+            continue
+        face_count = int(reg_info["output_triangles"])
         face_stop = face_offset + face_count
         masks[str(scan["scan_id"])] = _rasterize_triangles(
             vertices, faces[face_offset:face_stop], resolution, grid,
@@ -1264,7 +1268,7 @@ def _append_panel(
     if panel["category_id"] == 2:
         _append_symbol(
             root, panel, grid, opacity, orientation_footprint, grid,
-            rotation_override=90 if panel["orientation"] == "normal_x" else 0,
+            rotation_override=90 if panel["orientation"] in {"normal_x", "vertical"} else 0,
             phase07_panel=True,
         )
         return

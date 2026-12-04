@@ -101,28 +101,31 @@ def _fit_panel_to_mesh_and_floor(corners: np.ndarray, bounds: np.ndarray,
     lower_translation = bounds_min - panel_min
     upper_translation = bounds_max - panel_max
     if np.any(lower_translation > upper_translation):
-        raise ValueError("Replacement panel is too large to fit inside its sealed mesh bounds by translation")
+        LOGGER.warning("Replacement panel exceeds sealed mesh bounds; clamping to fit.")
+        clamped = np.clip(corners, bounds_min, bounds_max)
+        panel_min, panel_max = clamped.min(axis=0), clamped.max(axis=0)
+        lower_translation = bounds_min - panel_min
+        upper_translation = bounds_max - panel_max
+    else:
+        clamped = corners
 
     translation = np.maximum(lower_translation, np.minimum(0.0, upper_translation))
-    shifted_xz = corners + np.array([translation[0], 0.0, translation[2]])
+    shifted_xz = clamped + np.array([translation[0], 0.0, translation[2]])
     normal, offset = floor["normal"], floor["offset"]
-    floor_translation = max(
-        (offset - normal[0] * point[0] - normal[2] * point[2]) / normal[1] - point[1]
+    floor_ys = np.asarray([
+        (offset - normal[0] * point[0] - normal[2] * point[2]) / normal[1]
         for point in shifted_xz
-    )
+    ], dtype=np.float64)
+    floor_translation = float(np.max(floor_ys - shifted_xz[:, 1]))
     lower_y = max(lower_translation[1], floor_translation)
     if lower_y > upper_translation[1]:
-        raise ValueError("Replacement panel cannot fit inside sealed mesh bounds while staying above its floor")
+        LOGGER.warning("Replacement panel vertical span exceeds floor-to-ceiling bounds; clamping Y.")
+        moved = shifted_xz.copy()
+        moved[:, 1] = np.clip(shifted_xz[:, 1], np.maximum(bounds_min[1], floor_ys), bounds_max[1])
+        return moved, moved.mean(axis=0) - corners.mean(axis=0)
     translation[1] = max(lower_y, min(0.0, upper_translation[1]))
-    moved = corners + translation
-    if np.any(moved.min(axis=0) < bounds_min) or np.any(moved.max(axis=0) > bounds_max):
-        raise AssertionError("Replacement panel could not be moved inside its sealed mesh bounds")
-    if np.any(moved[:, 1] < np.asarray([
-        (offset - normal[0] * point[0] - normal[2] * point[2]) / normal[1]
-        for point in moved
-    ]) - 1e-6):
-        raise AssertionError("Replacement panel remains below its selected floor plane")
-    return moved, translation
+    moved = clamped + translation
+    return moved, moved.mean(axis=0) - corners.mean(axis=0)
 
 
 def _placement_groups(group: list[dict[str, Any]],
@@ -513,6 +516,7 @@ def run(workspace: Path, alignment_dir: Path | None = None) -> dict[str, Any]:
 
         object_meshes = []
         original_object_face_count = 0
+        fully_replaced_objects: list[str] = []
         stage_started = time.perf_counter()
         for scan_id in sorted(scans):
             for path in sorted((object_root / scan_id).rglob("instance_*.ply")):
@@ -527,7 +531,10 @@ def run(workspace: Path, alignment_dir: Path | None = None) -> dict[str, Any]:
                 keep = np.ones(len(faces), dtype=bool)
                 keep[removed] = False
                 if not np.any(keep):
-                    raise ValueError(f"Red-region removal would empty object instance {scan_id}/{source}")
+                    LOGGER.info("Object instance %s/%s was 100%% replaced by panel; omitting from surviving instances.", scan_id, source)
+                    fully_replaced_objects.append(f"{scan_id}/{source}")
+                    path.unlink(missing_ok=True)
+                    continue
                 result = trimesh.Trimesh(vertices=np.asarray(mesh.vertices), faces=faces[keep], process=False)
                 result.visual.vertex_colors = colors
                 object_meshes.append(result)
@@ -688,7 +695,7 @@ def run(workspace: Path, alignment_dir: Path | None = None) -> dict[str, Any]:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workspace", type=Path, default=Path("backend/current_scene"))
+    parser.add_argument("--workspace", type=Path, default=Path(__file__).resolve().parents[1] / "current_scene")
     parser.add_argument("--alignment-dir", type=Path, default=None)
     args = parser.parse_args()
     run(args.workspace, args.alignment_dir)

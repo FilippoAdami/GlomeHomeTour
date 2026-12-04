@@ -185,7 +185,10 @@ def _draw_scan_outlines(
             (FOOTPRINT_CLOSE_KERNEL_PX, FOOTPRINT_CLOSE_KERNEL_PX),
         )
     for scan in scan_records:
-        face_count = int(scan[mesh_type]["output_triangles"])
+        mesh_info = scan.get(mesh_type)
+        if not mesh_info:
+            continue
+        face_count = int(mesh_info["output_triangles"])
         face_stop = face_offset + face_count
         mask = np.zeros((resolution, resolution), dtype=np.uint8)
         scan_faces = faces[face_offset:face_stop]

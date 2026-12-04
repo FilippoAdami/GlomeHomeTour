@@ -16,18 +16,17 @@ from scipy.spatial import cKDTree
 
 ALIGNMENT_DIR = Path(__file__).resolve().parents[1]
 CONTACT_DIR = ALIGNMENT_DIR / "temporary_object_contact_contours"
-sys.path.insert(0, str(ALIGNMENT_DIR))
-sys.path.insert(0, str(CONTACT_DIR))
+if str(ALIGNMENT_DIR) not in sys.path:
+    sys.path.insert(0, str(ALIGNMENT_DIR))
+if str(CONTACT_DIR) not in sys.path:
+    sys.path.insert(0, str(CONTACT_DIR))
 
 from align_contours_to_regularized_planes import CONTACT_EPSILON_M  # noqa: E402
 from detect_large_outside_surface_patches import closest_surface_scene, room_center  # noqa: E402
 from discover_contact_contours import write_combined_instances, write_instance  # noqa: E402
 
 
-DEFAULT_ALIGNMENT_DIR = (
-    ALIGNMENT_DIR.parent / "current_scene" / "multi_room_alignment"
-    / "temporary_alternative_pipeline"
-)
+DEFAULT_ALIGNMENT_DIR = ALIGNMENT_DIR.parent / "current_scene" / "multi_room_alignment"
 RED_THRESHOLD = np.array([0.99, 0.01, 0.01])
 INSIDE_MARGIN_M = 0.00002
 MAX_PAIRED_SURFACE_GAP_M = 0.30

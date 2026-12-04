@@ -21,14 +21,14 @@ import plyfile
 import trimesh
 
 try:
-    from .scan_loader import ScanData
+    from .scan_loader import ScanData, natural_scan_key
     from .single_scan_synchronizer import (
         build_mesh_occupancy_scenes,
         transform_gaussian_splat_vertices,
         write_gaussian_splat_vertices,
     )
 except (ImportError, ValueError):
-    from scan_loader import ScanData
+    from scan_loader import ScanData, natural_scan_key
     from single_scan_synchronizer import (
         build_mesh_occupancy_scenes,
         transform_gaussian_splat_vertices,
@@ -53,6 +53,7 @@ class MultiAssetSynchronizer:
         scans: Dict[str, ScanData],
         transforms: Dict[str, np.ndarray],
         report_data: Dict[str, Any],
+        anchor_scan: Optional[str] = None,
     ) -> Dict[str, Path]:
         """Assembles and exports all 3D deliverables and manifest files."""
         self.timings_seconds = {}
@@ -68,8 +69,8 @@ class MultiAssetSynchronizer:
 
         (self.output_dir / "aligned_sealed_meshes_with_doors_red.ply").unlink(missing_ok=True)
         (self.output_dir / "aligned_scene_with_objects.ply").unlink(missing_ok=True)
-        scan_keys = sorted(list(scans.keys()))
-        anchor_scan = scan_keys[0]
+        scan_keys = sorted(list(scans.keys()), key=natural_scan_key)
+        anchor_scan = anchor_scan if anchor_scan in scans else scan_keys[0]
 
         exported_paths: Dict[str, Path] = {}
 
@@ -85,9 +86,12 @@ class MultiAssetSynchronizer:
         aligned_sealed_meshes = measure(
             "assemble_sealed_meshes", lambda: self._assemble_sealed_meshes(scans, transforms, p_sealed)
         )
-        self.gaussian_overlap_scenes = measure(
-            "build_mesh_occupancy_scenes", lambda: build_mesh_occupancy_scenes(aligned_sealed_meshes)
-        )
+        if len(aligned_sealed_meshes) < 2:
+            self.gaussian_overlap_scenes = {}
+        else:
+            self.gaussian_overlap_scenes = measure(
+                "build_mesh_occupancy_scenes", lambda: build_mesh_occupancy_scenes(aligned_sealed_meshes)
+            )
         exported_paths["aligned_sealed_meshes"] = p_sealed
 
         # 3. Aligned 3D Gaussian Splats (Phase 04)
@@ -105,7 +109,7 @@ class MultiAssetSynchronizer:
         exported_paths["stats_dir"] = stats_dir
 
         # 4. Aligned 3D Objects Across All Rooms
-        logger.info("[Export 4/5] Transforming and assembling Stage 05 object instances...")
+        logger.info("[Export 4/4] Transforming and assembling Stage 05 object instances...")
         p_objects_dir = self.output_dir / "objects"
         p_combined_objects = self.output_dir / "aligned_objects.ply"
         p_obj_manifest = stats_dir / "aligned_objects_manifest.json"
@@ -173,7 +177,7 @@ class MultiAssetSynchronizer:
         all_object_meshes = []
         manifest_records = []
 
-        for sname, scan in sorted(scans.items()):
+        for sname, scan in sorted(scans.items(), key=lambda kv: natural_scan_key(kv[0])):
             T = transforms[sname]
             scan_dir = scan.info.scan_dir
             instances_to_process = []
@@ -339,7 +343,7 @@ class MultiAssetSynchronizer:
     ) -> None:
         """Transforms and merges Phase 06 regularized room meshes."""
         meshes = []
-        for sname, scan in sorted(scans.items()):
+        for sname, scan in sorted(scans.items(), key=lambda kv: natural_scan_key(kv[0])):
             src_p = scan.info.regularized_complete_mesh_path
             if not src_p or not src_p.is_file():
                 src_p = scan.info.sealed_mesh_path
@@ -368,7 +372,7 @@ class MultiAssetSynchronizer:
         """Transforms and merges Phase 04 sealed room meshes."""
         meshes = []
         aligned_meshes = {}
-        for sname, scan in sorted(scans.items()):
+        for sname, scan in sorted(scans.items(), key=lambda kv: natural_scan_key(kv[0])):
             src_p = scan.info.sealed_mesh_path
             if not src_p or not src_p.is_file():
                 continue
@@ -403,7 +407,7 @@ class MultiAssetSynchronizer:
         neutral_color = [210, 210, 210, 255]
         door_red_color = [255, 0, 0, 255]
 
-        for sname, scan in sorted(scans.items()):
+        for sname, scan in sorted(scans.items(), key=lambda kv: natural_scan_key(kv[0])):
             src_p = scan.info.sealed_mesh_path
             if not src_p or not src_p.is_file():
                 continue
@@ -456,7 +460,7 @@ class MultiAssetSynchronizer:
         all_vertex_arrays = []
         per_scan_paths: Dict[str, Dict[Path, Path]] = {}
 
-        for sname, scan in sorted(scans.items()):
+        for sname, scan in sorted(scans.items(), key=lambda kv: natural_scan_key(kv[0])):
             src_p = scan.info.gaussian_splat_path
             if not src_p or not src_p.is_file():
                 continue

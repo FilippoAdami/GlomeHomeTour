@@ -27,6 +27,7 @@ class FastGSStrategy(Strategy):
     refine_stop: int = 15_000
     refine_every: int = 100
     reset_every: int = 3_000
+    max_gaussians: int = 3_000_000
     verbose: bool = False
 
     def initialize_state(self, scene_scale: float = 1.0) -> Dict[str, Any]:
@@ -128,6 +129,30 @@ class FastGSStrategy(Strategy):
         state["origin"] = torch.arange(len(params["means"]), device=params["means"].device)
         clone, split_mask = self._growth_masks(params, state)
         n_before, n_clone, n_split = len(clone), int(clone.sum()), int(split_mask.sum())
+        if self.max_gaussians > 0 and n_before + n_clone + n_split > self.max_gaussians:
+            headroom = max(0, self.max_gaussians - n_before)
+            if headroom == 0:
+                clone.zero_()
+                split_mask.zero_()
+            else:
+                count = state["count"].clamp_min(1)
+                if n_clone > headroom:
+                    clone_scores = state["grad2d"] / count
+                    clone_idx = torch.nonzero(clone, as_tuple=False).flatten()
+                    _, order = torch.topk(clone_scores[clone_idx], headroom, largest=True, sorted=False)
+                    clone.zero_()
+                    clone[clone_idx[order]] = True
+                    split_mask.zero_()
+                else:
+                    split_budget = headroom - n_clone
+                    if n_split > split_budget:
+                        split_scores = state["absgrad2d"] / count
+                        split_idx = torch.nonzero(split_mask, as_tuple=False).flatten()
+                        split_mask.zero_()
+                        if split_budget > 0:
+                            _, order = torch.topk(split_scores[split_idx], split_budget, largest=True, sorted=False)
+                            split_mask[split_idx[order]] = True
+            n_clone, n_split = int(clone.sum()), int(split_mask.sum())
         if n_clone:
             duplicate(params, optimizers, state, clone)
             self._zero_new_scores(state, n_before)

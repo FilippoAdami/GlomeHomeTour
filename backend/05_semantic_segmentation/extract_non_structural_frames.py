@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import gc
 import json
 import logging
 import os
@@ -2164,239 +2165,251 @@ def run_extraction(
     # ThreadPool for parallel non-blocking PNG encoding and disk writing
     save_pool = ThreadPoolExecutor(max_workers=8)
     save_futures = []
+    try:
 
-    for cid in sorted_cids:
-        info = classes_for_matching[cid]
-        role = info["role"]
+        for cid in sorted_cids:
+            info = classes_for_matching[cid]
+            role = info["role"]
 
-        instances = instances_by_class.get(cid, [])
-        if not instances:
-            continue
-
-        class_instances_mesh: Dict[str, Any] = {}
-        class_instances_gs: Dict[str, Any] = {}
-
-        for inst in instances:
-            inst_id = int(inst["instance_id"])
-            inst_key = f"{cid}_{inst_id}"
-            view_frames = render_synthetic_in_context_frame(
-                instance=inst,
-                all_vertices=vertices,
-                all_triangles=triangles,
-                all_vertex_colors=vertex_colors,
-                labels=labels,
-                class_id=cid,
-                structural_cids=structural_cids,
-                room_center=room_center,
-                role=role,
-                padding=padding,
-                render_res=render_res,
-                raycast_scene=raycast_scene,
-                wall_scene=raycast_scene,
-                min_resolution=effective_min_res,
-                padding_color=padding_color,
-                min_wall_distance=min_wall_distance,
-                min_triangle_distance=min_triangle_distance,
-                other_non_structural_instances=all_non_struct_instances,
-                renderer=shared_renderer,
-            )
-            if not view_frames:
-                reason = "camera_search_produced_no_views"
-                for view_name in ("base", "up", "down", "left", "right"):
-                    filename = f"class_{cid:03d}_inst_{inst_id:03d}_{view_name}.png"
-                    for directory in (mesh_output_dir, mesh_discarded_dir, gs_output_dir, gs_discarded_dir):
-                        (directory / filename).unlink(missing_ok=True)
-                record = {
-                    "class_id": cid, "instance_id": inst_id, "role": role,
-                    "file": None, "reason": reason,
-                }
-                mesh_manifest["discarded_instances"][f"{inst_key}:camera_search"] = record
-                if gs_manifest is not None:
-                    gs_manifest["discarded_instances"][f"{inst_key}:camera_search"] = record
-                logger.warning("Skipping %s: %s", inst_key, reason)
+            instances = instances_by_class.get(cid, [])
+            if not instances:
                 continue
-            base_meta = view_frames["base"][1]
-            mesh_frame_records: Dict[str, Any] = {}
-            gs_frame_records: Dict[str, Any] = {}
-            mesh_valid_count = 0
-            gs_valid_count = 0
 
-            for view_name, (square_png, render_meta) in view_frames.items():
-                inst_filename = f"class_{cid:03d}_inst_{inst_id:03d}_{view_name}.png"
-                target_visibility = render_meta["target_mesh_visibility"]
-                pose_reason = None
-                if not render_meta["camera_pose_clearance_valid"]:
-                    pose_reason = "camera_too_close_to_mesh"
-                elif render_meta["target_triangle_frustum_fraction"] < MIN_TARGET_TRIANGLE_FRUSTUM_FRACTION:
-                    pose_reason = (
-                        "insufficient_target_triangle_frustum_coverage: "
-                        f"{render_meta['target_triangle_frustum_fraction']:.3f} "
-                        f"< {MIN_TARGET_TRIANGLE_FRUSTUM_FRACTION:.2f}"
-                    )
-                elif (
-                    render_meta["target_mesh_visibility_available"]
-                    and target_visibility <= MIN_TARGET_MESH_VISIBILITY
-                ):
-                    pose_reason = (
-                        "fully_occluded: target_mesh_visibility "
-                        f"({target_visibility:.3f} <= {MIN_TARGET_MESH_VISIBILITY:.2f})"
-                    )
+            class_instances_mesh: Dict[str, Any] = {}
+            class_instances_gs: Dict[str, Any] = {}
 
-                is_mesh_valid = pose_reason is None
-                mesh_reason = pose_reason or "valid"
-                mesh_metrics: Dict[str, Any] = {
-                    "target_mesh_visibility": target_visibility,
-                    "target_triangle_frustum_fraction": render_meta["target_triangle_frustum_fraction"],
-                    "camera_pose_clearance_valid": render_meta["camera_pose_clearance_valid"],
-                }
-                if is_mesh_valid and enable_quality_check:
-                    is_mesh_valid, mesh_reason, mesh_metrics = validate_rendered_frame(
-                        square_png,
-                        min_unique_colors=min_unique_colors,
-                        min_dynamic_range=min_dynamic_range,
-                        min_color_std=min_color_std,
-                        min_laplacian_var=min_laplacian_var,
-                        min_fg_pixels=min_fg_pixels,
-                        min_autocorr=min_autocorr,
-                        min_p95_grad=min_p95_grad,
-                        min_edge_density=min_edge_density,
-                        elongated_triangle_area_ratio=render_meta["visible_elongated_triangle_area_ratio"],
-                    )
-
-                mesh_png_path = mesh_output_dir / inst_filename
-                mesh_record = {**render_meta, "output_image_file": inst_filename, "valid": is_mesh_valid}
-                if is_mesh_valid:
-                    mesh_valid_count += 1
-                    mesh_record["output_image_path"] = str(mesh_png_path)
-                    save_futures.append(save_pool.submit(square_png.save, mesh_png_path, "PNG", compress_level=1))
-                else:
-                    mesh_png_path.unlink(missing_ok=True)
-                    mesh_record.update({"discard_reason": mesh_reason, "metrics": mesh_metrics})
-                    mesh_discarded_dir.mkdir(parents=True, exist_ok=True)
-                    discard_mesh_path = mesh_discarded_dir / inst_filename
-                    mesh_record["output_image_path"] = str(discard_mesh_path)
-                    save_futures.append(save_pool.submit(square_png.save, discard_mesh_path, "PNG", compress_level=1))
-                    mesh_manifest["discarded_instances"][f"{inst_key}:{view_name}"] = {
-                        "class_id": cid, "instance_id": inst_id, "role": role,
-                        "file": inst_filename, "reason": mesh_reason, "metrics": mesh_metrics,
-                        **render_meta,
-                    }
-                mesh_frame_records[view_name] = mesh_record
-
-                if not (enable_gs and splats is not None):
-                    continue
-                eye = np.asarray(render_meta["camera_eye"], dtype=np.float32)
-                target = np.asarray(render_meta["camera_target"], dtype=np.float32)
-                r_res = int(render_meta["raw_render_res"])
-                viewmat, K = compute_w2c_and_intrinsics(
-                    eye, target, np.array([0.0, 1.0, 0.0], dtype=np.float32),
-                    float(render_meta["camera_fov_deg"]), r_res,
-                )
-                raw_gs_rgb = render_gs_frame(
-                    splats=splats, viewmat=viewmat, K=K, render_res=r_res,
-                    sh_degree=sh_degree, device=device,
-                )
-                cu0, cv0, cu1, cv1 = render_meta["crop_coords"]
-                gs_square_png = pad_crop_to_square(
-                    raw_gs_rgb[cv0:cv1, cu0:cu1],
-                    min_side=effective_min_res,
+            for inst in instances:
+                inst_id = int(inst["instance_id"])
+                inst_key = f"{cid}_{inst_id}"
+                view_frames = render_synthetic_in_context_frame(
+                    instance=inst,
+                    all_vertices=vertices,
+                    all_triangles=triangles,
+                    all_vertex_colors=vertex_colors,
+                    labels=labels,
+                    class_id=cid,
+                    structural_cids=structural_cids,
+                    room_center=room_center,
+                    role=role,
+                    padding=padding,
+                    render_res=render_res,
+                    raycast_scene=raycast_scene,
+                    wall_scene=raycast_scene,
+                    min_resolution=effective_min_res,
                     padding_color=padding_color,
+                    min_wall_distance=min_wall_distance,
+                    min_triangle_distance=min_triangle_distance,
+                    other_non_structural_instances=all_non_struct_instances,
+                    renderer=shared_renderer,
                 )
-                is_gs_valid = pose_reason is None
-                gs_reason = pose_reason or "valid"
-                gs_metrics: Dict[str, Any] = {
-                    "target_mesh_visibility": target_visibility,
-                    "camera_pose_clearance_valid": render_meta["camera_pose_clearance_valid"],
-                }
-                if is_gs_valid and enable_quality_check:
-                    is_gs_valid, gs_reason, gs_metrics = validate_rendered_frame(
-                        gs_square_png,
-                        min_unique_colors=min_unique_colors,
-                        min_dynamic_range=min_dynamic_range,
-                        min_color_std=min_color_std,
-                        min_laplacian_var=min_laplacian_var,
-                        min_fg_pixels=min_fg_pixels,
-                        min_autocorr=min_autocorr,
-                        min_p95_grad=min_p95_grad,
-                        min_edge_density=min_edge_density,
-                    )
-                is_high_conf_gs = (
-                    is_gs_valid and cid != 30
-                    and gs_metrics.get("p95_grad", 0) >= 1.5
-                    and gs_metrics.get("unique_colors", 0) >= 18
-                    and gs_metrics.get("gray_std", 0) >= 12.0
-                )
-                save_gs = is_gs_valid and (is_mesh_valid or is_high_conf_gs)
-                gs_png_path = gs_output_dir / inst_filename
-                gs_record = {**render_meta, "output_image_file": inst_filename, "valid": save_gs}
-                if save_gs:
-                    gs_valid_count += 1
-                    gs_record["output_image_path"] = str(gs_png_path)
-                    save_futures.append(save_pool.submit(gs_square_png.save, gs_png_path, "PNG", compress_level=1))
-                else:
-                    gs_png_path.unlink(missing_ok=True)
-                    gs_reason = gs_reason if not is_gs_valid else f"mesh_discarded ({mesh_reason})"
-                    gs_record.update({"discard_reason": gs_reason, "metrics": gs_metrics})
-                    gs_discarded_dir.mkdir(parents=True, exist_ok=True)
-                    discard_gs_path = gs_discarded_dir / inst_filename
-                    gs_record["output_image_path"] = str(discard_gs_path)
-                    save_futures.append(save_pool.submit(gs_square_png.save, discard_gs_path, "PNG", compress_level=1))
+                if not view_frames:
+                    reason = "camera_search_produced_no_views"
+                    for view_name in ("base", "up", "down", "left", "right"):
+                        filename = f"class_{cid:03d}_inst_{inst_id:03d}_{view_name}.png"
+                        for directory in (mesh_output_dir, mesh_discarded_dir, gs_output_dir, gs_discarded_dir):
+                            (directory / filename).unlink(missing_ok=True)
+                    record = {
+                        "class_id": cid, "instance_id": inst_id, "role": role,
+                        "file": None, "reason": reason,
+                    }
+                    mesh_manifest["discarded_instances"][f"{inst_key}:camera_search"] = record
                     if gs_manifest is not None:
-                        gs_manifest["discarded_instances"][f"{inst_key}:{view_name}"] = {
+                        gs_manifest["discarded_instances"][f"{inst_key}:camera_search"] = record
+                    logger.warning("Skipping %s: %s", inst_key, reason)
+                    continue
+                base_meta = view_frames["base"][1]
+                mesh_frame_records: Dict[str, Any] = {}
+                gs_frame_records: Dict[str, Any] = {}
+                mesh_valid_count = 0
+                gs_valid_count = 0
+
+                for view_name, (square_png, render_meta) in view_frames.items():
+                    inst_filename = f"class_{cid:03d}_inst_{inst_id:03d}_{view_name}.png"
+                    target_visibility = render_meta["target_mesh_visibility"]
+                    pose_reason = None
+                    if not render_meta["camera_pose_clearance_valid"]:
+                        pose_reason = "camera_too_close_to_mesh"
+                    elif render_meta["target_triangle_frustum_fraction"] < MIN_TARGET_TRIANGLE_FRUSTUM_FRACTION:
+                        pose_reason = (
+                            "insufficient_target_triangle_frustum_coverage: "
+                            f"{render_meta['target_triangle_frustum_fraction']:.3f} "
+                            f"< {MIN_TARGET_TRIANGLE_FRUSTUM_FRACTION:.2f}"
+                        )
+                    elif (
+                        render_meta["target_mesh_visibility_available"]
+                        and target_visibility <= MIN_TARGET_MESH_VISIBILITY
+                    ):
+                        pose_reason = (
+                            "fully_occluded: target_mesh_visibility "
+                            f"({target_visibility:.3f} <= {MIN_TARGET_MESH_VISIBILITY:.2f})"
+                        )
+
+                    is_mesh_valid = pose_reason is None
+                    mesh_reason = pose_reason or "valid"
+                    mesh_metrics: Dict[str, Any] = {
+                        "target_mesh_visibility": target_visibility,
+                        "target_triangle_frustum_fraction": render_meta["target_triangle_frustum_fraction"],
+                        "camera_pose_clearance_valid": render_meta["camera_pose_clearance_valid"],
+                    }
+                    if is_mesh_valid and enable_quality_check:
+                        is_mesh_valid, mesh_reason, mesh_metrics = validate_rendered_frame(
+                            square_png,
+                            min_unique_colors=min_unique_colors,
+                            min_dynamic_range=min_dynamic_range,
+                            min_color_std=min_color_std,
+                            min_laplacian_var=min_laplacian_var,
+                            min_fg_pixels=min_fg_pixels,
+                            min_autocorr=min_autocorr,
+                            min_p95_grad=min_p95_grad,
+                            min_edge_density=min_edge_density,
+                            elongated_triangle_area_ratio=render_meta["visible_elongated_triangle_area_ratio"],
+                        )
+
+                    mesh_png_path = mesh_output_dir / inst_filename
+                    mesh_record = {**render_meta, "output_image_file": inst_filename, "valid": is_mesh_valid}
+                    if is_mesh_valid:
+                        mesh_valid_count += 1
+                        mesh_record["output_image_path"] = str(mesh_png_path)
+                        save_futures.append(save_pool.submit(square_png.save, mesh_png_path, "PNG", compress_level=1))
+                    else:
+                        mesh_png_path.unlink(missing_ok=True)
+                        mesh_record.update({"discard_reason": mesh_reason, "metrics": mesh_metrics})
+                        mesh_discarded_dir.mkdir(parents=True, exist_ok=True)
+                        discard_mesh_path = mesh_discarded_dir / inst_filename
+                        mesh_record["output_image_path"] = str(discard_mesh_path)
+                        save_futures.append(save_pool.submit(square_png.save, discard_mesh_path, "PNG", compress_level=1))
+                        mesh_manifest["discarded_instances"][f"{inst_key}:{view_name}"] = {
                             "class_id": cid, "instance_id": inst_id, "role": role,
-                            "file": inst_filename, "reason": gs_reason, "metrics": gs_metrics,
+                            "file": inst_filename, "reason": mesh_reason, "metrics": mesh_metrics,
                             **render_meta,
                         }
-                gs_frame_records[view_name] = gs_record
+                    mesh_frame_records[view_name] = mesh_record
 
-            instance_record = {
-                "class_id": cid,
-                "instance_id": inst_id,
-                "role": role,
-                "triangle_count": inst["triangle_count"],
-                "surface_area_m2": round(inst["area_m2"], 4),
-                "details": info.get("details", ""),
-                **base_meta,
-                "frames": mesh_frame_records,
-                "valid_mesh_frame_count": mesh_valid_count,
-                "valid_gaussian_frame_count": gs_valid_count,
-            }
-            mesh_manifest["extracted_instances"][inst_key] = instance_record
-            if mesh_valid_count:
-                class_instances_mesh[str(inst_id)] = instance_record
-                total_instances_extracted += 1
-            if gs_valid_count and gs_manifest is not None:
-                gs_manifest["extracted_instances"][inst_key] = {
-                    **instance_record,
-                    "frames": gs_frame_records,
+                    if not (enable_gs and splats is not None):
+                        continue
+                    eye = np.asarray(render_meta["camera_eye"], dtype=np.float32)
+                    target = np.asarray(render_meta["camera_target"], dtype=np.float32)
+                    r_res = int(render_meta["raw_render_res"])
+                    viewmat, K = compute_w2c_and_intrinsics(
+                        eye, target, np.array([0.0, 1.0, 0.0], dtype=np.float32),
+                        float(render_meta["camera_fov_deg"]), r_res,
+                    )
+                    raw_gs_rgb = render_gs_frame(
+                        splats=splats, viewmat=viewmat, K=K, render_res=r_res,
+                        sh_degree=sh_degree, device=device,
+                    )
+                    cu0, cv0, cu1, cv1 = render_meta["crop_coords"]
+                    gs_square_png = pad_crop_to_square(
+                        raw_gs_rgb[cv0:cv1, cu0:cu1],
+                        min_side=effective_min_res,
+                        padding_color=padding_color,
+                    )
+                    is_gs_valid = pose_reason is None
+                    gs_reason = pose_reason or "valid"
+                    gs_metrics: Dict[str, Any] = {
+                        "target_mesh_visibility": target_visibility,
+                        "camera_pose_clearance_valid": render_meta["camera_pose_clearance_valid"],
+                    }
+                    if is_gs_valid and enable_quality_check:
+                        is_gs_valid, gs_reason, gs_metrics = validate_rendered_frame(
+                            gs_square_png,
+                            min_unique_colors=min_unique_colors,
+                            min_dynamic_range=min_dynamic_range,
+                            min_color_std=min_color_std,
+                            min_laplacian_var=min_laplacian_var,
+                            min_fg_pixels=min_fg_pixels,
+                            min_autocorr=min_autocorr,
+                            min_p95_grad=min_p95_grad,
+                            min_edge_density=min_edge_density,
+                        )
+                    is_high_conf_gs = (
+                        is_gs_valid and cid != 30
+                        and gs_metrics.get("p95_grad", 0) >= 1.5
+                        and gs_metrics.get("unique_colors", 0) >= 18
+                        and gs_metrics.get("gray_std", 0) >= 12.0
+                    )
+                    save_gs = is_gs_valid and (is_mesh_valid or is_high_conf_gs)
+                    gs_png_path = gs_output_dir / inst_filename
+                    gs_record = {**render_meta, "output_image_file": inst_filename, "valid": save_gs}
+                    if save_gs:
+                        gs_valid_count += 1
+                        gs_record["output_image_path"] = str(gs_png_path)
+                        save_futures.append(save_pool.submit(gs_square_png.save, gs_png_path, "PNG", compress_level=1))
+                    else:
+                        gs_png_path.unlink(missing_ok=True)
+                        gs_reason = gs_reason if not is_gs_valid else f"mesh_discarded ({mesh_reason})"
+                        gs_record.update({"discard_reason": gs_reason, "metrics": gs_metrics})
+                        gs_discarded_dir.mkdir(parents=True, exist_ok=True)
+                        discard_gs_path = gs_discarded_dir / inst_filename
+                        gs_record["output_image_path"] = str(discard_gs_path)
+                        save_futures.append(save_pool.submit(gs_square_png.save, discard_gs_path, "PNG", compress_level=1))
+                        if gs_manifest is not None:
+                            gs_manifest["discarded_instances"][f"{inst_key}:{view_name}"] = {
+                                "class_id": cid, "instance_id": inst_id, "role": role,
+                                "file": inst_filename, "reason": gs_reason, "metrics": gs_metrics,
+                                **render_meta,
+                            }
+                    gs_frame_records[view_name] = gs_record
+
+                instance_record = {
+                    "class_id": cid,
+                    "instance_id": inst_id,
+                    "role": role,
+                    "triangle_count": inst["triangle_count"],
+                    "surface_area_m2": round(inst["area_m2"], 4),
+                    "details": info.get("details", ""),
+                    **base_meta,
+                    "frames": mesh_frame_records,
+                    "valid_mesh_frame_count": mesh_valid_count,
+                    "valid_gaussian_frame_count": gs_valid_count,
                 }
-                class_instances_gs[str(inst_id)] = gs_manifest["extracted_instances"][inst_key]
+                mesh_manifest["extracted_instances"][inst_key] = instance_record
+                if mesh_valid_count:
+                    class_instances_mesh[str(inst_id)] = instance_record
+                    total_instances_extracted += 1
+                if gs_valid_count and gs_manifest is not None:
+                    gs_manifest["extracted_instances"][inst_key] = {
+                        **instance_record,
+                        "frames": gs_frame_records,
+                    }
+                    class_instances_gs[str(inst_id)] = gs_manifest["extracted_instances"][inst_key]
 
-            print(
-                f"  Class {cid:3d} Inst {inst_id:2d} ({role:<20}): "
-                f"{mesh_valid_count}/5 mesh and {gs_valid_count}/5 Gaussian views valid; "
-                f"area={inst['area_m2']:.3f}m²"
-            )
+                print(
+                    f"  Class {cid:3d} Inst {inst_id:2d} ({role:<20}): "
+                    f"{mesh_valid_count}/5 mesh and {gs_valid_count}/5 Gaussian views valid; "
+                    f"area={inst['area_m2']:.3f}m²"
+                )
 
-        # Build class-level record for backward compatibility
-        if class_instances_mesh:
-            primary_inst = class_instances_mesh.get("0", next(iter(class_instances_mesh.values())))
-            class_entry = dict(primary_inst)
-            class_entry["num_instances"] = len(class_instances_mesh)
-            class_entry["instances"] = class_instances_mesh
-            mesh_manifest["extracted_classes"][str(cid)] = class_entry
+            # Build class-level record for backward compatibility
+            if class_instances_mesh:
+                primary_inst = class_instances_mesh.get("0", next(iter(class_instances_mesh.values())))
+                class_entry = dict(primary_inst)
+                class_entry["num_instances"] = len(class_instances_mesh)
+                class_entry["instances"] = class_instances_mesh
+                mesh_manifest["extracted_classes"][str(cid)] = class_entry
 
-        if enable_gs and gs_manifest is not None and class_instances_gs:
-            primary_gs = class_instances_gs.get("0", next(iter(class_instances_gs.values())))
-            gs_class_entry = dict(primary_gs)
-            gs_class_entry["num_instances"] = len(class_instances_gs)
-            gs_class_entry["instances"] = class_instances_gs
-            gs_manifest["extracted_classes"][str(cid)] = gs_class_entry
+            if enable_gs and gs_manifest is not None and class_instances_gs:
+                primary_gs = class_instances_gs.get("0", next(iter(class_instances_gs.values())))
+                gs_class_entry = dict(primary_gs)
+                gs_class_entry["num_instances"] = len(class_instances_gs)
+                gs_class_entry["instances"] = class_instances_gs
+                gs_manifest["extracted_classes"][str(cid)] = gs_class_entry
 
-    # Await parallel background image saving
-    for f in save_futures:
-        f.result()
-    save_pool.shutdown()
+            # Await parallel background image saving
+            for f in save_futures:
+                f.result()
+    finally:
+        save_pool.shutdown(wait=True)
+        splats = None
+        shared_renderer = None
+        raycast_scene = None
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
 
     mesh_manifest["total_instances_extracted"] = total_instances_extracted
     mesh_manifest["successful_extractions"] = len(mesh_manifest["extracted_classes"])

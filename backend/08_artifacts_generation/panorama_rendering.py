@@ -277,17 +277,19 @@ def render_gaussian_panorama(model: GaussianPanoramaModel, center_world: np.ndar
     focal = size / (2.0 * math.tan(math.radians(_CUBE_FOV_DEG) / 2.0))
     intrinsic = torch.tensor([[focal, 0., (size - 1) / 2.], [0., focal, (size - 1) / 2.], [0., 0., 1.]], device=model.device)[None]
     named_axes = list(cube_face_axes().items())
-    viewmats = np.stack([_camera_in_source(model, center_world, axes)[0] for _, axes in named_axes])
-    viewmats = torch.as_tensor(viewmats, device=model.device)
-    intrinsics = intrinsic.expand(len(named_axes), -1, -1).contiguous()
+    rendered: dict[str, np.ndarray] = {}
+    alpha_faces: dict[str, np.ndarray] = {}
     with torch.no_grad():
-        images, alphas, _ = rasterization(**model.splats, viewmats=viewmats, Ks=intrinsics,
-                                          width=size, height=size, sh_degree=model.sh_degree,
-                                          tile_size=16, packed=False, render_mode="RGB")
-    image_faces = images.clamp(0, 1).cpu().numpy()
-    alpha_faces = alphas.cpu().numpy()
-    rendered = {name: image_faces[i] for i, (name, _) in enumerate(named_axes)}
-    alpha_faces = {name: alpha_faces[i] for i, (name, _) in enumerate(named_axes)}
+        for name, axes in named_axes:
+            viewmat = torch.as_tensor(_camera_in_source(model, center_world, axes)[0], device=model.device)[None]
+            images, alphas, _ = rasterization(
+                **model.splats, viewmats=viewmat, Ks=intrinsic,
+                width=size, height=size, sh_degree=model.sh_degree,
+                tile_size=16, packed=False, render_mode="RGB",
+            )
+            rendered[name] = images[0].clamp(0, 1).cpu().numpy()
+            alpha_faces[name] = alphas[0].cpu().numpy()
+            del images, alphas, viewmat
     rgb = _cube_to_equirectangular(rendered, width)
     alpha = _cube_to_equirectangular(alpha_faces, width, uint8=False)[..., 0].astype(np.float32)
     return rgb, alpha

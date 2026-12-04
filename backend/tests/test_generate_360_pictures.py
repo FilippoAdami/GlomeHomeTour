@@ -418,7 +418,9 @@ def test_publication_refuses_unrelated_directory(tmp_path):
     assert (target / "keep.txt").read_text() == "original"
 
 
-def test_aggregate_retains_successful_floors_when_another_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("plan_status", ["partial", "failed"])
+@pytest.mark.parametrize("coverage_only", [False, True])
+def test_aggregate_retains_successful_floors_when_another_falls_short(tmp_path, monkeypatch, plan_status, coverage_only):
     import generate_360_pictures as module
     import torch
 
@@ -426,17 +428,28 @@ def test_aggregate_retains_successful_floors_when_another_fails(tmp_path, monkey
     plans = tmp_path / "artifacts" / "Generate Floor Plans"
     (alignment / "stats").mkdir(parents=True)
     (plans / "floor_level_meshes").mkdir(parents=True)
-    (plans / "generate_floor_plans_manifest.json").write_text(json.dumps({"macro_step_status": "complete"}))
+    slices_path = plans / "floor_level_meshes" / "floor_level_meshes_manifest.json"
+    (plans / "generate_floor_plans_manifest.json").write_text(json.dumps({
+        "macro_step_status": plan_status, "floor_level_mesh_manifest": str(slices_path),
+    }))
     (plans / "floor_level_metadata.json").write_text("{}")
-    (plans / "floor_level_meshes" / "floor_level_meshes_manifest.json").write_text("{}")
+    slices_path.write_text("{}")
     (alignment / "stats" / "aligned_scans_transforms.json").write_text(json.dumps({
         "scans": {"scan_0": {"transform_matrix": np.eye(4).tolist()}}}))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(module, "process_scan", lambda *a: {"scan_id": "scan_0", "floors": [
+    second_floor = ({"status": "coverage_limited", "point_count": 1,
+                     "coverage": {"coverage": 0.6}, "triangle_count": 5} if coverage_only
+                    else {"status": "failed", "error": "render failure"})
+    monkeypatch.setattr(module, "process_scan", lambda *a: {"scan_id": "scan_0", "elapsed_seconds": 0.1, "floors": [
         {"scan_id": "scan_0", "floor_level_name": "BASE", "status": "complete", "point_count": 2,
          "coverage": {"coverage": 0.8}, "triangle_count": 5},
-        {"scan_id": "scan_0", "floor_level_name": "BASEa", "status": "failed", "error": "render failure"}]} )
-    result = module.generate_360_pictures(alignment, tmp_path / "output", 256)
-    assert result["macro_step_status"] == "failed"
-    assert result["point_count"] == 2
-    assert result["failures"][0]["floor_level_name"] == "BASEa"
+        {"scan_id": "scan_0", "floor_level_name": "BASEa", **second_floor}]})
+    output = tmp_path / "output"
+    assert module.main(["--alignment-dir", str(alignment), "--output-dir", str(output), "--width", "256"]) == (
+        0 if coverage_only else 1
+    )
+    result = json.loads((output / "generate_360_pictures_manifest.json").read_text())
+    assert result["macro_step_status"] == "partial"
+    assert result["point_count"] == (3 if coverage_only else 2)
+    assert result["coverage_only_limited"] is coverage_only
+    assert [row["floor_level_name"] for row in result["failures"]] == ([] if coverage_only else ["BASEa"])

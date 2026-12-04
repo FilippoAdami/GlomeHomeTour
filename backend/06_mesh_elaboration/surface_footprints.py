@@ -283,7 +283,15 @@ def regularize_orthogonal_footprint(geometry, min_edge=.10, tolerance=.02):
     result = unary_union(fitted)
     if result.is_empty:
         raise ValueError('Orthogonal footprint fit produced an empty shape')
-    for polygon in polygons(result):
+    validate_orthogonal_footprint(result, min_edge)
+    return result
+
+
+def validate_orthogonal_footprint(geometry, min_edge=.10):
+    parts = polygons(geometry)
+    if not parts or not geometry.is_valid:
+        raise ValueError('Orthogonal footprint is empty or invalid')
+    for polygon in parts:
         for ring in [polygon.exterior, *polygon.interiors]:
             points = np.asarray(ring.coords, dtype=float)
             edges = np.diff(points, axis=0)
@@ -295,4 +303,3 @@ def regularize_orthogonal_footprint(geometry, min_edge=.10, tolerance=.02):
             previous = np.roll(edges, 1, axis=0)
             if np.any(np.abs(np.sum(previous * edges, axis=1)) > 1e-8):
                 raise ValueError('Orthogonal footprint has neighboring edges that are not perpendicular')
-    return result

@@ -84,6 +84,9 @@ def _compatibility_manifest(fit_result: dict, growth_result: dict,
         "wall_vertical_bounds_m": [assembly_result["floor_y"], assembly_result["ceiling_y"]],
         "horizontal_topology": topology.get("final_topology", topology),
         "inferred_floor_closure_planes": topology.get("inferred_floor_closure_planes", []),
+        "wall_loop_recovery": topology.get("wall_loop_recovery"),
+        "removed_internal_partitions": topology.get("removed_internal_partitions", False),
+        "shell_topology": assembly_result.get("shell_topology"),
         "plane_constraints": {
             "vertical_bounds_m": [assembly_result["floor_y"], assembly_result["ceiling_y"]],
             "side_topology": "closed at every height; uncapped at floor and ceiling",
@@ -167,6 +170,7 @@ def _save_failure_diagnostics(
             "wall_regions_manifest.json", "wall_region_planes_manifest.json",
             "wall_regions_with_planes.ply", "wall_region_planes.glb",
             "wall_loop_topology_diagnostic.json",
+            "wall_weld_failure.json", "wall_weld_failure.ply",
         ):
             source = regions_dir / name
             if source.is_file():
@@ -194,7 +198,9 @@ def _save_failure_diagnostics(
 
 def build_wall_shell(instances_dir: Path, output_path: Path,
                      manifest_path: Path | None = None,
-                     diagnostics_dir: Path | None = None) -> dict:
+                     diagnostics_dir: Path | None = None, *,
+                     allow_floor_closure: bool = False,
+                     scene_size_file: Path | None = None) -> dict:
     instances_dir = instances_dir.resolve()
     output_path = output_path.resolve()
     manifest_path = manifest_path.resolve() if manifest_path else None
@@ -312,9 +318,20 @@ def build_wall_shell(instances_dir: Path, output_path: Path,
                     )
                     if saved:
                         print(f"[wall enclosure] diagnostics saved to {saved}", flush=True)
-                    if "Plane manifest contains no supported wall planes" not in str(error):
+                    if allow_floor_closure and isinstance(error, (assemble.WallLoopError, assemble.WallWeldError)):
+                        from floor_projected_closure import build_floor_projected_shell
+                        topology_path = regions_dir / "wall_loop_topology_diagnostic.json"
+                        shell_source = regions_dir / "floor_projected_wall_shell.ply"
+                        result = build_floor_projected_shell(
+                            instances_dir, shell_source, scene_size_file,
+                            fitted_diagnostic=json.loads(topology_path.read_text()) if topology_path.is_file() else None,
+                            fit_result=fit_result,
+                        )
+                        result["floor_projected_closure"]["reason"] = str(error)
+                    elif "Plane manifest contains no supported wall planes" not in str(error):
                         raise
-                    result = _empty_manifest(output_path, wall_paths)
+                    else:
+                        result = _empty_manifest(output_path, wall_paths)
                 except Exception as error:
                     checkpoint(f"{failure_stage.replace('_', ' ')} failed: {error}")
                     saved = _save_failure_diagnostics(
@@ -327,6 +344,16 @@ def build_wall_shell(instances_dir: Path, output_path: Path,
             if shell_source is not None:
                 staged_shell = _atomic_copy(shell_source, output_path)
 
+    if shell_source is None and allow_floor_closure:
+        from floor_projected_closure import build_floor_projected_shell
+        with tempfile.TemporaryDirectory(prefix=".floor_projected_walls_", dir=instances_dir) as temp:
+            shell_source = Path(temp) / "floor_projected_wall_shell.ply"
+            result = build_floor_projected_shell(instances_dir, shell_source, scene_size_file)
+            result["floor_projected_closure"]["reason"] = "No supported wall planes"
+            staged_shell = _atomic_copy(shell_source, output_path)
+    if "floor_projected_closure" in result:
+        result["artifacts"]["enclosing_shell"] = str(output_path)
+        print(f"[wall enclosure] floor projection supplies {result['floor_projected_closure']['inferred_panel_count']} inferred panels")
     result["shell_written"] = shell_source is not None
     staged_manifest: Path | None = None
     try:
@@ -357,11 +384,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="Optional wall-plane metadata for the later floor/ceiling footprint steps")
     parser.add_argument("--diagnostics-dir", type=Path,
                         help="Persistent directory for failure logs and intermediate wall artifacts")
+    parser.add_argument("--allow-floor-closure", action="store_true")
+    parser.add_argument("--scene-size-file", type=Path)
     args = parser.parse_args(argv)
     output_path = args.output or args.instances_dir / "wall_enclosing_shell.ply"
     try:
         result = build_wall_shell(args.instances_dir, output_path, args.manifest_out,
-                                  args.diagnostics_dir)
+                                  args.diagnostics_dir, allow_floor_closure=args.allow_floor_closure,
+                                  scene_size_file=args.scene_size_file)
     except (OSError, ValueError, KeyError, IndexError, json.JSONDecodeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

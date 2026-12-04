@@ -97,9 +97,129 @@ def export_ply_with_face_attributes(
 
     with open(file_path, "wb") as f:
         f.write(header.encode("ascii"))
-        f.write(v_data.tobytes())
-        f.write(f_data.tobytes())
+        v_data.tofile(f)
+        f_data.tofile(f)
     return True
+
+
+_PLY_SCALAR_DTYPES = {
+    "char": "i1", "int8": "i1",
+    "uchar": "u1", "uint8": "u1",
+    "short": "<i2", "int16": "<i2",
+    "ushort": "<u2", "uint16": "<u2",
+    "int": "<i4", "int32": "<i4",
+    "uint": "<u4", "uint32": "<u4",
+    "float": "<f4", "float32": "<f4",
+    "double": "<f8", "float64": "<f8",
+}
+
+
+def _parse_binary_le_ply_layout(ply_path: Path) -> dict | None:
+    """Parse binary_little_endian 1.0 PLY header if vertices/faces use fixed scalar strides."""
+    with open(ply_path, "rb") as f:
+        header_bytes = bytearray()
+        while True:
+            line = f.readline()
+            if not line:
+                return None
+            header_bytes.extend(line)
+            if line.strip() == b"end_header":
+                break
+        header_end = f.tell()
+    try:
+        header_lines = header_bytes.decode("ascii").splitlines()
+    except UnicodeDecodeError:
+        return None
+    if not header_lines or header_lines[0].strip() != "ply":
+        return None
+    if not any(line.strip() == "format binary_little_endian 1.0" for line in header_lines):
+        return None
+
+    elements: list[dict] = []
+    cur_elem: dict | None = None
+    for raw in header_lines[1:]:
+        line = raw.strip()
+        if not line or line.startswith("comment") or line.startswith("format") or line == "end_header":
+            continue
+        parts = line.split()
+        if parts[0] == "element" and len(parts) == 3:
+            cur_elem = {"name": parts[1], "count": int(parts[2]), "props": []}
+            elements.append(cur_elem)
+        elif parts[0] == "property" and cur_elem is not None:
+            if parts[1] == "list" and len(parts) == 5:
+                cur_elem["props"].append(("list", parts[2], parts[3], parts[4]))
+            elif len(parts) == 3:
+                cur_elem["props"].append(("scalar", parts[1], parts[2]))
+            else:
+                return None
+        else:
+            return None
+
+    return {"header_bytes": bytes(header_bytes), "header_end": header_end, "elements": elements}
+
+
+def read_ply_face_properties(
+    ply_path: Path | str,
+    property_names: tuple[str, ...] | list[str],
+) -> dict[str, np.ndarray]:
+    """Read multiple scalar face properties from binary or ASCII PLY in a single pass."""
+    ply_path = Path(ply_path)
+    if not ply_path.is_file():
+        return {}
+    wanted = tuple(property_names)
+    layout = _parse_binary_le_ply_layout(ply_path)
+    if layout is not None:
+        offset = layout["header_end"]
+        vertex_done = False
+        face_elem = None
+        for elem in layout["elements"]:
+            if elem["name"] == "vertex":
+                v_fields = []
+                for prop in elem["props"]:
+                    if prop[0] != "scalar" or prop[1] not in _PLY_SCALAR_DTYPES:
+                        v_fields = None
+                        break
+                    v_fields.append((prop[2], _PLY_SCALAR_DTYPES[prop[1]]))
+                if v_fields is None:
+                    face_elem = None
+                    break
+                offset += elem["count"] * np.dtype(v_fields).itemsize
+                vertex_done = True
+            elif elem["name"] == "face" and vertex_done:
+                face_elem = (elem, offset)
+                break
+            else:
+                face_elem = None
+                break
+        if face_elem is not None:
+            elem, face_offset = face_elem
+            f_fields = []
+            list_ok = True
+            for prop in elem["props"]:
+                if prop[0] == "list" and prop[3] == "vertex_indices" and prop[1] in _PLY_SCALAR_DTYPES and prop[2] in _PLY_SCALAR_DTYPES:
+                    f_fields.append(("__n_verts", _PLY_SCALAR_DTYPES[prop[1]]))
+                    idx_dt = _PLY_SCALAR_DTYPES[prop[2]]
+                    f_fields.extend([("__v0", idx_dt), ("__v1", idx_dt), ("__v2", idx_dt)])
+                elif prop[0] == "scalar" and prop[1] in _PLY_SCALAR_DTYPES:
+                    f_fields.append((prop[2], _PLY_SCALAR_DTYPES[prop[1]]))
+                else:
+                    list_ok = False
+                    break
+            if list_ok and "__n_verts" in {name for name, _ in f_fields}:
+                face_dtype = np.dtype(f_fields)
+                if not any(name in face_dtype.names for name in wanted):
+                    return {}
+                with open(ply_path, "rb") as f:
+                    f.seek(face_offset)
+                    f_arr = np.fromfile(f, dtype=face_dtype, count=elem["count"])
+                if len(f_arr) == elem["count"] and (f_arr["__n_verts"] == 3).all():
+                    return {name: f_arr[name].copy() for name in wanted if name in face_dtype.names}
+
+    ply = PlyData.read(str(ply_path), known_list_len={"face": {"vertex_indices": 3}})
+    if "face" not in ply:
+        return {}
+    names = set(ply["face"].data.dtype.names or ())
+    return {name: ply["face"][name].copy() for name in wanted if name in names}
 
 
 def read_ply_face_flags(ply_path: Path | str, property_name: str = "is_hole_fill") -> np.ndarray | None:
@@ -107,10 +227,8 @@ def read_ply_face_flags(ply_path: Path | str, property_name: str = "is_hole_fill
     ply_path = Path(ply_path)
     if not ply_path.is_file():
         return None
-    ply = PlyData.read(str(ply_path), known_list_len={"face": {"vertex_indices": 3}})
-    if "face" not in ply or property_name not in ply["face"].data.dtype.names:
-        return None
-    return ply["face"][property_name].copy()
+    props = read_ply_face_properties(ply_path, (property_name,))
+    return props.get(property_name)
 
 
 read_ply_face_property = read_ply_face_flags
@@ -267,6 +385,7 @@ class CoplanarTextureSampler:
         positions: np.ndarray,
         normals: np.ndarray,
         k: int = 50,
+        chunk_size: int = 50_000,
     ) -> np.ndarray | None:
         """Query coplanar-derived colors for an array of positions (M, 3) and unit normals (M, 3)."""
         if not self.has_colors:
@@ -287,54 +406,47 @@ class CoplanarTextureSampler:
 
         M = len(positions)
         K = min(k, len(self.src_centroids))
-        dists, cand_idx = self.tree.query(positions, k=K)
-        if K == 1:
-            cand_idx = cand_idx[:, None]
-            dists = dists[:, None]
-
-        cand_c = self.src_centroids[cand_idx]      # (M, K, 3)
-        cand_n = self.src_normals[cand_idx]        # (M, K, 3)
-        cand_col = self.src_colors[cand_idx]      # (M, K, 3)
-
-        diff = cand_c - positions[:, None, :]      # (M, K, 3)
-        euc_d = np.linalg.norm(diff, axis=-1)      # (M, K)
-        alphas = np.sum(cand_n * normals[:, None, :], axis=-1)  # (M, K)
-        r_plane = np.abs(np.sum(diff * normals[:, None, :], axis=-1))  # (M, K)
-
-        mask_strict = (alphas >= self.normal_threshold) & (r_plane <= self.plane_tolerance)
-        mask_relaxed = (alphas >= 0.866) & (r_plane <= max(0.15, self.plane_tolerance * 3))
-        mask_normal = (alphas >= 0.866)
-        mask_positive = (alphas > 0.0)
-
-        inv_d = 1.0 / np.maximum(euc_d, 1e-4)
-
+        step = max(1, int(chunk_size))
+        relaxed_tol = max(0.15, self.plane_tolerance * 3)
         result_colors = np.zeros((M, 3), dtype=np.float64)
-        for i in range(M):
-            m_s = mask_strict[i]
-            if np.any(m_s):
-                w = inv_d[i, m_s]
-                result_colors[i] = np.sum(w[:, None] * cand_col[i, m_s], axis=0) / np.sum(w)
-                continue
 
-            m_r = mask_relaxed[i]
-            if np.any(m_r):
-                w = inv_d[i, m_r]
-                result_colors[i] = np.sum(w[:, None] * cand_col[i, m_r], axis=0) / np.sum(w)
-                continue
+        for start in range(0, M, step):
+            end = min(start + step, M)
+            pos_chunk = positions[start:end]
+            norm_chunk = normals[start:end]
+            _, cand_idx = self.tree.query(pos_chunk, k=K, workers=-1)
+            if K == 1:
+                cand_idx = cand_idx[:, None]
 
-            m_n = mask_normal[i]
-            if np.any(m_n):
-                w = inv_d[i, m_n]
-                result_colors[i] = np.sum(w[:, None] * cand_col[i, m_n], axis=0) / np.sum(w)
-                continue
+            cand_c = self.src_centroids[cand_idx]      # (C, K, 3)
+            cand_n = self.src_normals[cand_idx]        # (C, K, 3)
+            cand_col = self.src_colors[cand_idx]       # (C, K, 3)
 
-            m_p = mask_positive[i]
-            if np.any(m_p):
-                w = (alphas[i, m_p] ** 2) * inv_d[i, m_p]
-                result_colors[i] = np.sum(w[:, None] * cand_col[i, m_p], axis=0) / np.sum(w)
-                continue
+            diff = cand_c - pos_chunk[:, None, :]      # (C, K, 3)
+            euc_d = np.linalg.norm(diff, axis=-1)      # (C, K)
+            alphas = np.sum(cand_n * norm_chunk[:, None, :], axis=-1)  # (C, K)
+            r_plane = np.abs(np.sum(diff * norm_chunk[:, None, :], axis=-1))  # (C, K)
 
-            result_colors[i] = cand_col[i, 0]
+            inv_d = 1.0 / np.maximum(euc_d, 1e-4)
+            tiers = (
+                ((alphas >= self.normal_threshold) & (r_plane <= self.plane_tolerance), inv_d),
+                ((alphas >= 0.866) & (r_plane <= relaxed_tol), inv_d),
+                (alphas >= 0.866, inv_d),
+                (alphas > 0.0, (alphas ** 2) * inv_d),
+            )
+            chunk_out = cand_col[:, 0, :].copy()
+            remaining = np.ones(end - start, dtype=bool)
+            for mask, w_all in tiers:
+                if not remaining.any():
+                    break
+                row_has = mask.any(axis=1) & remaining
+                if not row_has.any():
+                    continue
+                w = np.where(mask[row_has], w_all[row_has], 0.0)
+                w_sum = np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
+                chunk_out[row_has] = np.sum(w[:, :, None] * cand_col[row_has], axis=1) / w_sum
+                remaining[row_has] = False
+            result_colors[start:end] = chunk_out
 
         return result_colors[0] if single else result_colors
 
@@ -372,7 +484,8 @@ def derive_infilled_face_textures(
     return sampler.query(centroids, normals)
 
 
-def fill_mesh(mesh, regions, auto=False, seal_all=False, normal_threshold=0.9063, plane_tolerance=0.05):
+def fill_mesh(mesh, regions, auto=False, seal_all=False, normal_threshold=0.9063, plane_tolerance=0.05,
+              return_infill_colors: bool = False):
     vertices = np.asarray(mesh.vertices).copy() if seal_all else np.asarray(mesh.vertices)
     triangles = np.asarray(mesh.triangles)
     if not len(triangles):
@@ -525,6 +638,7 @@ def fill_mesh(mesh, regions, auto=False, seal_all=False, normal_threshold=0.9063
                 record["patch_method"] = method
             break
         records.append(record)
+    infill_face_colors = None
     if patches:
         result = o3d.geometry.TriangleMesh(mesh)
         working_vertices = np.vstack((vertices, extra_vertices)) if extra_vertices else vertices
@@ -576,9 +690,15 @@ def fill_mesh(mesh, regions, auto=False, seal_all=False, normal_threshold=0.9063
                 irr_centers = (p0_irr + p1_irr + p2_irr) / 3.0
                 irreg_colors = sampler.query(irr_centers, irr_normals)
                 infill_face_colors = np.vstack((irreg_colors, recess_face_colors))
+            else:
+                infill_face_colors = recess_face_colors
         result.compute_vertex_normals()
     else:
         result = mesh
+        if source_colors is not None:
+            infill_face_colors = np.empty((0, 3), dtype=np.float64)
+    if return_infill_colors:
+        return result, records, infill_face_colors
     return result, records
 
 

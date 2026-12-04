@@ -265,3 +265,66 @@ def test_anchor_subsampling_candidate_reduction(tmp_path):
     assert 1 in anchor_frames
 
 
+def test_multiregion_similarity_surfaces_partial_overlap():
+    from dinov2_retrieval import compute_multiregion_similarity
+
+    rng = np.random.default_rng(11)
+    emb = rng.standard_normal((4, 7, 384)).astype(np.float32)
+    emb /= np.clip(np.linalg.norm(emb, axis=2, keepdims=True), 1e-12, None)
+    # Give frames 0 and 2 weak global CLS (~0.25) but identical top-half region (slice 1)
+    shared_part = rng.standard_normal(384).astype(np.float32)
+    shared_part /= np.linalg.norm(shared_part)
+    emb[0, 1] = shared_part
+    emb[2, 2] = shared_part
+    S = compute_multiregion_similarity(emb)
+    assert S.shape == (4, 4)
+    assert S[0, 2] > 0.80
+
+
+def test_2d_stratified_distance_and_temporal_nms(tmp_path):
+    """10 clustered near-identical frames must not starve mid/far distance bands or lower sim tiers."""
+    db_path = tmp_path / "test_2d_strat.db"
+    N = 100
+    stems = _create_mock_colmap_db(db_path, N)
+
+    rng = np.random.default_rng(2026)
+    # Use a fixed orthogonal basis so pairwise random interference stays near zero
+    basis, _ = np.linalg.qr(rng.standard_normal((384, 150)))
+    embeddings = basis[:, :N].T.astype(np.float32)
+
+    v0 = basis[:, 120].astype(np.float32)
+    embeddings[0] = v0
+
+    def _mix(base, orth, target_sim):
+        v = target_sim * base + np.sqrt(max(0.0, 1.0 - target_sim ** 2)) * orth
+        return (v / np.linalg.norm(v)).astype(np.float32)
+
+    # Near cluster: 10 adjacent frames (20..29) all with sim=0.95 to frame 0
+    for j in range(20, 30):
+        embeddings[j] = _mix(v0, basis[:, j], 0.95)
+    # Mid band candidates (dt ~ 45..60) with sim ~ 0.72 (Tier S2)
+    for idx, j in enumerate([45, 52, 58]):
+        embeddings[j] = _mix(v0, basis[:, 100 + idx], 0.72)
+    # Far band candidates (dt ~ 75..92) with sim ~ 0.56 (Tier S3)
+    for idx, j in enumerate([76, 84, 92]):
+        embeddings[j] = _mix(v0, basis[:, 110 + idx], 0.56)
+
+    pairs = generate_dinov2_candidate_pairs(
+        database_path=db_path,
+        stems=stems,
+        embeddings=embeddings,
+        sequential_overlap=10,
+        target_max_images=12,
+        min_threshold=0.38,
+        include_sequential=False,
+        stratified=True,
+        anchor_stride=100,  # Only query frame 0 (id 1) directly
+        min_temporal_sep=2,
+    )
+    nbrs_of_0 = sorted([id2 - 1 for id1, id2 in pairs if id1 == 1])
+    assert any(45 <= j <= 58 for j in nbrs_of_0), f"Mid band starved: {nbrs_of_0}"
+    assert any(76 <= j <= 92 for j in nbrs_of_0), f"Far band starved: {nbrs_of_0}"
+    near_picks = [j for j in nbrs_of_0 if 20 <= j <= 29]
+    assert len(near_picks) < 8, f"Adjacent clutter consumed too many slots: {near_picks}"
+
+

@@ -389,9 +389,17 @@ def _regularize_level(level_dir: Path, level: dict, texture_contexts: dict,
 def regularize_floor_level_patterns(instances_dir: Path) -> Iterator[dict]:
     level_dir = instances_dir / "intermediate_floor_levels"
     manifest_path = level_dir / "floor_level_intermediate_manifest.json"
-    candidates, duplicates = prepare_floor_texture_tiles(instances_dir)
-    texture_contexts = _texture_context(candidates, duplicates)
-    texture_tiles = regularize_texture_tiles(candidates)
+    try:
+        candidates, duplicates = prepare_floor_texture_tiles(instances_dir)
+        texture_contexts = _texture_context(candidates, duplicates)
+        texture_tiles = regularize_texture_tiles(candidates)
+    except ValueError as exc:
+        print(
+            f"Warning: skipping floor texture tile synthesis ({exc}); falling back to plain planar regularization.",
+            file=sys.stderr,
+        )
+        texture_contexts = {}
+        texture_tiles = {}
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     levels = manifest.get("levels") if isinstance(manifest, dict) else None
     if not isinstance(levels, list) or not levels:

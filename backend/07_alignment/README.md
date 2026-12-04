@@ -2,6 +2,10 @@
 
 Phase 07 registers the scans, applies those transforms to each scan's objects and assets, then fits object contact contours against the aligned regularized shells.
 
+Door matching checks for an opening within 85 cm of the tracked passage. A passage without a nearby pair still connects the scans in the registration graph. The solver searches plausible positions at nearby floor boundary segments and checks each placement against all already placed scans. It can revisit earlier placements when a later room conflicts. Door-connected groups move together, and coplanar refinement checks that it preserves the inferred passage clearance. Consistent capture sessions provide a relative pose when available. With no shared tracking frame, the layout is approximate and can use the order of captures or explicit `scan_topology.json` edges. If the search cannot find a valid layout, it reports the unresolved passage and does not export overlapping geometry. The alignment report lists the inferred passages and their wall gaps separately from measured door pairs.
+
+For scans marked with Phase 06 floor-projected closure, inferred walls do not drive coplanar alignment. The final overlap check can retain a registered pair involving such a scan if the overlap is at most 0.20 m² and 2% of the smaller regularized floor footprint. The alignment report includes the measured overlap and tolerance. The existing limit applies to pairs of scans with measured wall shells.
+
 The pipeline runs in one command:
 1. **Scan alignment**: Uses ARCore tracked paths, trajectory-guided door matching, portal clearance, and coplanar regularized planes to align scans.
 2. **Asset synchronization**: Applies each scan's final rigid transform to its source object instances, sealed and regularized meshes, Gaussian splats, and scan assets.
@@ -68,6 +72,35 @@ backend/.venv/bin/python backend/07_alignment/step_alignment.py --workspace back
 | `--workspace` | `backend/current_scene` | Path to workspace containing `scan_*` directories (or single scan). |
 | `--output-dir` | `<workspace>/multi_room_alignment` | Output directory for synchronized property models and deliverables. |
 | `--skip-scans` | `False` | Skip multi-room scan alignment and reuse existing transforms. |
+| `--coplanar-threshold` | `0.35` | Maximum distance in meters to discover candidate coplanar walls/floors. |
+| `--topology-file` | `<workspace>/scan_topology.json` (if present) | Optional JSON defining explicit doorway graph `{"root_scan": ..., "edges": [["scan_a", "scan_b"], ...]}`. |
+
+### Branching & Multi-Story Registration (`door_alignment_engine.py`, `coplanar_planes_engine.py`)
+
+- **Rooted spanning-tree & explicit topology pairing:** Doorway pairing supports multi-door hub scans (e.g., hallways connecting multiple rooms) via rooted spanning-tree selection (or explicit `--topology-file` / auto-discovered `scan_topology.json`), never reusing an exhausted door on a dead-end leaf scan, and solves coaxial alignment along the spanning tree with vertical door `y_shift`.
+- **Story-aware floor & overlap handling:** Floor elevation snapping clusters floors per story, and both overlap checks and coplanar plane optimization guard with vertical `y_overlap > 0.5 m` so upper stories (`+1`, etc.) remain cleanly separated above the base floor instead of colliding with or snapping onto `Y=0`.
+- **Robustness & scene-agnostic updates:**
+  - `scan_loader.py` discovers both multi-scan (`scan_*`) and direct single-scan workspaces, orders `scan_N` numerically (`natural_scan_key`), and relies on `valid_class_associations.json` without a legacy hardcoded class-ID fallback so door-free or custom-labeled scenes are handled safely.
+  - `door_alignment_engine.py` evaluates a 180° yaw flip fallback when aligning doors and falls back to `MultiPoint(points).convex_hull` on `QhullError`.
+  - `coplanar_planes_engine.py` classifies floors vs. ceilings by world `+Y` normal sign (`n_dir[1] >= 0.0`) rather than raw file-name substrings and accepts an explicit `anchor_scan`.
+  - `multi_asset_synchronizer.py` skips cross-scan occupancy checks for single-scan scenes; `single_scan_synchronizer.py` skips non-watertight meshes safely, uses atomic `.raw_unaligned.tmp` backups, handles empty `trajectory.csv` / zero-norm quaternions, and surfaces `pycolmap` errors loudly.
+  - `step_alignment.py` short-circuits cleanly on 0-object scenes, handles `--skip-scans` cleanly, validates explicit `--topology-file` paths, and avoids overwriting non-scan files; `door_plane_regularization.py`, `window_panel_regularization.py`, `step_classify_red_regions.py`, `step_red_region_contours.py`, and `step_replace_red_regions_with_panels.py` handle empty/missing door/window/outlier cases, 100%-replaced object removals, oversized panel clamping, and numeric scan order across arbitrary scene sizes.
+
+Example `scan_topology.json` for a two-story double-hub scene:
+
+```json
+{
+  "root_scan": "scan_4",
+  "edges": [
+    ["scan_4", "scan_5"],
+    ["scan_4", "scan_6"],
+    ["scan_4", "scan_1"],
+    ["scan_1", "scan_0"],
+    ["scan_1", "scan_2"],
+    ["scan_1", "scan_3"]
+  ]
+}
+```
 
 ---
 
@@ -104,3 +137,11 @@ All 3D assets, scan models, and statistical manifests are exported inside `<work
 Multi-scan registration uses the exact union of Phase 06 floor triangles to reject any positive-area overlap between room footprints. Candidate wall planes are snapped even along doorway tangent axes when their aligned surface spans remain disjoint and the paired door openings still overlap. The alignment report is retained; temporary plane-snap reports and visual diagnostics are removed after successful publication.
 
 The merged and per-scan Gaussian clouds omit centers enclosed by another scan's aligned Phase 04 sealed mesh. Source scan assets are backed up in each scan's `.raw_unaligned/` before in-place alignment. The runner does not produce `aligned_scene_with_objects.ply`; the sealed meshes and objects remain available as separate outputs.
+
+### Object fitting recovery
+
+The nearest-plane fit uses the same contour and floor checks for candidate scoring and final validation. If validation rejects a placement, the fitter tries smaller moves and earlier poses for the entire contact group. When no pose passes the contour guard, the group retains the floor-corrected inside fit and is identified as unresolved in `stats/phase07_object_fit_validation.json`.
+
+Phase 07 saves a checkpoint after the inside-shell fit. Rerunning the same alignment command resumes at nearest-plane fitting when the saved preparation options, source files, and outputs still match. Large meshes are checked by file identity, size, and timestamps. Metadata and preparation code are also hashed. The checkpoint is invalidated before fitted translations modify the aligned meshes. Runs that failed before checkpoint support must prepare once, and `--force` always starts preparation again.
+
+Nearest-plane meshes and their report are built in a temporary directory and published together after validation. A failed fit keeps the checkpoint and any previously published nearest-plane output.

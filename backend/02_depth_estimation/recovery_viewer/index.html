@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Phase 2 recovery inspector</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">{"imports":{"three":"../../../web_app/node_modules/three/build/three.module.js","three/addons/":"../../../web_app/node_modules/three/examples/jsm/"}}</script>
+</head>
+<body>
+  <aside><h1>Phase 2 recovery inspector</h1><p id="status">Loading scan outputs…</p><div id="frames"></div><p class="hint">Yellow: selected camera · green: six nearest accepted COLMAP neighbors · red: excluded cameras between them.<br><br>Registered depth-rejected frames use COLMAP poses. Unregistered frames use a local ARCore-to-COLMAP fit. Depth overlays are diagnostic raw DA3 previews.<br><br>Drag to orbit · scroll to zoom · right drag to pan</p></aside>
+  <main id="scene"></main>
+  <script type="module" src="viewer.js"></script>
+</body>
+</html>

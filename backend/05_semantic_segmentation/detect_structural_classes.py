@@ -486,8 +486,14 @@ def build_mesh_dual_graph(
     t1 = tri_sorted[:-1][same_edge]
     t2 = tri_sorted[1:][same_edge]
 
-    adj_u = np.concatenate([t1, t2])
-    adj_v = np.concatenate([t2, t1])
+    lo = np.minimum(t1, t2).astype(np.int64)
+    hi = np.maximum(t1, t2).astype(np.int64)
+    unique_pairs = np.unique((lo << 32) | hi)
+    u_tri = (unique_pairs >> 32).astype(np.int32)
+    v_tri = (unique_pairs & 0xFFFFFFFF).astype(np.int32)
+
+    adj_u = np.concatenate([u_tri, v_tri])
+    adj_v = np.concatenate([v_tri, u_tri])
     return adj_u, adj_v
 
 

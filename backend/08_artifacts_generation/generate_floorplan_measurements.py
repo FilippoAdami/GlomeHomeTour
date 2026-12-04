@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import shutil
 import subprocess
 import tempfile
@@ -451,7 +452,16 @@ def generate_floorplan_measurements(
         resolution = int(floor["projection_resolution_px"][0])
         if floor["projection_resolution_px"] != [resolution, resolution]:
             raise ValueError("Floorplan measurement projection must be square")
-        furnished_projection = _render_svg_png(source_svg, resolution)
+        source_projection = Path(floor["source_projection"])
+        label_placement_source = "furnished_plan"
+        try:
+            label_background = _render_svg_png(source_svg, resolution)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            logging.getLogger(__name__).warning("Using regularized plan for measuring %s: %s", source_svg, error)
+            label_background = cv2.imread(str(source_projection), cv2.IMREAD_COLOR)
+            if label_background is None or label_background.shape[:2] != (resolution, resolution):
+                raise ValueError(f"No usable plan for measurement placement: {source_projection}") from error
+            label_placement_source = "regularized_projection"
         vertices, faces, _ = _read_mesh(Path(level["regularized_mesh"]))
         grid = _projection_grid(vertices, resolution)
         occupied, contours, scan_masks = _wall_contours(
@@ -459,9 +469,8 @@ def generate_floorplan_measurements(
         )
         measurements = _wall_segment_measurements(
             occupied, contours, resolution, float(grid["pixel_size"]),
-            _measurement_clutter_mask(furnished_projection), scan_masks,
+            _measurement_clutter_mask(label_background), scan_masks,
         )
-        source_projection = Path(floor["source_projection"])
         overlay_png = output_dir / f"floor_{floor['floor_level_name']}_measurements.png"
         _write_measurement_overlay_png(overlay_png, measurements, resolution)
         side_counts = {
@@ -472,6 +481,7 @@ def generate_floorplan_measurements(
             "floor_level_name": floor["floor_level_name"],
             "source_regularized_projection_png": str(source_projection),
             "source_furnished_floorplan_svg": str(source_svg),
+            "label_placement_source": label_placement_source,
             "overlay_png": str(overlay_png),
             "projection_grid": {
                 "x_min": float(grid["x_min"]), "z_max": float(grid["z_max"]),

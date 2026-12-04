@@ -105,7 +105,7 @@ class SurfelCloud:
     def normal_tube_collapse(
         self,
         voxel_size_m: float = 0.015,
-        tube_radius_m: float = 0.02,
+        tube_radius_m: float = 0.01,
         tube_length_m: float = 0.15,
         min_normal_cos: float = 0.80,
     ) -> "SurfelCloud":
@@ -114,9 +114,9 @@ class SurfelCloud:
         Vectorized spatial voxel grouping + normal-aligned median projection:
         1. Groups points into spatial voxels of grid size voxel_size_m.
         2. Computes the consensus unit normal and centroid per voxel.
-        3. Computes the 1D projection offset along the normal for every point.
-        4. Shifts each voxel to its robust median depth along the surface normal.
-        Guarantees 100% surface preservation with zero Swiss-cheese holes.
+        3. Keeps points within tube_radius_m in the voxel's tangent plane, falling
+           back to the nearest point when a voxel has no point inside the radius.
+        4. Shifts each voxel to the median normal offset, clamped by tube_length_m.
         """
         n_pts = len(self.positions)
         if n_pts == 0:
@@ -160,14 +160,26 @@ class SurfelCloud:
 
                 deltas_t = pos_t - v_pos_t[inverse_idx_t]
                 offsets_n_t = torch.sum(deltas_t * v_norm_t[inverse_idx_t], dim=-1)
+                tangent_deltas_t = deltas_t - offsets_n_t.unsqueeze(1) * v_norm_t[inverse_idx_t]
+                radial_dist_t = torch.linalg.vector_norm(tangent_deltas_t, dim=-1)
+                in_tube_t = radial_dist_t <= tube_radius_m
+                in_tube_counts_t = torch.zeros(num_voxels, device=device, dtype=torch.int64)
+                in_tube_counts_t.scatter_add_(0, inverse_idx_t, in_tube_t.to(torch.int64))
+                nearest_radial_t = torch.full((num_voxels,), float("inf"), device=device)
+                nearest_radial_t.scatter_reduce_(0, inverse_idx_t, radial_dist_t, reduce="amin")
+                in_tube_t |= ((in_tube_counts_t[inverse_idx_t] == 0)
+                              & (radial_dist_t == nearest_radial_t[inverse_idx_t]))
 
-                offset_scaled = (torch.clamp(offsets_n_t, -10.0, 10.0) + 10.0) * 1e6
-                sort_key = inverse_idx_t.to(torch.int64) * 100_000_000 + offset_scaled.to(torch.int64)
+                selected_groups_t = inverse_idx_t[in_tube_t]
+                selected_offsets_t = offsets_n_t[in_tube_t]
+                offset_scaled = (torch.clamp(selected_offsets_t, -10.0, 10.0) + 10.0) * 1e6
+                sort_key = selected_groups_t.to(torch.int64) * 100_000_000 + offset_scaled.to(torch.int64)
                 sort_order_t = torch.argsort(sort_key)
 
-                offsets_sorted_t = offsets_n_t[sort_order_t]
-                counts_cumsum_t = torch.cumsum(counts_t, dim=0)
-                median_indices_t = counts_cumsum_t - counts_t + (counts_t // 2)
+                offsets_sorted_t = selected_offsets_t[sort_order_t]
+                selected_counts_t = torch.bincount(selected_groups_t, minlength=num_voxels)
+                counts_cumsum_t = torch.cumsum(selected_counts_t, dim=0)
+                median_indices_t = counts_cumsum_t - selected_counts_t + (selected_counts_t // 2)
                 max_offset = float(tube_length_m / 2.0)
                 med_offsets_t = torch.clamp(offsets_sorted_t[median_indices_t], -max_offset, max_offset)
 
@@ -223,12 +235,23 @@ class SurfelCloud:
         # 3. 1D offset along the consensus normal for each point
         deltas = self.positions - v_pos[inverse_idx]
         offsets_n = np.sum(deltas * v_norm[inverse_idx], axis=-1)
+        tangent_deltas = deltas - offsets_n[:, None] * v_norm[inverse_idx]
+        radial_dist = np.linalg.norm(tangent_deltas, axis=-1)
+        in_tube = radial_dist <= tube_radius_m
+        in_tube_counts = np.bincount(inverse_idx, weights=in_tube.astype(np.int64), minlength=num_voxels)
+        nearest_radial = np.full(num_voxels, np.inf, dtype=np.float64)
+        np.minimum.at(nearest_radial, inverse_idx, radial_dist)
+        in_tube |= ((in_tube_counts[inverse_idx] == 0)
+                    & (radial_dist == nearest_radial[inverse_idx]))
 
         # 4. Extract median offset per voxel using group sort
-        sort_order = np.lexsort((offsets_n, inverse_idx))
-        offsets_sorted = offsets_n[sort_order]
-        counts_cumsum = np.cumsum(counts)
-        median_indices = counts_cumsum - counts + (counts // 2)
+        selected_groups = inverse_idx[in_tube]
+        selected_offsets = offsets_n[in_tube]
+        sort_order = np.lexsort((selected_offsets, selected_groups))
+        offsets_sorted = selected_offsets[sort_order]
+        selected_counts = np.bincount(selected_groups, minlength=num_voxels)
+        counts_cumsum = np.cumsum(selected_counts)
+        median_indices = counts_cumsum - selected_counts + (selected_counts // 2)
         med_offsets = offsets_sorted[median_indices]
 
         # Clamp offsets to max half-length of the tube to eliminate extreme outliers
@@ -677,12 +700,10 @@ def compute_hybrid_sampling_coords(
     if len(y_f_sel) == 0:
         return y_c_flat, x_c_flat, np.full(len(y_c_flat), float(c_stride), dtype=np.float32)
 
-    # Combine coordinates without duplicates
-    idx_coarse = y_c_flat * w + x_c_flat
-    idx_fine = y_f_sel * w + x_f_sel
-
-    fine_set = set(idx_fine)
-    coarse_keep_mask = np.array([idx not in fine_set for idx in idx_coarse], dtype=bool)
+    # Combine coordinates without duplicates via O(1) boolean mask lookup
+    fine_mask = np.zeros((h, w), dtype=bool)
+    fine_mask[y_f_sel, x_f_sel] = True
+    coarse_keep_mask = ~fine_mask[y_c_flat, x_c_flat]
 
     y_final = np.concatenate([y_f_sel, y_c_flat[coarse_keep_mask]]).astype(np.int32)
     x_final = np.concatenate([x_f_sel, x_c_flat[coarse_keep_mask]]).astype(np.int32)
@@ -800,8 +821,9 @@ def filter_multiview_consistency(
 
         # Discard invalid normal regions (failed plane fit / shadow holes) from carving free space
         valid_carving_obs = valid_obs
-        if normal_maps is not None and j < len(normal_maps) and normal_maps[j] is not None:
-            n_map_j = normal_maps[j]
+        n_map_j = normal_maps[j] if (normal_maps is not None and j < len(normal_maps)) else None
+        if n_map_j is not None:
+            n_map_j = np.asarray(n_map_j, dtype=np.float32)
             if n_map_j.shape[:2] != (dh, dw):
                 n_map_j = cv2.resize(n_map_j, (dw, dh), interpolation=cv2.INTER_NEAREST)
             norm_lengths = np.zeros(n_pts, dtype=np.float32)
@@ -849,8 +871,10 @@ def filter_multiview_consistency(
     # A valid surface point must belong to a small coherent regional patch (at least 4 neighbors within 6cm).
     if n_pts >= 10:
         tree = KDTree(pts_world)
-        # query_ball_point with count
-        neighbor_counts = np.array([len(tree.query_ball_point(p, r=0.06)) for p in pts_world], dtype=np.int32)
+        neighbor_counts = np.asarray(
+            tree.query_ball_point(pts_world, r=0.06, return_length=True, workers=1),
+            dtype=np.int32,
+        )
         coherent_region_mask = neighbor_counts >= 4
     else:
         coherent_region_mask = np.ones(n_pts, dtype=bool)
@@ -1014,6 +1038,10 @@ def regularize_surface_normals_multiview(
         other_kf = keyframes[j]
         d_map = depth_maps[j]
         dh, dw = d_map.shape[:2]
+        sx = dw / float(intrinsics.w) if intrinsics.w > 0 else 1.0
+        sy = dh / float(intrinsics.h) if intrinsics.h > 0 else 1.0
+        fx_j, fy_j = fx * sx, fy * sy
+        cx_j, cy_j = cx * sx, cy * sy
 
         c2w = other_kf.transform_matrix
         r_cw = c2w[:3, :3]
@@ -1023,8 +1051,8 @@ def regularize_surface_normals_multiview(
         proj_z = -pts_cam[:, 2]
         in_front = proj_z > 0.2
 
-        u = (fx * (pts_cam[:, 0] / np.maximum(proj_z, 1e-4)) + cx).astype(np.int32)
-        v = (-fy * (pts_cam[:, 1] / np.maximum(proj_z, 1e-4)) + cy).astype(np.int32)
+        u = (fx_j * (pts_cam[:, 0] / np.maximum(proj_z, 1e-4)) + cx_j).astype(np.int32)
+        v = (-fy_j * (pts_cam[:, 1] / np.maximum(proj_z, 1e-4)) + cy_j).astype(np.int32)
 
         valid_uv = in_front & (u >= 2) & (u < dw - 2) & (v >= 2) & (v < dh - 2)
         if not np.any(valid_uv):
@@ -1043,11 +1071,15 @@ def regularize_surface_normals_multiview(
             if n_raw.shape[:2] != (dh, dw):
                 n_raw = cv2.resize(n_raw, (dw, dh), interpolation=cv2.INTER_NEAREST)
             n_cam_j = n_raw[v[match], u[match]]
-        elif normals_cam_maps is not None and j < len(normals_cam_maps) and normals_cam_maps[j] is not None:
+        elif normals_cam_maps is not None and j < len(normals_cam_maps):
             n_raw = normals_cam_maps[j]
-            if n_raw.shape[:2] != (dh, dw):
-                n_raw = cv2.resize(n_raw, (dw, dh), interpolation=cv2.INTER_NEAREST)
-            n_cam_j = n_raw[v[match], u[match]]
+            if n_raw is None:
+                n_cam_j = compute_surface_normals(d_map, intrinsics)[v[match], u[match]]
+            else:
+                n_raw = np.asarray(n_raw, dtype=np.float32)
+                if n_raw.shape[:2] != (dh, dw):
+                    n_raw = cv2.resize(n_raw, (dw, dh), interpolation=cv2.INTER_NEAREST)
+                n_cam_j = n_raw[v[match], u[match]]
         else:
             n_cam_j = compute_surface_normals(d_map, intrinsics)[v[match], u[match]]
 
@@ -1131,7 +1163,7 @@ class SurfelCloudInitializer:
         global_carving_margin_m: float = 0.04,
         global_carving_subsample_kfs: int = 4,
         enable_tube_collapse: bool = True,
-        tube_radius_m: float = 0.02,
+        tube_radius_m: float = 0.01,
         tube_length_m: float = 0.15,
         tube_min_normal_cos: float = 0.80,
         enable_multiscale_pyramid: bool = False,
@@ -1223,14 +1255,53 @@ class SurfelCloudInitializer:
         cx, cy = intrinsics.cx, intrinsics.cy
         cos_min = math.cos(math.radians(self.max_grazing_angle_deg)) if self.max_grazing_angle_deg > 0 else 0.0
 
-        def get_normals_cam(k_idx: int) -> np.ndarray:
-            target_h, target_w = depth_maps[k_idx].shape[:2]
-            if normal_maps is not None and k_idx < len(normal_maps) and normal_maps[k_idx] is not None:
-                nmap = normal_maps[k_idx]
+        # Precompute missing geometric normals ONCE per frame on GPU/configured device
+        # so multi-view normal consensus reuses cached arrays instead of recomputing 7x per frame.
+        is_lazy_normals = bool(normal_maps is not None and getattr(normal_maps, "is_lazy_cache", False))
+        cached_normals: list[np.ndarray] = []
+        missing_normals: dict[int, np.ndarray] = {}
+        if is_lazy_normals:
+            computed_any = False
+            for k_idx in range(num_frames):
+                if not normal_maps.has_frame(k_idx):
+                    nmap = compute_surface_normals(depth_maps[k_idx], intrinsics, device=self.normal_device)
+                    missing_normals[k_idx] = np.asarray(nmap, dtype=np.float16)
+                    computed_any = True
+            if computed_any:
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+
+            def get_normals_cam(k_idx: int) -> np.ndarray:
+                target_h, target_w = depth_maps[k_idx].shape[:2]
+                if k_idx in missing_normals:
+                    nmap = missing_normals[k_idx].astype(np.float32)
+                else:
+                    nmap = normal_maps[k_idx]
+                    if nmap is None:
+                        nmap = compute_surface_normals(depth_maps[k_idx], intrinsics, device=self.normal_device)
+                    else:
+                        nmap = np.asarray(nmap, dtype=np.float32)
                 if nmap.shape[:2] != (target_h, target_w):
                     nmap = cv2.resize(nmap, (target_w, target_h), interpolation=cv2.INTER_NEAREST)
                 return nmap
-            return compute_surface_normals(depth_maps[k_idx], intrinsics, device=self.normal_device)
+        else:
+            for k_idx in range(num_frames):
+                target_h, target_w = depth_maps[k_idx].shape[:2]
+                if normal_maps is not None and k_idx < len(normal_maps) and normal_maps[k_idx] is not None:
+                    nmap = np.asarray(normal_maps[k_idx], dtype=np.float32)
+                    if nmap.shape[:2] != (target_h, target_w):
+                        nmap = cv2.resize(nmap, (target_w, target_h), interpolation=cv2.INTER_NEAREST)
+                    cached_normals.append(np.asarray(nmap, dtype=np.float16))
+                else:
+                    nmap = compute_surface_normals(depth_maps[k_idx], intrinsics, device=self.normal_device)
+                    cached_normals.append(np.asarray(nmap, dtype=np.float16))
+
+            def get_normals_cam(k_idx: int) -> np.ndarray:
+                return cached_normals[k_idx].astype(np.float32)
 
         def _process_frame(idx: int):
             kf = keyframes[idx]
@@ -1376,7 +1447,7 @@ class SurfelCloudInitializer:
 
             return pts_world, n_world, c_rgb, scales_valid
 
-        max_workers = min(16, max(1, os.cpu_count() or 4))
+        max_workers = min(8, max(1, os.cpu_count() or 4))
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             for idx, res in enumerate(executor.map(_process_frame, range(num_frames))):
                 if res is not None:
@@ -1387,6 +1458,9 @@ class SurfelCloudInitializer:
                     all_rel_scales.append(sc)
                 if (idx + 1) % 50 == 0 or (idx + 1) == num_frames:
                     print(f"[SurfelInit] Processed {idx + 1}/{num_frames} keyframes ({sum(len(p) for p in all_positions):,} raw points)...", flush=True)
+
+        cached_normals.clear()
+        missing_normals.clear()
 
         if not all_positions:
             raise RuntimeError("Failed to unproject any valid surfel points from keyframes")
@@ -1444,11 +1518,17 @@ class SurfelCloudInitializer:
             if len(final_scales) == len(sor_mask):
                 final_scales = final_scales[sor_mask]
 
-        # Compute orthonormal tangent frames (u, v) on refined normals
-        tangent_u, tangent_v = build_orthonormal_tangent_frame(final_norm)
-
-        # Estimate 2D scales (sigma_u, sigma_v) from local point spacing
-        scales_2d = self._estimate_initial_scales(final_pos, relative_scales=final_scales)
+        # Estimate 2D scales (sigma_u, sigma_v) from local point spacing; when
+        # normal_tube_collapse runs right after, skip the pre-collapse KDTree pass
+        # since tube collapse immediately recomputes voxel-uniform scales and frames.
+        if self.enable_tube_collapse:
+            v_init = float((self.voxel_downsample_m or 0.015) * 0.75)
+            tangent_u = np.empty_like(final_norm)
+            tangent_v = np.empty_like(final_norm)
+            scales_2d = np.full((len(final_pos), 2), v_init, dtype=np.float32)
+        else:
+            tangent_u, tangent_v = build_orthonormal_tangent_frame(final_norm)
+            scales_2d = self._estimate_initial_scales(final_pos, relative_scales=final_scales)
 
         # Compute degree-0 SH coefficients (ambient base color)
         sh_deg0 = (final_col * SH_C0).astype(np.float32)

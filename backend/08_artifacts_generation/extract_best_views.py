@@ -6,12 +6,14 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+import gc
 import hashlib
 import json
 import logging
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import time
@@ -305,7 +307,11 @@ def sample_surface(vertices, faces, count=SAMPLE_COUNT) -> dict:
     if not np.isfinite(total) or total <= 0:
         raise ValueError("No nondegenerate acquisition surface")
     rng = np.random.default_rng(0)
-    face_ids = np.searchsorted(np.cumsum(areas), (np.arange(count) + rng.random(count)) * total / count)
+    face_ids = np.clip(
+        np.searchsorted(np.cumsum(areas), (np.arange(count) + rng.random(count)) * total / count),
+        0,
+        len(faces) - 1,
+    )
     triangles = vertices[faces[face_ids]]
     u, v = np.sqrt(rng.random(count)), rng.random(count)
     points = (1 - u[:, None]) * triangles[:, 0] + (u * (1 - v))[:, None] * triangles[:, 1] + (u * v)[:, None] * triangles[:, 2]
@@ -364,16 +370,26 @@ def layout_weights(samples, roles):
 def semantic_targets(scan_dir, alignment_dir, vertices, faces, samples, classes):
     segmentation = scan_dir / "segmentation"
     artifacts_dir = alignment_dir.parent / "artifacts"
-    final_path = artifacts_dir / "Generate Floor Plans" / "room_category_consistency" / "associations_after_room_check.json"
-    if not final_path.is_file():
-        final_path = artifacts_dir / "room_category_consistency" / "associations_after_room_check.json"
+    plans = artifacts_dir / "Generate Floor Plans"
+    plan_manifest = plans / "generate_floor_plans_manifest.json"
+    final_path = None
+    if plan_manifest.is_file():
+        manifest = json.loads(plan_manifest.read_text())
+        if (manifest.get("macro_step_status") in {"complete", "partial"}
+                and manifest.get("final_instance_associations")
+                and Path(manifest.get("alignment_dir", "")).resolve() == alignment_dir.resolve()):
+            final_path = Path(manifest["final_instance_associations"])
+    else:
+        final_path = plans / "room_category_consistency" / "associations_after_room_check.json"
+        if not final_path.is_file():
+            final_path = artifacts_dir / "room_category_consistency" / "associations_after_room_check.json"
     feature_ids = np.full(len(classes), -1, dtype=np.int64)
     targets, warnings = [], []
     unique_faces, inverse = np.unique(samples["face_ids"], return_inverse=True)
     triangles = vertices[faces[unique_faces]]
     tree = cKDTree(triangles.mean(1))
     seen = set()
-    if final_path.exists():
+    if final_path is not None and final_path.is_file():
         for row in json.loads(final_path.read_text()).get("associations", []):
             if row["scan_id"] != scan_dir.name or row.get("category_id") is None:
                 continue
@@ -591,8 +607,6 @@ def object_visible_candidates(cameras, features, targets):
         camera["quality"]["recognized_object_adequacy"] = adequacies[index]
         if shown:
             candidates.append(index)
-    if not candidates:
-        raise ValueError("No acquired photograph adequately shows a recognized categorized object")
     return candidates, sorted(set(categories))
 
 
@@ -794,10 +808,16 @@ def extract_scan(scan_dir, alignment_dir, output_dir, transform, device="cuda", 
         torch.cuda.reset_peak_memory_stats()
     renderer = SurfaceVisibility((vertices - origin).astype(np.float32), faces,
                                  samples["positions"] - origin, samples["normals"], samples["areas"], device)
-    visibility, features, rendering = measure_views(renderer, cameras, samples, origin, feature_ids, targets, roles,
-                                                     batch_size, long_edge)
-    if renderer.device.type == "cuda":
-        torch.cuda.synchronize()
+    try:
+        visibility, features, rendering = measure_views(renderer, cameras, samples, origin, feature_ids, targets, roles,
+                                                         batch_size, long_edge)
+        if renderer.device.type == "cuda":
+            torch.cuda.synchronize()
+    finally:
+        del renderer
+        gc.collect()
+        if device == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
     timings["visibility"] = time.perf_counter() - tick
     framing_excluded = [{"image_id": camera["image_id"], "image_name": camera["image_name"],
                          "status": "excluded", "reason": camera["quality"]["reason"],
@@ -812,6 +832,22 @@ def extract_scan(scan_dir, alignment_dir, output_dir, transform, device="cuda", 
     tick = time.perf_counter()
     matrix, layout, utility = utility_matrix(visibility, features, weights, targets, regions)
     candidate_indices, required_categories = object_visible_candidates(cameras, features, targets)
+    fallback = None
+    object_eligible_count = len(candidate_indices) if required_categories else None
+    if not candidate_indices:
+        candidate_indices = list(range(len(cameras)))
+        fallback = "recognized_object_visibility_unattainable"
+        message = "No quality-qualified photo met the recognized-object visibility threshold. Using the existing view ranking."
+        LOGGER.warning("%s: %s", scan_dir.name, message)
+        warnings.append(message)
+    object_constraint = {
+        "enforced": bool(required_categories) and fallback is None,
+        "minimum_adequacy": MIN_RECOGNIZED_OBJECT_ADEQUACY,
+        "required_categories": required_categories,
+        "object_eligible_candidate_count": object_eligible_count,
+        "eligible_candidate_count": len(candidate_indices),
+        "fallback": fallback,
+    }
     candidate_rows = torch.as_tensor(candidate_indices, device=visibility.device)
     selected_local, selection = select_views(
         matrix[candidate_rows], layout[candidate_rows], [cameras[index]["image_id"] for index in candidate_indices],
@@ -822,6 +858,9 @@ def extract_scan(scan_dir, alignment_dir, output_dir, transform, device="cuda", 
         candidate_indices[index]: value for index, value in selection["unique_contributions"].items()
     }
     selected_cameras = [cameras[j] for j in selected]
+    object_constraint["selected_visible_categories"] = [
+        camera["quality"].get("visible_recognized_categories", []) for camera in selected_cameras
+    ]
     surface_coverage = float((visibility[selected].amax(0) * torch.as_tensor(weights, device=visibility.device)).sum()
                             / (visibility.amax(0) * torch.as_tensor(weights, device=visibility.device)).sum())
     layout_coverage = float(matrix[selected, :int(regions.max()) + 1].amax(0).sum()) / utility["layout_share"]
@@ -849,6 +888,7 @@ def extract_scan(scan_dir, alignment_dir, output_dir, transform, device="cuda", 
             "coordinate_frame": "phase07_aligned_world", "world_units": "phase07_scene_units",
             "camera_axes": "COLMAP: right, down, forward", "quaternion_order": "qw,qx,qy,qz",
             "scan_transform_matrix": transform.tolist(), "pose_lineage": lineage,
+            "object_visibility_constraint": object_constraint,
             "acquisition_mesh": str(mesh_path), "acquisition_mesh_sha256": _hash(mesh_path), "images": records,
         })
         _contact_sheet(selected_cameras, staged / "contact_sheet.jpg")
@@ -860,12 +900,7 @@ def extract_scan(scan_dir, alignment_dir, output_dir, transform, device="cuda", 
             "excluded_images": excluded, "warnings": warnings, "sample_count": sample_count,
             "layout_coverage": layout_coverage, "surface_weighted_coverage": surface_coverage, "utility_mix": utility,
             "selection": {key: value for key, value in selection.items() if key != "unique_contributions"},
-            "object_visibility_constraint": {
-                "enforced": bool(required_categories), "minimum_adequacy": MIN_RECOGNIZED_OBJECT_ADEQUACY,
-                "required_categories": required_categories, "eligible_candidate_count": len(candidate_indices),
-                "selected_visible_categories": [cameras[index]["quality"].get("visible_recognized_categories", [])
-                                                for index in selected],
-            },
+            "object_visibility_constraint": object_constraint,
             "semantic_targets": targets, "lower_priority_categories": sorted(LOW_PRIORITY_CATEGORIES),
             "lower_priority_weight": LOW_PRIORITY_WEIGHT, "rendering": rendering,
             "candidates": [{"image_id": c["image_id"], "image_name": c["image_name"], "quality": c["quality"],
@@ -881,20 +916,29 @@ def extract_scan(scan_dir, alignment_dir, output_dir, transform, device="cuda", 
             shutil.rmtree(staged)
     return {"scan_id": scan_dir.name, "status": "complete", "selected_count": len(selected),
             "candidate_count": len(cameras), "weighted_utility": selection["weighted_utility"],
+            "object_visibility_fallback": fallback,
             "stopping_reason": selection["stopping_reason"], "elapsed_seconds": time.perf_counter() - started,
             "selected_images": str(target / "selected_images.json"), "report": str(target / "selection_report.json")}
 
 
-def extract_best_views(alignment_dir=DEFAULT_ALIGNMENT_DIR, output_dir=None, device="cuda", batch_size=DEFAULT_BATCH_SIZE):
+def _scan_sort_key(scan_id: str) -> tuple[int, int, str]:
+    match = re.fullmatch(r"scan_(\d+)", str(scan_id))
+    return (0, int(match.group(1)), str(scan_id)) if match else (1, 0, str(scan_id))
+
+
+def extract_best_views(alignment_dir=DEFAULT_ALIGNMENT_DIR, output_dir=None, device="auto", batch_size=DEFAULT_BATCH_SIZE):
     alignment_dir = Path(alignment_dir).resolve()
     scene_dir = alignment_dir.parent
     output_dir = Path(output_dir or scene_dir / "artifacts" / "Extract Best Views").resolve()
     if (scene_dir.is_relative_to(output_dir) or output_dir.is_relative_to(alignment_dir)
             or any(output_dir.is_relative_to(p) for p in scene_dir.glob("scan_*"))):
         raise ValueError("Output must be separate from scan inputs and Phase 07 assets")
-    if device not in {"cpu", "cuda"} or batch_size < 1:
-        raise ValueError("Use device cpu/cuda and a positive batch size")
-    if device == "cuda" and not torch.cuda.is_available():
+    if device not in {"auto", "cpu", "cuda"} or batch_size < 1:
+        raise ValueError("Use device auto/cpu/cuda and a positive batch size")
+    allow_cpu_retry = device == "auto"
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    elif device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("GPU unavailable; use --device cpu for the explicit Open3D reference backend")
     path = alignment_dir / "stats" / "aligned_scans_transforms.json"
     transforms = json.loads(path.read_text())["scans"]
@@ -907,11 +951,22 @@ def extract_best_views(alignment_dir=DEFAULT_ALIGNMENT_DIR, output_dir=None, dev
     started = time.perf_counter()
     LOGGER.info("Starting extract_best_views for %d scans on %s", len(transforms), device)
     results = []
-    for scan_id, record in sorted(transforms.items()):
+    for scan_id, record in sorted(transforms.items(), key=lambda item: _scan_sort_key(item[0])):
         LOGGER.info("Starting extract_best_views for %s", scan_id)
         try:
-            result = extract_scan(scene_dir / scan_id, alignment_dir, output_dir,
-                                  record["transform_matrix"], device, batch_size)
+            scan_args = (scene_dir / scan_id, alignment_dir, output_dir, record["transform_matrix"])
+            try:
+                result = extract_scan(*scan_args, device, batch_size)
+            except torch.cuda.OutOfMemoryError:
+                if not allow_cpu_retry or device != "cuda":
+                    raise
+                LOGGER.warning("%s: GPU out of memory; retrying photo selection on CPU", scan_id)
+                result = None
+            if result is None:
+                gc.collect()
+                torch.cuda.empty_cache()
+                result = extract_scan(*scan_args, "cpu", batch_size)
+                result["device_fallback"] = "cpu_after_gpu_out_of_memory"
             LOGGER.info("%s: %d/%d photos; utility %.3f; %.2f s", scan_id, result["selected_count"],
                         result["candidate_count"], result["weighted_utility"], result["elapsed_seconds"])
         except Exception as error:
@@ -920,27 +975,28 @@ def extract_best_views(alignment_dir=DEFAULT_ALIGNMENT_DIR, output_dir=None, dev
                       "previous_output_preserved": (output_dir / scan_id / "selected_images.json").is_file()}
         results.append(result)
     elapsed = time.perf_counter() - started
+    completed_scans = sum(result["status"] == "complete" for result in results)
     manifest = {"schema_version": 1, "macro_step": "extract_best_views", "phase_status": "in_progress",
-                "macro_step_status": "complete" if all(r["status"] == "complete" for r in results) else "failed",
+                "macro_step_status": ("complete" if completed_scans == len(results)
+                                      else "partial" if completed_scans else "failed"),
                 "alignment_dir": str(alignment_dir), "source_transforms_sha256": _hash(path),
                 "device": device, "elapsed_seconds": elapsed, "scans": results}
     temporary = output_dir / ".extract_best_views_manifest.json.tmp"
     _json(temporary, manifest)
     temporary.replace(output_dir / "extract_best_views_manifest.json")
-    completed_scans = sum(result["status"] == "complete" for result in results)
     LOGGER.info("Finished extract_best_views with status %s in %.2f s (%d/%d scans complete)",
                 manifest["macro_step_status"], time.perf_counter() - started,
                 completed_scans, len(results))
     return manifest
 
 
-def main():
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--alignment-dir", type=Path, default=DEFAULT_ALIGNMENT_DIR)
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda", help="cuda also selects the ROCm GPU")
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto", help="auto selects cuda/ROCm GPU if available else cpu")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     result = extract_best_views(args.alignment_dir, args.output_dir, args.device, args.batch_size)
     return 0 if result["macro_step_status"] == "complete" else 1

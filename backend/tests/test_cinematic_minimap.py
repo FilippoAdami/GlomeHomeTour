@@ -36,3 +36,18 @@ def test_floor_state_marker_reveal_and_identical_composition(tmp_path):
     blank = np.zeros((300, 200, 3), dtype=np.uint8)
     assert np.array_equal(compose_minimap(blank, overlay), compose_minimap(blank.copy(), overlay))
     assert minimap.pixel([2, 1, 3], 'BASE') == (16.8, 25.2)
+
+
+def test_cut_is_not_drawn_as_travel_on_the_same_floor(tmp_path):
+    Image.new('RGB', (100, 100), 'white').save(tmp_path / 'plan.png')
+    grid = {'x_min': 0, 'z_max': 10, 'size': .1, 'width': 100, 'height': 100}
+    tour = {'levels': [{'name': 'BASE', 'styles': {'objects': {'grid': grid, 'image': 'plan.png'}}}],
+            'cameras': []}
+    poses = np.tile(np.eye(4), (4, 1, 1))
+    poses[:, :3, 3] = [[1, 1, 5], [2, 1, 5], [8, 1, 5], [9, 1, 5]]
+    minimap = AnimatedMinimap(tmp_path, tour, {'camera_to_world': poses, 'checkpoints': [], 'cut_frames': [2]},
+                              ['BASE'] * 4, 240)
+    minimap.advance(3)
+    x, y = map(round, minimap.pixel([5, 1, 5], 'BASE'))
+    assert np.asarray(minimap.progress['BASE'])[y, x, 3] == 0
+    assert np.asarray(minimap.plans['BASE'])[y, x].tolist() == [255, 255, 255, 255]

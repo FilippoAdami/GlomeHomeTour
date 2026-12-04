@@ -55,7 +55,7 @@ def build_pose_free_windows(
     minimum_anchors: int = 4,
     center_queries: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build 6-frame sliding windows, adding nearby train anchors when needed."""
+    """Build fixed-size sliding windows, adding nearby train anchors when needed."""
     if window_size < 4 or stride < 1 or minimum_anchors < 4:
         raise ValueError("Require window_size >= 4, stride >= 1, and at least 4 anchors")
     if len(ordered_names) != len(set(ordered_names)):
@@ -183,6 +183,7 @@ def run_pose_free_windows(
     source_names: list[str] | None = None,
     center_queries: bool = False,
     inference_lock: Any | None = None,
+    write_depth_files: bool = True,
 ) -> dict[str, Any]:
     """Infer pose-free windows, optionally reusing Phase 02's loaded DA3 model.
 
@@ -296,6 +297,7 @@ def run_pose_free_windows(
     window_results = []
     hypotheses_by_query = {name: [] for name in query_names}
     depth_files = []
+    in_memory_predictions: dict[str, dict[str, Any]] = {}
     inference_elapsed_s = 0.0
     for window in windows:
         paths = [image_dir / name for name in window["image_names"]]
@@ -437,22 +439,31 @@ def run_pose_free_windows(
                     or not np.isfinite(intrinsics).all()):
                 raise ValueError(f"DA3 returned invalid intrinsics for {window['window_id']}")
             relative_depth_path = f"depth/{window['window_id']}_queries.npz"
-            (output_dir / "depth").mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(
-                output_dir / relative_depth_path,
-                names=np.asarray(window["query_names"]),
-                depth_da3=raw_depth.astype(np.float16),
-                depth_reference_units=(raw_depth * depth_scale).astype(np.float16),
-                confidence=saved_confidence,
-                confidence_available=np.asarray(confidence is not None),
-                intrinsics=(intrinsics if intrinsics is not None
-                            else np.empty((0, 3, 3), dtype=np.float32)),
-            )
-            depth_files.append({"path": relative_depth_path, "query_names": window["query_names"], "depth_scale": depth_scale})
-            for name in window["query_names"]:
+            if write_depth_files:
+                (output_dir / "depth").mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(
+                    output_dir / relative_depth_path,
+                    names=np.asarray(window["query_names"]),
+                    depth_da3=raw_depth.astype(np.float16),
+                    depth_reference_units=(raw_depth * depth_scale).astype(np.float16),
+                    confidence=saved_confidence,
+                    confidence_available=np.asarray(confidence is not None),
+                    intrinsics=(intrinsics if intrinsics is not None
+                                else np.empty((0, 3, 3), dtype=np.float32)),
+                )
+                depth_files.append({"path": relative_depth_path, "query_names": window["query_names"], "depth_scale": depth_scale})
+            for q_idx, name in enumerate(window["query_names"]):
                 index = name_to_index[name]
                 pose_in_anchor = fit.transform_c2w(raw_c2w[index])
                 pose_in_reference = apply_similarity_c2w(pose_in_anchor, reference_similarity)
+                if not write_depth_files:
+                    in_memory_predictions[f"{window['window_id']}::{name}"] = {
+                        "depth": (raw_depth[q_idx] * depth_scale).astype(np.float32),
+                        "intrinsics": (np.asarray(intrinsics[q_idx], dtype=np.float64)
+                                       if intrinsics is not None else None),
+                        "confidence": (np.asarray(confidence[q_idx], dtype=np.float32)
+                                       if confidence is not None else None),
+                    }
                 hypotheses_by_query[name].append({
                     "window_id": window["window_id"],
                     "status": "ALIGNED_HYPOTHESIS",
@@ -531,8 +542,117 @@ def run_pose_free_windows(
             "single_window_queries": sum(row["status"] == "SINGLE_HYPOTHESIS" for row in query_results),
         },
     }
-    (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if write_depth_files:
+        (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    else:
+        manifest["_in_memory_predictions"] = in_memory_predictions
     return manifest
+
+
+def run_posed_recovery_window(
+    image_dir: Path,
+    target_name: str,
+    target_c2w_cv: np.ndarray,
+    anchor_names: list[str],
+    anchor_c2w_cv: dict[str, np.ndarray],
+    anchor_depth_maps: dict[str, np.ndarray],
+    source_intrinsics: np.ndarray,
+    model: Any,
+    *,
+    process_res: int = 756,
+    image_sizes: dict[str, tuple[int, int]] | None = None,
+    inference_lock: Any | None = None,
+) -> dict[str, Any]:
+    """Run pose-conditioned 5-view DA3 inference for a target with a known/estimated pose."""
+    ordered_names = [target_name, *anchor_names]
+    paths = [image_dir / name for name in ordered_names]
+    missing = [path.name for path in paths if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Posed recovery images are missing: {missing[:5]}")
+
+    c2w_batch = [np.asarray(target_c2w_cv, dtype=np.float64)] + [
+        np.asarray(anchor_c2w_cv[name], dtype=np.float64) for name in anchor_names
+    ]
+    w2c_batch = np.stack([np.linalg.inv(p) for p in c2w_batch]).astype(np.float32)
+    K_src = np.asarray(source_intrinsics, dtype=np.float32)
+    K_batch = np.repeat(K_src[None], len(ordered_names), axis=0)
+
+    inference_started = time.monotonic()
+    with inference_lock if inference_lock is not None else nullcontext():
+        prediction = model.inference(
+            [str(path) for path in paths],
+            extrinsics=w2c_batch,
+            intrinsics=K_batch,
+            align_to_input_ext_scale=True,
+            process_res=process_res,
+            process_res_method="upper_bound_resize",
+            export_format="mini_npz",
+        )
+    inference_seconds = time.monotonic() - inference_started
+
+    pred_depths = np.asarray(prediction.depth, dtype=np.float32)
+    if pred_depths.ndim != 3 or len(pred_depths) != len(ordered_names):
+        raise ValueError("DA3 posed recovery returned invalid depth shape")
+    pred_confs = getattr(prediction, "conf", None)
+    pred_confs = np.asarray(pred_confs, dtype=np.float32) if pred_confs is not None else None
+
+    def _orig_size(name: str) -> tuple[int, int]:
+        if image_sizes and name in image_sizes:
+            return image_sizes[name]
+        from PIL import Image
+        with Image.open(image_dir / name) as im:
+            return im.size
+
+    # Fit shared batch scale directly against the 4 anchor accepted depth maps
+    scale_ratios: list[np.ndarray] = []
+    for idx_offset, a_name in enumerate(anchor_names, start=1):
+        ref_d = anchor_depth_maps.get(a_name)
+        if ref_d is None:
+            continue
+        ref_d = np.asarray(ref_d, dtype=np.float32)
+        pred_a = pred_depths[idx_offset]
+        if pred_a.shape != ref_d.shape:
+            pred_a = cv2.resize(pred_a, (ref_d.shape[1], ref_d.shape[0]), interpolation=cv2.INTER_LINEAR)
+        stride = 8 if min(ref_d.shape[:2]) >= 256 else max(1, min(ref_d.shape[:2]) // 16)
+        min_valid = 64 if stride == 8 else 16
+        min_keep = 32 if stride == 8 else 16
+        sub_ref = ref_d[::stride, ::stride]
+        sub_pred = pred_a[::stride, ::stride]
+        valid = np.isfinite(sub_ref) & np.isfinite(sub_pred) & (sub_ref > 0.2) & (sub_pred > 0.1)
+        if int(np.sum(valid)) >= min_valid:
+            r = sub_ref[valid] / sub_pred[valid]
+            r = r[(r > 0.2) & (r < 5.0)]
+            if r.size >= min_keep:
+                scale_ratios.append(r.astype(np.float64))
+
+    batch_scale = 1.0
+    anchor_scale_residual = None
+    if scale_ratios:
+        all_r = np.concatenate(scale_ratios)
+        med = float(np.median(all_r))
+        mad = float(np.median(np.abs(all_r - med)))
+        inliers = all_r[np.abs(all_r - med) <= max(0.05, 3.0 * 1.4826 * mad)]
+        batch_scale = float(np.median(inliers)) if inliers.size else med
+        anchor_scale_residual = float(np.median(np.abs(all_r / max(batch_scale, 1e-6) - 1.0)))
+
+    tgt_w, tgt_h = _orig_size(target_name)
+    tgt_d = pred_depths[0]
+    if tgt_d.shape != (tgt_h, tgt_w):
+        tgt_d = cv2.resize(tgt_d, (tgt_w, tgt_h), interpolation=cv2.INTER_LINEAR)
+    tgt_d = np.clip(tgt_d * batch_scale, 0.05, 50.0).astype(np.float32)
+
+    tgt_c = pred_confs[0] if pred_confs is not None else None
+    if tgt_c is not None and tgt_c.shape != (tgt_h, tgt_w):
+        tgt_c = cv2.resize(tgt_c, (tgt_w, tgt_h), interpolation=cv2.INTER_LINEAR)
+
+    return {
+        "depth": tgt_d,
+        "confidence": tgt_c.astype(np.float32) if tgt_c is not None else None,
+        "intrinsics": np.asarray(source_intrinsics, dtype=np.float64),
+        "batch_scale": batch_scale,
+        "anchor_scale_residual": anchor_scale_residual,
+        "model_inference_elapsed_s": inference_seconds,
+    }
 
 
 def main() -> int:

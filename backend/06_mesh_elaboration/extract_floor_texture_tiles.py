@@ -51,6 +51,9 @@ def _rasterize_triangles(triangles_uv: np.ndarray, colors: np.ndarray,
 
     lower = triangles_uv.min(axis=(0, 1))
     upper = triangles_uv.max(axis=(0, 1))
+    span_max = float(np.max(upper - lower))
+    if span_max > 0.0:
+        cell_size = max(float(cell_size), span_max / 2048.0)
     width, height = np.ceil((upper - lower) / cell_size).astype(int) + 1
     if width < 2 or height < 2:
         raise ValueError("Observed floor support is too small to rasterize")
@@ -446,10 +449,12 @@ def _process_area(level_id: int, area: dict, vertices: np.ndarray, faces: np.nda
     triangles = vertices[source_faces]
     uv_triangles = np.stack((triangles @ axis_u, triangles @ axis_v), axis=-1)
     triangle_rgb = vertex_colors[source_faces].mean(axis=1)
-    rgb, support, lower = _rasterize_triangles(uv_triangles, triangle_rgb)
+    uv_span = float(np.max(uv_triangles.max(axis=(0, 1)) - uv_triangles.min(axis=(0, 1))))
+    effective_cell_m = max(RASTER_CELL_M, uv_span / 2048.0) if uv_span > 0.0 else RASTER_CELL_M
+    rgb, support, lower = _rasterize_triangles(uv_triangles, triangle_rgb, cell_size=effective_cell_m)
     rgb, _ = _regularize_raster_lighting(rgb, support)
     rgb, _ = _remove_thin_color_outliers(
-        rgb, support, support.astype(np.float32) * RASTER_CELL_M ** 2
+        rgb, support, support.astype(np.float32) * effective_cell_m ** 2
     )
     labels, regions, _ = _region_components(rgb, support)
 
@@ -484,7 +489,7 @@ def _process_area(level_id: int, area: dict, vertices: np.ndarray, faces: np.nda
         "axis_u": axis_u,
         "axis_v": axis_v,
         "raster_lower_uv": lower,
-        "raster_cell_size_m": RASTER_CELL_M,
+        "raster_cell_size_m": effective_cell_m,
     }
     candidates = []
     for region in texture_regions:
@@ -504,14 +509,14 @@ def _process_area(level_id: int, area: dict, vertices: np.ndarray, faces: np.nda
             "region": texture_id,
             "area_info": area_info,
             "tile_origin_uv": np.array([
-                lower[0] + x0 * RASTER_CELL_M,
-                lower[1] + (labels.shape[0] - 1 - y0) * RASTER_CELL_M,
+                lower[0] + x0 * effective_cell_m,
+                lower[1] + (labels.shape[0] - 1 - y0) * effective_cell_m,
             ]),
             "name": f"floor_level_{level_id:03d}_area_{area_id:03d}_texture_{texture_id:03d}.png",
             "tile": tile,
-            "side_m": float(side * stride * RASTER_CELL_M),
+            "side_m": float(side * stride * effective_cell_m),
             "coverage": coverage,
-            "quality": float((side * stride * RASTER_CELL_M) ** 2 * coverage * usable),
+            "quality": float((side * stride * effective_cell_m) ** 2 * coverage * usable),
         })
     return candidates, area_info
 

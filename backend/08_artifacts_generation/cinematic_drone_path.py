@@ -626,7 +626,11 @@ def sample_drone_trajectory(plan, scene, floor_scenes, fps=30, speed=1.25, inter
         levels[indices_for_scan[supported]] = np.asarray(names)[nearest[supported]]
     for i in range(len(levels)):
         if levels[i] is None:
-            levels[i] = levels[i-1]
+            if i == 0:
+                next_known = next((lvl for lvl in levels if lvl is not None), None)
+                levels[i] = next_known if next_known is not None else next((c['floor'] for c in cameras if 'floor' in c), 'BASE')
+            else:
+                levels[i] = levels[i - 1]
     panoramas = []
     for i, (event, camera) in enumerate(zip(events, cameras)):
         if camera['kind'] != 'panorama':

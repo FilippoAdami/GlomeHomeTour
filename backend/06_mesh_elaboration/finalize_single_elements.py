@@ -11,8 +11,14 @@ from regularize_ceiling_planes import regularize_ceiling_planes
 
 
 def finalize_single_elements(workspace: Path) -> dict:
-    wall = fit_enclosing_walls_to_regularized_contours(workspace)
-    ceiling = regularize_ceiling_planes(workspace, wall_support=Path(wall["output_ply"]))
+    try:
+        wall = fit_enclosing_walls_to_regularized_contours(workspace)
+    except ValueError as error:
+        raise ValueError(f"Step 4.1 wall finalization: {error}") from error
+    try:
+        ceiling = regularize_ceiling_planes(workspace, wall_support=Path(wall["output_ply"]))
+    except ValueError as error:
+        raise ValueError(f"Step 4.2 ceiling finalization: {error}") from error
     return {"wall": wall, "ceiling": ceiling}
 
 

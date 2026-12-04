@@ -369,8 +369,9 @@ def render_vector_pdf_matrix(
     """
     N = len(class_ids)
     # Figure size scaled with number of classes to guarantee readability
-    fig_size = max(24.0, N * 0.35)
-    fig, ax = plt.subplots(figsize=(fig_size, fig_size), dpi=300)
+    fig_size = min(40.0, max(24.0, N * 0.35))
+    png_dpi = min(300, max(100, int(6000 / fig_size)))
+    fig, ax = plt.subplots(figsize=(fig_size, fig_size), dpi=png_dpi)
 
     # Matrix data: upper triangle = contention, diagonal = uncontended
     display_matrix = np.full((N, N), np.nan, dtype=np.float64)
@@ -487,7 +488,7 @@ def render_vector_pdf_matrix(
 
     # 2. Export raster PNG preview
     print(f"Exporting PNG matrix preview: {png_path}...")
-    fig.savefig(png_path, format="png", dpi=300, bbox_inches="tight")
+    fig.savefig(png_path, format="png", dpi=png_dpi, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -750,8 +751,11 @@ def project_masks_to_3d(
     print("\n--- Resolving Local Projection Evidence ---")
     t0_resolve = time.perf_counter()
 
-    # Transfer accumulators to CPU
+    # Transfer accumulators to CPU and free dense [N_faces, K] GPU tensor promptly
     acc_weights_cpu = acc_weights.cpu().numpy()
+    del acc_weights
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     # Number of distinct classes with non-zero votes per triangle
     class_vote_counts = (acc_weights_cpu > 0).sum(axis=1)  # [num_triangles]
@@ -836,8 +840,12 @@ def project_masks_to_3d(
     if num_classes:
         t_has_votes = torch.as_tensor(has_votes, device=device)
         contention_tensor = torch.matmul(t_has_votes.T, t_has_votes).cpu().numpy().astype(np.int64)
+        del t_has_votes
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     else:
         contention_tensor = np.zeros((0, 0), dtype=np.int64)
+    del has_votes
 
     # Diagonal: total triangles that class touched
     total_touched_per_class = np.diag(contention_tensor).copy()
@@ -974,7 +982,7 @@ def project_masks_to_3d(
 
     # Explicitly release GPU memory and large intermediate structures
     import gc
-    del acc_weights, acc_weights_cpu, dominant_class_idx, cleaned_labels
+    del acc_weights_cpu, dominant_class_idx, cleaned_labels
     if 't_has_votes' in locals():
         del t_has_votes
     if 'scene' in locals():

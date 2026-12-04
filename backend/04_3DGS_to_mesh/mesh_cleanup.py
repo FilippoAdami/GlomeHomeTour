@@ -289,15 +289,24 @@ def clean_mesh_floaters(
     num_candidates = len(sorted_cluster_ids) - 1
     print(f"[Phase 3/5] Evaluating {num_candidates:,} candidate disconnected components...")
 
+    small_pruned_count = 0
+    small_pruned_triangles = 0
+    small_pruned_area = 0.0
     for rank, cid in enumerate(sorted_cluster_ids[1:], start=1):
         cid = int(cid)
         comp_tri_count = int(counts[cid])
+
+        # Quick count rejection BEFORE scanning the full cluster array (avoids O(N_clusters * N_tris)).
+        if comp_tri_count < min_triangles:
+            pruned_cluster_ids.append(cid)
+            small_pruned_count += 1
+            small_pruned_triangles += comp_tri_count
+            continue
+
         comp_tri_mask = (clusters == cid)
         comp_tri_idx = np.flatnonzero(comp_tri_mask)
-
-        # Quick size rejection
         comp_area = float(tri_areas[comp_tri_idx].sum())
-        if comp_tri_count < min_triangles or comp_area < min_area:
+        if comp_area < min_area:
             pruned_cluster_ids.append(cid)
             component_records.append({
                 "cluster_id": cid,
@@ -350,6 +359,17 @@ def clean_mesh_floaters(
         }
         component_records.append(record)
 
+    if small_pruned_count > 0:
+        component_records.append({
+            "cluster_id": -1,
+            "is_primary": False,
+            "summary": True,
+            "pruned_small_components": small_pruned_count,
+            "triangles": small_pruned_triangles,
+            "status": "PRUNED",
+            "reason": f"Aggregate of {small_pruned_count} small crumbs (<{min_triangles} tris)",
+        })
+
     t_eval = time.perf_counter() - t0
     timings["classification_seconds"] = round(t_eval, 3)
     print(f"            Classification completed in {t_eval:.3f}s. Kept {len(kept_cluster_ids)} components, pruned {len(pruned_cluster_ids)}.")
@@ -393,6 +413,9 @@ def clean_mesh_floaters(
     if has_colors:
         filtered_mesh.vertex_colors = o3d.utility.Vector3dVector(vertex_colors_np)
     filtered_mesh.triangles = o3d.utility.Vector3iVector(triangles_np[keep_triangle_mask])
+    filtered_mesh.remove_duplicated_triangles()
+    filtered_mesh.remove_degenerate_triangles()
+    filtered_mesh.remove_non_manifold_edges()
     filtered_mesh.remove_unreferenced_vertices()
     filtered_mesh.compute_vertex_normals()
 
@@ -409,10 +432,26 @@ def clean_mesh_floaters(
     # -------------------------------------------------------------
     t0 = time.perf_counter()
     t_seal = time.perf_counter()
-    sealed_mesh, records = fill_mesh(filtered_mesh, [], seal_all=True)
+    sealed_mesh, records, precomputed_infill_colors = fill_mesh(
+        filtered_mesh, [], seal_all=True, return_infill_colors=True
+    )
     _, edge_counts = np.unique(edge_keys(np.asarray(sealed_mesh.triangles)), return_counts=True)
     if any(record["filled_region"] is None for record in records) or np.any(edge_counts != 2):
-        raise RuntimeError("Mesh sealing left boundary or nonmanifold edges")
+        # One cleanup + re-seal pass before failing on topological anomalies
+        sealed_mesh.remove_duplicated_triangles()
+        sealed_mesh.remove_degenerate_triangles()
+        sealed_mesh.remove_non_manifold_edges()
+        sealed_mesh.remove_unreferenced_vertices()
+        clean_num_triangles = len(sealed_mesh.triangles)
+        clean_num_vertices = len(sealed_mesh.vertices)
+        sealed_mesh, retry_records, precomputed_infill_colors = fill_mesh(
+            sealed_mesh, [], seal_all=True, return_infill_colors=True
+        )
+        records.extend(retry_records)
+        _, edge_counts = np.unique(edge_keys(np.asarray(sealed_mesh.triangles)), return_counts=True)
+        if any(record["filled_region"] is None for record in retry_records) or np.any(edge_counts != 2):
+            raise RuntimeError("Mesh sealing left boundary or nonmanifold edges")
+    del mesh, filtered_mesh
     timings["sealing_seconds"] = round(time.perf_counter() - t_seal, 3)
 
     # Containment is only well-defined after the candidate shells have been sealed.
@@ -424,7 +463,13 @@ def clean_mesh_floaters(
     prefilter_clean_num_triangles = clean_num_triangles
     keep_original_faces = sealed_face_mask[:prefilter_clean_num_triangles]
     keep_infill_faces = sealed_face_mask[prefilter_clean_num_triangles:]
-    all_infill_colors = derive_infilled_face_textures(sealed_mesh, prefilter_clean_num_triangles)
+    if (
+        precomputed_infill_colors is not None
+        and len(precomputed_infill_colors) == len(keep_infill_faces)
+    ):
+        all_infill_colors = precomputed_infill_colors
+    else:
+        all_infill_colors = derive_infilled_face_textures(sealed_mesh, prefilter_clean_num_triangles)
     if all_infill_colors is not None and len(all_infill_colors) == len(keep_infill_faces):
         infill_colors = all_infill_colors[keep_infill_faces]
     else:

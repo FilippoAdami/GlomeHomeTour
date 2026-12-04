@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import shutil
@@ -52,7 +53,7 @@ def extract_mesh(workspace, model_path, output, voxel_size, sdf_trunc,
         raise RuntimeError("gsplat mesh extraction requires an accessible CUDA/ROCm GPU")
     from PIL import Image
     from gsplat.rendering import rasterization
-    from gsplat_train import load_cameras
+    import gsplat_train
 
     checkpoint_path = model_path / "checkpoint.pt"
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
@@ -61,11 +62,18 @@ def extract_mesh(workspace, model_path, output, voxel_size, sdf_trunc,
     source = model_path / "gaussian_splat.ply"
     if not source.is_file():
         raise FileNotFoundError(f"gsplat point cloud missing: {source}")
-    cameras = load_cameras(workspace, resolution or int(checkpoint["resolution"]),
-                           sparse_dir=sparse_dir)[::frame_stride]
+    effective_resolution = resolution or int(checkpoint["resolution"])
+    cameras = gsplat_train.load_cameras(workspace, effective_resolution, sparse_dir=sparse_dir)
+    if hasattr(gsplat_train, "add_validated_recovery_cameras"):
+        cameras = gsplat_train.add_validated_recovery_cameras(
+            workspace, cameras, resolution=effective_resolution
+        )
+    cameras = cameras[::frame_stride]
     if not cameras:
         raise RuntimeError(f"No training cameras found in {workspace}")
-    splats = {name: value.to("cuda") for name, value in checkpoint["splats"].items()}
+    splat_tensors = checkpoint["splats"]
+    splats = {name: splat_tensors[name].to("cuda") for name in ("means", "quats", "scales", "opacities")}
+    del checkpoint, splat_tensors
     quats = torch.nn.functional.normalize(splats["quats"], dim=-1)
     scales = splats["scales"].exp()
     opacities = splats["opacities"].sigmoid()
@@ -132,6 +140,10 @@ def extract_mesh(workspace, model_path, output, voxel_size, sdf_trunc,
     ctx.metric("frames_processed", len(cameras))
     ctx.metric("mesh_path", str(mesh_path))
     ctx.note(f"Mesh: {mesh_path} ({summary['vertices']} vertices, {summary['triangles']} triangles)")
+    del splats, quats, scales, opacities, colors, volume, mesh
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return summary
 
 
@@ -276,6 +288,8 @@ def mesh_scan(workspace, args):
             pass
     if not (model_path / "checkpoint.pt").is_file():
         raise FileNotFoundError(f"No gsplat checkpoint at {model_path / 'checkpoint.pt'}; run train first")
+    if not sparse_dir.is_dir():
+        raise FileNotFoundError(f"Missing COLMAP sparse directory: {sparse_dir}")
     working_mesh = output / "mesh.work.ply"
     previous_transform = previous_in_place_transform(output / "mesh.json")
     with (StepContext("mesh", workspace, artifacts_dir=output) as ctx,
@@ -318,6 +332,8 @@ def mesh_scan(workspace, args):
             alignment = estimate_alignment(np.asarray(mesh_for_alignment.vertices),
                                            np.asarray(mesh_for_alignment.triangles),
                                            source_sparse / "images.txt")
+            del mesh_for_alignment
+            gc.collect()
             transform = np.asarray(alignment["transform_matrix"], dtype=np.float64)
             transform_mesh_ply(working_mesh, transform)
             transform_splats(Path(staged_model) / "checkpoint_sealed.pt",
@@ -346,12 +362,25 @@ def mesh_scan(workspace, args):
             report_tmp.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
             # shortcut: mesh.json is the only source-frame history; rerun Stage 01 if it is deleted.
             delta = transform @ np.linalg.inv(previous_transform)
-            publish_aligned_poses(staged_sparse, sparse_dir,
-                                  workspace / "depth" / "poses_da3.npz", delta)
-            (Path(staged_model) / "checkpoint_sealed.pt").replace(sealed_checkpoint)
-            (Path(staged_model) / "gaussian_splat_sealed.ply").replace(sealed_ply)
-            working_mesh.replace(final_mesh)
-            report_tmp.replace(output / "mesh.json")
+            staged_ckpt = Path(staged_model) / "checkpoint_sealed.pt"
+            staged_ply = Path(staged_model) / "gaussian_splat_sealed.ply"
+            # Verify destination filesystems can accept final outputs before mutating sparse/0 in-place.
+            staged_ckpt_target = sealed_checkpoint.with_name(f".{sealed_checkpoint.name}.pub.tmp")
+            staged_ply_target = sealed_ply.with_name(f".{sealed_ply.name}.pub.tmp")
+            mesh_target_tmp = final_mesh.with_name(f".{final_mesh.name}.pub.tmp")
+            try:
+                staged_ckpt.replace(staged_ckpt_target)
+                staged_ply.replace(staged_ply_target)
+                working_mesh.replace(mesh_target_tmp)
+                publish_aligned_poses(staged_sparse, sparse_dir,
+                                      workspace / "depth" / "poses_da3.npz", delta)
+                staged_ckpt_target.replace(sealed_checkpoint)
+                staged_ply_target.replace(sealed_ply)
+                mesh_target_tmp.replace(final_mesh)
+                report_tmp.replace(output / "mesh.json")
+            finally:
+                for leftover in (staged_ckpt_target, staged_ply_target, mesh_target_tmp):
+                    leftover.unlink(missing_ok=True)
             remove_old_alignment_directory(output)
             remove_obsolete_outputs(workspace, output, model_path)
             ctx.metric("mesh_path", str(final_mesh.resolve()))
@@ -415,12 +444,17 @@ def main(argv=None):
         return mesh_scan(workspace, args)
     failures = []
     with StepContext("mesh", workspace, write_artifacts=False) as ctx:
+        import torch
         for scene in scenes:
             try:
                 mesh_scan(scene, args)
             except Exception as exc:
                 failures.append(scene.name)
                 ctx.note(f"{scene.name}: mesh extraction failed: {exc}")
+            finally:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
         if failures:
             raise RuntimeError(f"Mesh extraction failed for scans: {', '.join(failures)}")
     return 0

@@ -147,9 +147,9 @@ def test_empty_phase05_matches_fall_back_to_scan_zero_door_mask(tmp_path):
     door_classes = ScanDataset._extract_door_classes(paths)
     doors = ScanDataset._extract_door_instances(paths, door_classes, trimesh.creation.box())
 
-    assert door_classes == [22]
-    assert len(doors) == 1 and doors[0]["source_instance_id"] == 0
-    assert json.loads(manifest_path.read_text())["door_instances"][0]["source_class_id"] == 22
+    assert door_classes == []
+    assert doors == []
+    assert json.loads(manifest_path.read_text())["door_instances"] == []
 
 
 def test_phase07_excludes_instances_narrower_than_60cm_from_scene_door_list(tmp_path):

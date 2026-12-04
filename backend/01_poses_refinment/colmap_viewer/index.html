@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>COLMAP Phase 1 Quality Inspector</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/three/build/three.module.js",
+        "three/addons/": "/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <h1>COLMAP Phase 1 Inspector</h1>
+      <select id="scanSelect" aria-label="Select scan"></select>
+    </div>
+    <div class="badges" id="summaryBadges">
+      <span class="badge">Loading…</span>
+    </div>
+    <div class="controls">
+      <label class="ctrl-item" title="Adjust 3D point size">
+        <span>Pt</span>
+        <input type="range" id="pointSizeSlider" min="0.005" max="0.06" step="0.002" value="0.02">
+      </label>
+      <label class="ctrl-item" title="Adjust camera cone scale">
+        <span>Cone</span>
+        <input type="range" id="coneSizeSlider" min="0.05" max="0.6" step="0.02" value="0.18">
+      </label>
+      <label class="ctrl-check" title="Hide extreme far outlier points outside 2nd-98th percentile room box">
+        <input type="checkbox" id="clipOutliersCheck" checked>
+        <span>Clip Outliers</span>
+      </label>
+      <button type="button" id="focusBtn" class="btn" title="Focus 3D view on selected camera (F)">Focus (F)</button>
+      <button type="button" id="resetBtn" class="btn" title="Reset 3D view to room bounds (R)">Reset (R)</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="left-panel">
+      <div class="filter-bar" role="tablist" aria-label="Frame filter">
+        <button type="button" class="filter-btn active" data-filter="all">All</button>
+        <button type="button" class="filter-btn" data-filter="registered">Reg</button>
+        <button type="button" class="filter-btn" data-filter="unregistered">Unreg</button>
+        <button type="button" class="filter-btn" data-filter="anomalies">Anom</button>
+      </div>
+      <div class="list-header" id="listCount">0 frames</div>
+      <div class="frame-list" id="frameList" tabindex="0"></div>
+    </aside>
+
+    <main class="viewport" id="viewport">
+      <div class="loading-overlay" id="loadingOverlay">Loading sparse model…</div>
+      <div class="legend">
+        <div><span class="swatch blue"></span> Selected frame</div>
+        <div><span class="swatch green"></span> Neighbor (registered)</div>
+        <div><span class="swatch red"></span> Neighbor (unregistered)</div>
+        <div><span class="swatch yellow"></span> Selected 3D features (thick)</div>
+        <div><span class="swatch cyan"></span> Registered path <span class="swatch path-red"></span> Unreg gap</div>
+        <div class="keys-hint">Keys: ↑/↓ or ←/→ prev/next · PgUp/PgDn ±10 · F focus · R reset</div>
+      </div>
+    </main>
+
+    <aside class="right-panel">
+      <div class="selected-header">
+        <div>
+          <div class="selected-title" id="selectedName">—</div>
+          <div class="selected-sub" id="selectedSeq">—</div>
+        </div>
+        <span class="status-pill" id="selectedStatus">—</span>
+      </div>
+
+      <div class="image-stage" id="imageStage">
+        <img id="selectedImg" alt="Selected frame preview">
+        <canvas id="overlayCanvas"></canvas>
+      </div>
+      <label class="overlay-toggle">
+        <input type="checkbox" id="overlay2dCheck">
+        <span>Overlay 2D tracked points on image</span>
+      </label>
+
+      <div class="diag-scroll" id="diagPanel">
+        <div class="diag-section">
+          <h3>Tracking &amp; Observations</h3>
+          <div class="diag-grid" id="diagObs"></div>
+        </div>
+        <div class="diag-section">
+          <h3>Motion vs Previous Frame</h3>
+          <div class="diag-grid" id="diagMotion"></div>
+        </div>
+        <div class="diag-section">
+          <h3>Visible Neighbor Cones</h3>
+          <div class="neighbor-list" id="diagNeighbors"></div>
+        </div>
+        <div class="diag-section">
+          <h3>Top Verified Match Peers</h3>
+          <div class="peer-list" id="diagPeers"></div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="/static/viewer.js"></script>
+</body>
+</html>

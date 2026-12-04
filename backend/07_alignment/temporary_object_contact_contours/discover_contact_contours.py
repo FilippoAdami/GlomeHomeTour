@@ -35,6 +35,8 @@ def sealed_mesh_boundary_faces(vertices: np.ndarray, faces: np.ndarray,
 def load_sealed_mesh_ownership(scan_dir: Path) -> tuple[o3d.geometry.TriangleMesh, np.ndarray,
                                                         np.ndarray, np.ndarray]:
     sealed_path = scan_dir / ".raw_unaligned" / "mesh.ply"
+    if not sealed_path.is_file():
+        sealed_path = scan_dir / "mesh.ply"
     segmented_path = scan_dir / "segmentation" / "mesh_segmented.ply"
     if not sealed_path.is_file() or not segmented_path.is_file():
         raise FileNotFoundError(f"Expected sealed mesh and Stage 05 face ownership in {scan_dir}")

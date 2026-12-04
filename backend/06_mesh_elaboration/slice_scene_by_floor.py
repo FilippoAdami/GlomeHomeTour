@@ -74,6 +74,13 @@ def _read_preview(path: Path, id_property: str) -> dict:
 def _class_roles(path: Path) -> tuple[dict[int, int], list[int]]:
     data = json.loads(path.read_text(encoding="utf-8"))
     classes = data.get("classes", data.get("classifications")) if isinstance(data, dict) else None
+    if not isinstance(classes, dict) and isinstance(data, dict) and isinstance(data.get("structural_summary"), dict):
+        classes = {
+            cid: {"structural_role": role}
+            for role, cids in data["structural_summary"].items()
+            if isinstance(cids, list)
+            for cid in cids
+        }
     if not isinstance(classes, dict):
         raise ValueError(f"Class metadata has no classes mapping: {path}")
     role_ids: dict[int, int] = {}
@@ -124,18 +131,26 @@ def _inside_floor_cut(vertices: np.ndarray, triangles: np.ndarray, centers: np.n
 
 
 def _inside_upper_floor_cut(vertices: np.ndarray, triangles: np.ndarray,
-                            centers: np.ndarray, floor_planes: list[np.ndarray]) -> np.ndarray:
+                            centers: np.ndarray, floor_planes: list[np.ndarray],
+                            clearance_m: float = PLANE_CLEARANCE_M) -> np.ndarray:
     """Keep faces below the next fitted floor, independent of ceiling geometry."""
     if not floor_planes:
         return np.ones(len(triangles), dtype=bool)
     distances = np.column_stack([np.abs(centers @ plane[:3] + plane[3])
                                  for plane in floor_planes])
     nearest = np.argmin(distances, axis=1)
-    normals = np.asarray([plane[:3] for plane in floor_planes])[nearest]
-    offsets = np.asarray([plane[3] + PLANE_CLEARANCE_M for plane in floor_planes])[nearest]
-    points = vertices[triangles]
-    signed = np.einsum("fvc,fc->fv", points, normals) + offsets[:, None]
-    return np.all(signed <= 1e-9, axis=1)
+    plane_normals = np.asarray([plane[:3] for plane in floor_planes], dtype=np.float64)
+    shifted_offsets = np.asarray([plane[3] + clearance_m for plane in floor_planes], dtype=np.float64)
+    keep = np.zeros(len(triangles), dtype=bool)
+    for start in range(0, len(triangles), CHUNK_SIZE):
+        stop = min(start + CHUNK_SIZE, len(triangles))
+        chunk_nearest = nearest[start:stop]
+        points = vertices[triangles[start:stop]]
+        normals = plane_normals[chunk_nearest]
+        offsets = shifted_offsets[chunk_nearest]
+        signed = np.einsum("fvc,fc->fv", points, normals) + offsets[:, None]
+        keep[start:stop] = np.all(signed <= 1e-9, axis=1)
+    return keep
 
 
 def _append_preview(parts: dict[str, list], preview: dict) -> None:
@@ -226,7 +241,13 @@ def slice_scene_by_floor(mesh_path: Path, labels_path: Path, class_metadata_path
                 [np.array([0.0, 1.0, 0.0, -wall_top], dtype=np.float64)]
                 if wall_top is not None else []
             )
-            upper_inside = _inside_upper_floor_cut(vertices, triangles, centers, upper_planes)
+            upper_clearance_m = PLANE_CLEARANCE_M
+            if next_floor is not None:
+                gap_y = max(float(next_floor["floor_y"]) - float(floor["floor_y"]), 0.0)
+                upper_clearance_m = min(PLANE_CLEARANCE_M, 0.5 * gap_y)
+            upper_inside = _inside_upper_floor_cut(
+                vertices, triangles, centers, upper_planes, clearance_m=upper_clearance_m
+            )
             keep = floor_inside & upper_inside & ~ceiling_faces
             source_face_ids = np.flatnonzero(keep)
             if not len(source_face_ids):

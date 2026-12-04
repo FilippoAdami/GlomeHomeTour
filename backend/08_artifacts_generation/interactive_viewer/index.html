@@ -3,10 +3,10 @@
 <body>
 <main><section id="plan-view" class="plan-page" aria-label="Floor plan">
   <header class="plan-header"><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V21H3z M9 21v-7h6v7"/></svg></span><span>PROPERTY TOUR</span></div><span class="header-note"><span></span> Interactive viewing</span></header>
-  <div class="plan-shell"><div class="plan-intro"><p class="eyebrow">EXPLORE THE SPACE</p><h1>Find your point of view.</h1><p>Choose a camera on the plan to look around the property.</p></div>
+  <div class="plan-shell"><div class="plan-intro"><p class="eyebrow">EXPLORE THE SPACE</p><h1>Find your point of view.</h1><p id="plan-instructions">Choose a camera on the plan to look around the property.</p></div>
     <div class="plan-card"><div class="card-top"><div><p class="eyebrow">YOUR FLOOR PLAN</p><h2>Explore by room</h2></div><div class="plan-controls"><label>Level <select id="level"></select></label><label>Plan style <select id="style"><option value="realistic">Detailed</option><option value="objects">Standard</option><option value="regularized">Essential</option></select></label><div class="measurement-toggle"><label for="measurements"><input type="checkbox" id="measurements"> Show measurements</label><span class="measurement-help"><button type="button" aria-label="Measurement accuracy information" aria-describedby="measurement-tooltip">?</button><span id="measurement-tooltip" class="measurement-tooltip" role="tooltip"></span></span></div></div></div>
       <div class="plan-canvas"><div id="plan" class="map"></div></div>
-      <div class="card-footer"><div class="legend" aria-label="Map legend"><span><i class="legend-photo" aria-hidden="true"></i> Photograph</span><span><i class="legend-pano" aria-hidden="true"></i> 360° panorama</span></div><p>Select a marker to open a view <span aria-hidden="true">↗</span></p></div>
+      <div class="card-footer" id="camera-legend"><div class="legend" aria-label="Map legend"><span><i class="legend-photo" aria-hidden="true"></i> Photograph</span><span><i class="legend-pano" aria-hidden="true"></i> 360° panorama</span></div><p>Select a marker to open a view <span aria-hidden="true">↗</span></p></div>
     </div>
   </div>
 </section>

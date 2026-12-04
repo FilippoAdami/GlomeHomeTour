@@ -299,7 +299,19 @@ def test_panel_context_uses_nearby_non_panel_faces():
     neighbors=m.panel_context_neighbors(vertices,faces,panel_ids,radius=.2)
     assert np.array_equal(neighbors[0],[0])
 
-def test_macro_renders_and_selects_each_scan_independently(tmp_path, monkeypatch):
+
+def test_panel_context_keeps_integer_indices_with_empty_face_neighbors():
+    triangle = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32)
+    vertices = np.concatenate([triangle + [0, 0, z] for z in (0, .1, 1., 2.)])
+    faces = np.arange(12, dtype=np.int32).reshape(-1, 3)
+    neighbors = m.panel_context_neighbors(vertices, faces, np.array([-1, 0, 0, 1]), radius=.2)
+    assert neighbors[0].tolist() == [0]
+    assert neighbors[1].size == 0
+    assert all(np.issubdtype(indices.dtype, np.integer) for indices in neighbors.values())
+
+
+@pytest.mark.parametrize("missing_first_scan", [False, True])
+def test_macro_renders_and_selects_each_scan_independently(tmp_path, monkeypatch, missing_first_scan):
     import json
     from threading import Barrier
     alignment=tmp_path/'scene'/'multi_room_alignment'; alignment.mkdir(parents=True)
@@ -309,6 +321,8 @@ def test_macro_renders_and_selects_each_scan_independently(tmp_path, monkeypatch
     metadata.write_text(json.dumps({'floor_planes':floors, 'ceiling_planes':[]}))
     v=np.array([[-1,0,-1],[1,0,-1],[0,0,1]],np.float32); f=np.array([[0,1,2]],np.int32)
     def mesh(path):
+        if missing_first_scan and path.parent.name == "scan_0":
+            raise FileNotFoundError(path)
         second = 'scan_1' in str(path) or path.name == 'floor_1.ply'
         return v, f, np.tile(np.array([0,0,255,255] if second else [255,0,0,255],np.uint8),(3,1))
     monkeypatch.setattr(m,'_read_mesh',mesh)
@@ -317,11 +331,18 @@ def test_macro_renders_and_selects_each_scan_independently(tmp_path, monkeypatch
     def synchronized_cutaway(*args, **kwargs):
         scans_rendering_together.wait(timeout=2)
         return cutaway(*args, **kwargs)
-    monkeypatch.setattr(m,'cutaway_faces',synchronized_cutaway)
+    if not missing_first_scan:
+        monkeypatch.setattr(m,'cutaway_faces',synchronized_cutaway)
     result=m.run(alignment,metadata,output,64)
+    provenance=np.load(output/result['face_provenance'])['slice_index']
+    if missing_first_scan:
+        assert result["macro_step_status"] == "partial"
+        assert [row["scan_id"] for row in result["scans"]] == ["scan_1"]
+        assert result["failures"][0]["scan_id"] == "scan_0"
+        assert set(provenance) == {0}
+        return
     assert len(result['scans']) == 2 and len(result['candidates']) == 8
     assert result['settings']['scan_workers'] == 2 and result['settings']['raycast_device'] == 'CPU'
-    provenance=np.load(output/result['face_provenance'])['slice_index']
     for i, scan in enumerate(result['scans']):
         assert len(scan['candidate_pose_ids']) == 4 and scan['selected_pose_ids']
         for record in (x for x in result['candidates'] if x['scan_id'] == scan['scan_id']):

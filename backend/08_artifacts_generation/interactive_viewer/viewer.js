@@ -19,7 +19,7 @@ function map(container, level, style, cameras, crop, current, showMeasurements =
     layer=element('g',{'clip-path':'url(#minimap-crop)'}); svg.append(layer);
   }
   const image = element('image', {href:info.image, x:0, y:0, width:grid.width, height:grid.height}); layer.append(image);
-  if (showMeasurements && !current) {
+  if (showMeasurements && !current && level.measurements) {
     const overlay=level.measurements, source=overlay.grid, scale=source.size/grid.size;
     const x=(source.x_min-grid.x_min)/grid.size, y=(grid.z_max-source.z_max)/grid.size;
     const width=source.width*scale, height=source.height*scale;
@@ -46,8 +46,16 @@ function map(container, level, style, cameras, crop, current, showMeasurements =
   }
   container.append(svg);
 }
-function renderPlan() { const level=currentLevel(); map($('plan'),level,$('style').value,data.cameras.filter(c=>c.floor===level.name),null,null,$('measurements').checked); }
-function renderMini() { const camera=data.cameras[active], level=currentLevel(), style=$('style').value; map($('minimap'),level,style,[camera],level.styles[style].crops[camera.scan],camera); }
+function availableStyle(level) {
+  const select = $('style');
+  for (const option of select.options) option.disabled = !level.styles[option.value];
+  for (const button of $('plan-menu').querySelectorAll('[data-style]')) button.disabled = !level.styles[button.dataset.style];
+  if (!level.styles[select.value]) select.value = [...select.options].find(option => !option.disabled).value;
+  $('measurements').disabled = !level.measurements;
+  return select.value;
+}
+function renderPlan() { const level=currentLevel(); map($('plan'),level,availableStyle(level),data.cameras.filter(c=>c.floor===level.name),null,null,$('measurements').checked); }
+function renderMini() { const camera=data.cameras[active], level=currentLevel(), style=availableStyle(level); map($('minimap'),level,style,[camera],level.styles[style].crops[camera.scan],camera); }
 function stopCue() { cueAllowed=false; cancelAnimationFrame(wobbleFrame); wobbleFrame=0; clearTimeout(hintTimer); $('panorama-hint').hidden=true; }
 function panoramaSource(camera) { return panoramaMode === 'mesh' ? camera.mesh_image : camera.image; }
 function updatePanoramaButton() {
@@ -57,6 +65,7 @@ function updatePanoramaButton() {
 }
 function showPlan() { stopCue(); viewVersion++; active=-1; $('plan-menu').hidden=true; $('plan-view').hidden=false; $('image-view').hidden=true; renderPlan(); }
 function showCamera(index) {
+  if (!data?.cameras.length) return;
   stopCue(); const version=++viewVersion;
   active=(index+data.cameras.length)%data.cameras.length; const c=data.cameras[active]; $('level').value=c.floor;
   $('plan-menu').hidden=true; $('plan-view').hidden=true; $('image-view').hidden=false;
@@ -97,7 +106,7 @@ $('minimap-open').onclick=showPlan;$('previous').onclick=()=>showCamera(active-1
 $('level').onchange=()=>{if(active>=0)showPlan();else renderPlan();};$('style').onchange=()=>active<0?renderPlan():renderMini();
 $('measurements').onchange=renderPlan;
 for(const id of ['plan','minimap-open']) $(id).addEventListener('contextmenu',e=>{e.preventDefault();const menu=$('plan-menu');menu.hidden=false;menu.style.left=`${Math.min(e.clientX,innerWidth-menu.offsetWidth-4)}px`;menu.style.top=`${Math.min(e.clientY,innerHeight-menu.offsetHeight-4)}px`;menu.querySelector(`[data-style="${$('style').value}"]`).focus();});
-$('plan-menu').addEventListener('click',e=>{const choice=e.target.closest('[data-style]');if(!choice)return;$('style').value=choice.dataset.style;$('style').dispatchEvent(new Event('change'));$('plan-menu').hidden=true;});
+$('plan-menu').addEventListener('click',e=>{const choice=e.target.closest('[data-style]');if(!choice||choice.disabled)return;$('style').value=choice.dataset.style;$('style').dispatchEvent(new Event('change'));$('plan-menu').hidden=true;});
 document.addEventListener('click',e=>{if(!$('plan-menu').contains(e.target))$('plan-menu').hidden=true;});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('plan-menu').hidden){$('plan-menu').hidden=true;(active<0?$('style'):$('minimap-open')).focus();}});
 $('zoom-in').onclick=()=>zoom(-radians(10));$('zoom-out').onclick=()=>zoom(radians(10));
@@ -108,4 +117,13 @@ $('panorama').addEventListener('pointerup',()=>dragging=null);$('panorama').addE
 $('panorama').addEventListener('wheel',e=>{e.preventDefault();zoom(Math.sign(e.deltaY)*radians(5));},{passive:false});
 $('panorama').addEventListener('keydown',e=>{const step=radians(5);if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','+','=','-'].includes(e.key))return;stopCue();if(e.key==='ArrowLeft')yaw-=step;else if(e.key==='ArrowRight')yaw+=step;else if(e.key==='ArrowUp')pitch=Math.min(1.5,pitch+step);else if(e.key==='ArrowDown')pitch=Math.max(-1.5,pitch-step);else if(e.key==='+'||e.key==='=')zoom(-step);else zoom(step);e.preventDefault();renderPano();});
 window.addEventListener('resize',renderPano);
-fetch('tour.json', {cache:'no-store'}).then(r=>{if(!r.ok)throw Error(`Cannot load tour: ${r.status}`);return r.json();}).then(result=>{data=result; $('measurement-tooltip').textContent=data.measurement_warning; for(const level of data.levels){const option=document.createElement('option');option.value=level.name;option.textContent=level.name;$('level').append(option);}renderPlan();}).catch(error=>{document.querySelector('main').textContent=`Unable to load the tour: ${error.message}`;});
+fetch('tour.json', {cache:'no-store'}).then(r=>{if(!r.ok)throw Error(`Cannot load tour: ${r.status}`);return r.json();}).then(result=>{
+  data=result;
+  $('measurement-tooltip').textContent=data.measurement_warning;
+  if (!data.cameras.length) {
+    $('plan-instructions').textContent='Camera views are unavailable. Use the floor plan to explore the layout.';
+    $('camera-legend').hidden=true;
+  }
+  for(const level of data.levels){const option=document.createElement('option');option.value=level.name;option.textContent=level.name;$('level').append(option);}
+  renderPlan();
+}).catch(error=>{document.querySelector('main').textContent=`Unable to load the tour: ${error.message}`;});

@@ -851,7 +851,10 @@ def _periodic_relief(centers: np.ndarray, areas: np.ndarray, normal: np.ndarray,
     evidence_bounds[axis * 2:axis * 2 + 2] = np.percentile(selected_uv[:, axis], [1, 99]).tolist()
     evidence_bounds[cross_axis * 2:cross_axis * 2 + 2] = region_cross
     region_bounds = evidence_bounds
-    measured_height, peak_phase, width_fraction = _parallelepiped_dimensions(profile)
+    try:
+        measured_height, peak_phase, width_fraction = _parallelepiped_dimensions(profile)
+    except ValueError:
+        return plain
     amplitude = min(measured_height, MAX_GEOMETRIC_RELIEF_M, period * 0.08)
     if amplitude <= 1e-6:
         return plain

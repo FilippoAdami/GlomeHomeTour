@@ -17,6 +17,7 @@ Comprehensive pytest test suite covering ingestion, coordinate conventions, COLM
 | [`test_keyframe_selector.py`](test_keyframe_selector.py) | Depth-adaptive keyframe selection, spatial baseline gating, and SIFT Lowe's ratio tests. |
 | [`test_mesh_generation.py`](test_mesh_generation.py) | Segmented PBR mesh extraction, RANSAC planar snapping, and CAD/BIM exporters. |
 | [`test_pipeline_steps.py`](test_pipeline_steps.py) | End-to-end multi-step pipeline runner (`run_pipeline.py`) verification and step completion idempotency. |
+| [`test_downstream_fixes.py`](test_downstream_fixes.py) | Regression coverage for `run_pipeline.py` steps, Phase 03–08 memory/concurrency/robustness fixes, and branching two-story 7-scan alignment. |
 | [`test_rocm_precision_and_edge_cases.py`](test_rocm_precision_and_edge_cases.py) | Numerical stability tests on ROCm/AMD hardware, zero-division guards, and boundary cases. |
 
 ---

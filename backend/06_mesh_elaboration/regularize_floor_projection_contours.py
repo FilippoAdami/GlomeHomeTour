@@ -153,7 +153,8 @@ def _segments_intersect(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarr
 
 
 def _validate_polygon(points: np.ndarray, expected_count: int, original_area: float) -> None:
-    assert len(points) == expected_count, "Contour segment count changed during regularization"
+    if len(points) != expected_count:
+        raise ValueError("Contour segment count changed during regularization")
     if not np.isfinite(points).all() or abs(_signed_area(points)) <= 1e-6:
         raise ValueError("Regularized contour is degenerate")
     if np.sign(_signed_area(points)) != np.sign(original_area):
@@ -215,7 +216,10 @@ def _clean_aligned_contour(points: np.ndarray) -> tuple[np.ndarray, dict]:
     if footprint.geom_type != "Polygon" or footprint.interiors:
         raise ValueError("Aligned wall contour cleanup must produce one hole-free polygon")
     errors = _parallel_segment_clearance_errors(np.asarray(footprint.exterior.coords[:-1]))
-    while errors:
+    for iteration in range(16):
+        if not errors:
+            break
+        previous = footprint
         opened = footprint.buffer(-MIN_CONTOUR_SEGMENT_M / 2, join_style=2).buffer(
             MIN_CONTOUR_SEGMENT_M / 2, join_style=2
         )
@@ -223,13 +227,22 @@ def _clean_aligned_contour(points: np.ndarray) -> tuple[np.ndarray, dict]:
         if not parts:
             raise ValueError("10 cm parallel-segment cleanup removed the entire floor contour")
         removed_components += len(parts) - 1
-        footprint = max(parts, key=lambda part: part.area)
+        candidate = max(parts, key=lambda part: part.area)
+        if candidate.equals(previous) and iteration >= 1:
+            closed = previous.buffer(MIN_CONTOUR_SEGMENT_M / 2, join_style=2).buffer(
+                -MIN_CONTOUR_SEGMENT_M / 2, join_style=2
+            )
+            closed_parts = polygons(closed)
+            if closed_parts:
+                candidate = max(closed_parts, key=lambda part: part.area)
         footprint = regularize_orthogonal_footprint(
-            footprint, MIN_CONTOUR_SEGMENT_M, tolerance=0.02
+            candidate, MIN_CONTOUR_SEGMENT_M, tolerance=0.02
         )
         if footprint.geom_type != "Polygon" or footprint.interiors:
             raise ValueError("10 cm parallel-segment cleanup must leave one hole-free polygon")
         errors = _parallel_segment_clearance_errors(np.asarray(footprint.exterior.coords[:-1]))
+        if footprint.equals(previous):
+            break
     report = {
         "minimum_parallel_segment_gap_m": MIN_CONTOUR_SEGMENT_M,
         "flagged_parallel_segment_pairs": flagged_errors,
@@ -374,10 +387,14 @@ def run(instances_dir: Path) -> Path:
             }
             records.append(record)
 
-    grouped: dict[int, list[dict]] = {}
+    wall_manifest_path = instances_dir / "wall_planes_manifest.json"
+    wall_manifest = json.loads(wall_manifest_path.read_text()) if wall_manifest_path.is_file() else {}
+    independent_levels = bool(wall_manifest.get("floor_projected_closure"))
+    grouped = {}
     for record in records:
-        area_id = record["area"].get("area_id")
-        grouped.setdefault(int(area_id), []).append(record)
+        area_id = int(record["area"]["area_id"])
+        key = (record["level"], area_id) if independent_levels else area_id
+        grouped.setdefault(key, []).append(record)
     for group in grouped.values():
         _regularize_group(group)
 
@@ -424,6 +441,7 @@ def run(instances_dir: Path) -> Path:
             area["regularized_holes_overlay_image"] = holes_name
             area["regularized_hole_detection"] = hole_metrics
             area["contour_regularization"] = {
+                "cross_level_alignment": "independent_floor_projection" if independent_levels else "matched",
                 "method": "one-to-one segment matching by facing, orientation, and finite-segment distance; matched edges use the outermost shared line, then short aligned jogs are removed",
                 "reference_level": record["reference"]["level"],
                 "reference_area_id": int(record["reference"]["area"]["area_id"]),

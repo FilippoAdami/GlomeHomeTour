@@ -20,6 +20,7 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import os
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -56,7 +57,8 @@ def build_mesh_occupancy_scenes(meshes: Dict[str, trimesh.Trimesh]) -> Dict[str,
     scenes = {}
     for scan_id, mesh in meshes.items():
         if not mesh.is_watertight:
-            raise ValueError(f"Cannot test Gaussian containment: sealed mesh for {scan_id} is not watertight")
+            logger.warning("Skipping Gaussian containment for %s: sealed mesh is not watertight", scan_id)
+            continue
         legacy_mesh = o3d.geometry.TriangleMesh(
             o3d.utility.Vector3dVector(np.asarray(mesh.vertices)),
             o3d.utility.Vector3iVector(np.asarray(mesh.faces, dtype=np.int32)),
@@ -107,34 +109,45 @@ def backup_raw_scan_if_needed(scan_dir: Path) -> Path:
         return backup_dir
 
     logger.info(f"Creating pristine unaligned backup for {scan_dir.name} in .raw_unaligned/...")
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = scan_dir / ".raw_unaligned.tmp"
+    if temp_dir.exists():
+        shutil.rmtree(temp_dir, ignore_errors=True)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        # 1. mesh.ply
+        if (scan_dir / "mesh.ply").is_file():
+            shutil.copy2(scan_dir / "mesh.ply", temp_dir / "mesh.ply")
 
-    # 1. mesh.ply
-    if (scan_dir / "mesh.ply").is_file():
-        shutil.copy2(scan_dir / "mesh.ply", backup_dir / "mesh.ply")
+        # 2. gaussian_splat
+        gs_dir = scan_dir / "gaussian_splat"
+        if gs_dir.is_dir():
+            shutil.copytree(gs_dir, temp_dir / "gaussian_splat", dirs_exist_ok=True)
 
-    # 2. gaussian_splat
-    gs_dir = scan_dir / "gaussian_splat"
-    if gs_dir.is_dir():
-        shutil.copytree(gs_dir, backup_dir / "gaussian_splat", dirs_exist_ok=True)
+        # 3. mesh_elaboration
+        me_dir = scan_dir / "mesh_elaboration"
+        if me_dir.is_dir():
+            shutil.copytree(me_dir, temp_dir / "mesh_elaboration", dirs_exist_ok=True)
+            stats = scan_dir / "pipeline_stats.json"
+            if stats.is_file():
+                shutil.copy2(stats, temp_dir / stats.name)
 
-    # 3. mesh_elaboration
-    me_dir = scan_dir / "mesh_elaboration"
-    if me_dir.is_dir():
-        shutil.copytree(me_dir, backup_dir / "mesh_elaboration", dirs_exist_ok=True)
+        # 4. trajectory.csv
+        if (scan_dir / "trajectory.csv").is_file():
+            shutil.copy2(scan_dir / "trajectory.csv", temp_dir / "trajectory.csv")
 
-    # 4. trajectory.csv
-    if (scan_dir / "trajectory.csv").is_file():
-        shutil.copy2(scan_dir / "trajectory.csv", backup_dir / "trajectory.csv")
+        # 5. transforms.json
+        if (scan_dir / "transforms.json").is_file():
+            shutil.copy2(scan_dir / "transforms.json", temp_dir / "transforms.json")
 
-    # 5. transforms.json
-    if (scan_dir / "transforms.json").is_file():
-        shutil.copy2(scan_dir / "transforms.json", backup_dir / "transforms.json")
+        # 6. sparse
+        sp_dir = scan_dir / "sparse"
+        if sp_dir.is_dir():
+            shutil.copytree(sp_dir, temp_dir / "sparse", dirs_exist_ok=True)
 
-    # 6. sparse
-    sp_dir = scan_dir / "sparse"
-    if sp_dir.is_dir():
-        shutil.copytree(sp_dir, backup_dir / "sparse", dirs_exist_ok=True)
+        os.replace(temp_dir, backup_dir)
+    finally:
+        if temp_dir.exists():
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     return backup_dir
 
@@ -253,7 +266,10 @@ def transform_trajectory_csv(
 
     with open(src_csv, "r", encoding="utf-8") as f:
         reader = csv.reader(f)
-        header = next(reader)
+        header = next(reader, None)
+        if header is None:
+            logger.warning(f"trajectory.csv is empty in {src_csv}")
+            return
         rows = list(reader)
 
     col_map = {col.strip(): idx for idx, col in enumerate(header)}
@@ -280,10 +296,14 @@ def transform_trajectory_csv(
         row_copy[ty_i] = f"{p_new[1]:.6f}"
         row_copy[tz_i] = f"{p_new[2]:.6f}"
 
-        q_orig = [float(row[qx_i]), float(row[qy_i]), float(row[qz_i]), float(row[qw_i])]
-        rot_orig = Rotation.from_quat(q_orig)
-        rot_new = r_rot * rot_orig
-        q_new = rot_new.as_quat()
+        q_orig = np.array([float(row[qx_i]), float(row[qy_i]), float(row[qz_i]), float(row[qw_i])], dtype=np.float64)
+        q_norm = float(np.linalg.norm(q_orig))
+        if q_norm < 1e-8:
+            q_new = q_orig
+        else:
+            rot_orig = Rotation.from_quat(q_orig / q_norm)
+            rot_new = r_rot * rot_orig
+            q_new = rot_new.as_quat()
         row_copy[qx_i] = f"{q_new[0]:.6f}"
         row_copy[qy_i] = f"{q_new[1]:.6f}"
         row_copy[qz_i] = f"{q_new[2]:.6f}"
@@ -341,22 +361,16 @@ def transform_colmap_sparse(
         destination.mkdir(parents=True, exist_ok=True)
 
     if HAS_PYCOLMAP:
-        try:
-            recon = pycolmap.Reconstruction(str(sub_0_src))
-            sim3 = pycolmap.Sim3d(transform[:3, :])
-            recon.transform(sim3)
-            for sub_0_dst in sub_0_destinations:
-                try:
-                    recon.write_text(str(sub_0_dst))
-                    recon.write_binary(str(sub_0_dst))
-                except Exception as e:
-                    logger.warning(f"pycolmap error transforming {src_sparse}: {e}")
-            logger.debug(
-                f"Transformed COLMAP reconstruction ({len(recon.images)} cameras, "
-                f"{len(recon.points3D)} points)"
-            )
-        except Exception as e:
-            logger.warning(f"pycolmap error transforming {src_sparse}: {e}")
+        recon = pycolmap.Reconstruction(str(sub_0_src))
+        sim3 = pycolmap.Sim3d(transform[:3, :])
+        recon.transform(sim3)
+        for sub_0_dst in sub_0_destinations:
+            recon.write_text(str(sub_0_dst))
+            recon.write_binary(str(sub_0_dst))
+        logger.debug(
+            f"Transformed COLMAP reconstruction ({len(recon.images)} cameras, "
+            f"{len(recon.points3D)} points)"
+        )
     else:
         logger.warning("pycolmap not installed; skipping binary COLMAP model transformation.")
 

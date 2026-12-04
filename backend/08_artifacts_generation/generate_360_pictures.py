@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import gc
 import json
 import hashlib
 import logging
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import time
@@ -43,20 +45,30 @@ def mesh_scene(vertices, faces):
     return scene
 
 
-def optical_environment(alignment_dir, scan_ids, regions):
+def optical_environment(alignment_dir, scan_ids, regions, failures=None):
     from panorama_rendering import panel_faces
 
     vertices_all, faces_all, colors_all = [], [], []
     hashes, vertex_offset = {}, 0
     for scan_id in scan_ids:
         path = alignment_dir / "scans" / scan_id / "mesh.ply"
-        vertices, faces, colors = _read_mesh(path)
+        try:
+            vertices, faces, colors = _read_mesh(path)
+            digest = _hash(path)
+        except (OSError, ValueError) as error:
+            if failures is None:
+                raise
+            LOGGER.warning("Omitting %s from panorama panel optics: %s", scan_id, error)
+            failures.append({"scan_id": scan_id, "stage": "panel_optics", "error": str(error)})
+            continue
         types, _ = panel_faces(scan_id, vertices, faces, regions)
         vertices_all.append(vertices)
         faces_all.append(faces[types == 0] + vertex_offset)
         colors_all.append(colors)
         vertex_offset += len(vertices)
-        hashes[str(path)] = _hash(path)
+        hashes[str(path)] = digest
+    if not vertices_all:
+        return (None, np.empty((0, 3), np.uint32), np.empty((0, 3), np.uint8)), hashes
     vertices = np.concatenate(vertices_all)
     faces = np.concatenate(faces_all)
     colors = np.concatenate(colors_all)
@@ -343,7 +355,11 @@ def slice_targets(level, scan_id, alignment_dir, floor_records, scale=1.0):
     if not path.is_absolute():
         path = alignment_dir / path
     vertices, faces, _ = _read_mesh(path)
-    counts = [int(row["sealed"]["output_triangles"]) for row in level["scans"]]
+    counts = [
+        0 if row.get("output_status") == "not_present_on_floor_level" and "sealed" not in row
+        else int(row["sealed"]["output_triangles"])
+        for row in level["scans"]
+    ]
     if sum(counts) != len(faces) or any(n < 0 for n in counts):
         raise ValueError("Floor-slice face counts disagree with the ownership manifest")
     index = next(i for i, row in enumerate(level["scans"]) if row["scan_id"] == scan_id)
@@ -409,12 +425,21 @@ def source_surface_support(scan_dir, alignment_dir, transform, cameras):
             score = score.cpu().numpy()
             for c, row in zip(batch, score):
                 scores[all_indices[c["image_id"]]] = row * c["quality"]["factor"]
+    ray_count = renderer.ray_count
+    del renderer
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
     images_digest = hashlib.sha256()
     for camera in cameras:
         images_digest.update(camera["image_name"].encode())
         images_digest.update(bytes.fromhex(_hash(Path(camera["source_image"]))))
     return samples, scores, {"accepted_images": len(accepted), "excluded_images": len(excluded),
-                             "sample_count": SURFACE_SAMPLES, "ray_count": renderer.ray_count,
+                             "sample_count": SURFACE_SAMPLES, "ray_count": ray_count,
                              "acquisition_mesh_sha256": _hash(raw),
                              "acquired_image_set_sha256": images_digest.hexdigest()}
 
@@ -730,7 +755,26 @@ def publish(staged, target):
 
 
 def process_scan(scan_id, transform, alignment_dir, metadata, slice_manifest, output_dir, width,
-                optical_geometry, optical_environment_hashes):
+                 optical_geometry, optical_environment_hashes):
+    model_holder = []
+    try:
+        return _process_scan_impl(
+            scan_id, transform, alignment_dir, metadata, slice_manifest, output_dir, width,
+            optical_geometry, optical_environment_hashes, _model_holder=model_holder,
+        )
+    finally:
+        model_holder.clear()
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
+
+
+def _process_scan_impl(scan_id, transform, alignment_dir, metadata, slice_manifest, output_dir, width,
+                       optical_geometry, optical_environment_hashes, _model_holder=None):
     from panorama_rendering import load_gaussians, render_gaussian_panorama, render_mesh_panorama, inspect_panel_materials, panel_faces
 
     started = time.perf_counter()
@@ -774,6 +818,28 @@ def process_scan(scan_id, transform, alignment_dir, metadata, slice_manifest, ou
         all_floor_scene.add_triangles(o3d.core.Tensor(v.astype(np.float32)), o3d.core.Tensor(f.astype(np.uint32)))
     camera_rays = np.column_stack((centers, np.tile([0, -1, 0], (len(centers), 1)))).astype(np.float32)
     camera_floors = all_floor_scene.cast_rays(o3d.core.Tensor(camera_rays))["geometry_ids"].numpy()
+    invalid_mask = camera_floors == o3d.t.geometry.RaycastingScene.INVALID_ID
+    if np.any(invalid_mask):
+        max_xz_fallback = 0.50 * policy["distance_scale"]
+        for cam_idx in np.flatnonzero(invalid_mask):
+            cam_pos = centers[cam_idx]
+            best_score = None
+            best_group = None
+            for g_idx, (fv, _) in enumerate(floor_geometries):
+                if not len(fv):
+                    continue
+                xz_dist = float(np.linalg.norm(fv[:, [0, 2]] - cam_pos[[0, 2]], axis=1).min())
+                if xz_dist > max_xz_fallback:
+                    continue
+                floor_y_val = float(fv[:, 1].mean())
+                if floor_y_val > cam_pos[1] + 0.10 * policy["distance_scale"]:
+                    continue
+                score = (round(max(0.0, cam_pos[1] - floor_y_val), 3), xz_dist)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_group = g_idx
+            if best_group is not None:
+                camera_floors[cam_idx] = best_group
     _finish_timing(timings, scan_id, stage, tick)
 
     stage = "measure_source_surface_support"
@@ -793,6 +859,8 @@ def process_scan(scan_id, transform, alignment_dir, metadata, slice_manifest, ou
         secondary_scene, secondary_faces, panel_optical_colors = optical_geometry
         panel_optics = (panel_types, secondary_scene, secondary_faces, max(0.001 * policy["distance_scale"], 1e-6))
     model = load_gaussians(splat_path, transform)
+    if _model_holder is not None:
+        _model_holder.append(model)
     provenance = {"mesh": str(mesh_path), "mesh_sha256": _hash(mesh_path),
                   "sealed_gaussians": str(splat_path), "sealed_gaussians_sha256": _hash(splat_path),
                   "pose_lineage": lineage, "panel_materials": panel_materials,
@@ -962,10 +1030,24 @@ def process_scan(scan_id, transform, alignment_dir, metadata, slice_manifest, ou
         finally:
             if staged.exists():
                 shutil.rmtree(staged)
+    if _model_holder is not None:
+        _model_holder.clear()
     del model
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
     _finish_timing(timings, scan_id, "process_floors", floor_processing_tick)
     return {"scan_id": scan_id, "floors": results, "timings_seconds": timings,
             "elapsed_seconds": time.perf_counter() - started}
+
+
+def _scan_sort_key(scan_id: str) -> tuple[int, int, str]:
+    match = re.fullmatch(r"scan_(\d+)", str(scan_id))
+    return (0, int(match.group(1)), str(scan_id)) if match else (1, 0, str(scan_id))
 
 
 def generate_360_pictures(alignment_dir=DEFAULT_ALIGNMENT_DIR, output_dir=None, width=4096):
@@ -979,10 +1061,13 @@ def generate_360_pictures(alignment_dir=DEFAULT_ALIGNMENT_DIR, output_dir=None, 
         raise RuntimeError("Gaussian panorama rendering requires the configured CUDA/ROCm GPU")
     plan_dir = scene_dir / "artifacts" / "Generate Floor Plans"
     plan_manifest = json.loads((plan_dir / "generate_floor_plans_manifest.json").read_text())
-    if plan_manifest["macro_step_status"] != "complete":
-        raise ValueError("Generate Floor Plans must complete before generating 360 pictures")
     metadata_path = plan_dir / "floor_level_metadata.json"
     slices_path = plan_dir / "floor_level_meshes" / "floor_level_meshes_manifest.json"
+    if plan_manifest["macro_step_status"] not in {"complete", "partial"} and (
+        plan_manifest["macro_step_status"] != "failed"
+        or plan_manifest.get("floor_level_mesh_manifest") != str(slices_path)
+    ):
+        raise ValueError("Generate Floor Plans must publish floor meshes before generating 360 pictures")
     transforms_path = alignment_dir / "stats" / "aligned_scans_transforms.json"
     panel_manifest_path = alignment_dir / "stats" / "phase07_region_replacements.json"
     metadata = json.loads(metadata_path.read_text())
@@ -995,7 +1080,7 @@ def generate_360_pictures(alignment_dir=DEFAULT_ALIGNMENT_DIR, output_dir=None, 
     output_dir.mkdir(parents=True, exist_ok=True)
     setup_elapsed = round(time.perf_counter() - started, 3)
     LOGGER.info("Starting %s for %d scans at %d px", MACRO, len(transforms), width)
-    scan_ids = sorted(transforms)
+    scan_ids = sorted(transforms, key=_scan_sort_key)
     for scan_id in scan_ids:
         if Path(scan_id).name != scan_id or not scan_id.startswith("scan_"):
             raise ValueError(f"Invalid scan identity: {scan_id}")
@@ -1003,12 +1088,12 @@ def generate_360_pictures(alignment_dir=DEFAULT_ALIGNMENT_DIR, output_dir=None, 
         if panel_manifest_path.is_file() else []
     has_panels = any(region.get("class") in {"mirror", "window"} and region.get("sealed_panels")
                      for region in panel_regions)
+    scans, failures = [], []
     if has_panels:
-        optical_geometry, optical_hashes = optical_environment(alignment_dir, scan_ids, panel_regions)
+        optical_geometry, optical_hashes = optical_environment(alignment_dir, scan_ids, panel_regions, failures)
     else:
         optical_geometry, optical_hashes = (None, np.empty((0, 3), np.uint32),
                                              np.empty((0, 3), np.uint8)), {}
-    scans, failures = [], []
     source_paths = [metadata_path, slices_path, transforms_path]
     if panel_manifest_path.is_file():
         source_paths.append(panel_manifest_path)
@@ -1038,6 +1123,10 @@ def generate_360_pictures(alignment_dir=DEFAULT_ALIGNMENT_DIR, output_dir=None, 
             failures.append({"scan_id": scan_id, "error": str(error), "previous_outputs_preserved": True,
                              "timings_seconds": {"process_scan": round(time.perf_counter() - scan_started, 3)},
                              "elapsed_seconds": time.perf_counter() - scan_started})
+        finally:
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         manifest["elapsed_seconds"] = time.perf_counter() - started
         manifest["timings_seconds"]["scan_processing"] = round(time.perf_counter() - scan_processing_started, 3)
         temporary = output_dir / ".generate_360_pictures_manifest.json.tmp"
@@ -1046,9 +1135,17 @@ def generate_360_pictures(alignment_dir=DEFAULT_ALIGNMENT_DIR, output_dir=None, 
 
     summary_started = time.perf_counter()
     floors = [f for scan in scans for f in scan["floors"] if f["status"] != "failed"]
-    manifest["macro_step_status"] = ("failed" if failures else
-                                      "complete" if floors and all(f["status"] == "complete" for f in floors) else "partial")
     manifest["point_count"] = sum(f["point_count"] for f in floors)
+    if manifest["point_count"] == 0:
+        manifest["macro_step_status"] = "failed"
+    elif failures or any(f["status"] != "complete" for f in floors):
+        manifest["macro_step_status"] = "partial"
+    else:
+        manifest["macro_step_status"] = "complete"
+    manifest["coverage_only_limited"] = (
+        manifest["macro_step_status"] == "partial" and not failures
+        and all(f["status"] in {"complete", "coverage_limited"} and f["point_count"] > 0 for f in floors)
+    )
     manifest["elapsed_seconds"] = time.perf_counter() - started
     per_level = defaultdict(list)
     for floor in floors:
@@ -1068,12 +1165,12 @@ def generate_360_pictures(alignment_dir=DEFAULT_ALIGNMENT_DIR, output_dir=None, 
     return manifest
 
 
-def main():
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--alignment-dir", type=Path, default=DEFAULT_ALIGNMENT_DIR)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--width", type=int, default=4096, help="Equirectangular width; height is half this value")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     _, _, output_dir = _resolve_paths(args.alignment_dir, args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1089,7 +1186,7 @@ def main():
     finally:
         root_logger.removeHandler(file_handler)
         file_handler.close()
-    return 0 if result["macro_step_status"] == "complete" else 1
+    return 0 if result["macro_step_status"] == "complete" or result.get("coverage_only_limited") else 1
 
 
 if __name__ == "__main__":

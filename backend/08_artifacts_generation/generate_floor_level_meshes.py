@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 from pathlib import Path
 
 import numpy as np
-from plyfile import PlyData
+from plyfile import PlyData, PlyParseError
 from scipy.spatial import cKDTree, Delaunay, QhullError
 
 
@@ -26,10 +27,13 @@ DEFAULT_ALIGNMENT_DIR = Path(__file__).resolve().parents[1] / "current_scene" / 
 
 
 def _read_mesh(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    ply = PlyData.read(str(path), mmap="r", known_list_len={"face": {"vertex_indices": 3}})
-    vertex_data = ply["vertex"].data
-    vertices = np.column_stack([vertex_data[name] for name in ("x", "y", "z")]).astype(np.float32)
-    face_data = np.asarray(ply["face"].data["vertex_indices"])
+    try:
+        ply = PlyData.read(str(path), mmap="r", known_list_len={"face": {"vertex_indices": 3}})
+        vertex_data = ply["vertex"].data
+        vertices = np.column_stack([vertex_data[name] for name in ("x", "y", "z")]).astype(np.float32)
+        face_data = np.asarray(ply["face"].data["vertex_indices"])
+    except (PlyParseError, KeyError, ValueError) as error:
+        raise ValueError(f"Invalid triangle mesh {path}: {error}") from error
     if face_data.ndim != 2 or face_data.shape[1] != 3:
         raise ValueError(f"Expected triangle faces in {path}")
     faces = face_data.astype(np.int32, copy=True)
@@ -127,12 +131,19 @@ def _matched_source_faces(
     transform: np.ndarray,
     target_tree: cKDTree,
     target_triangles: np.ndarray,
+    unreadable_sources: list[str] | None = None,
 ) -> tuple[np.ndarray, int, int]:
     result = np.zeros(len(faces), dtype=bool)
     source_triangle_count = 0
     matched_source_count = 0
     for source_path in source_paths:
-        source_vertices, source_faces, _ = _read_mesh(source_path)
+        try:
+            source_vertices, source_faces, _ = _read_mesh(source_path)
+        except (OSError, ValueError):
+            if unreadable_sources is None:
+                raise
+            unreadable_sources.append(str(source_path))
+            continue
         source_vertices = source_vertices @ transform[:3, :3].T + transform[:3, 3]
         source_triangles = source_vertices[source_faces]
         source_triangle_count += len(source_faces)
@@ -175,20 +186,35 @@ def _ceiling_ownership_masks(
     segmentation_dir = scene_dir / scan_id / "segmentation"
     object_paths = _instance_paths(segmentation_dir, "object")
     wall_paths = _instance_paths(segmentation_dir, "wall")
-    if not object_paths or not wall_paths:
-        raise FileNotFoundError(
-            f"Ceiling ownership needs Phase 05 object and wall instance PLYs for {scan_id} in {segmentation_dir}"
-        )
 
     centers, _ = _face_geometry(vertices, faces)
     tree = cKDTree(centers)
     triangles = vertices[faces]
-    object_mask, object_source_count, object_matched_count = _matched_source_faces(
-        faces, object_paths, transform, tree, triangles,
-    )
-    wall_mask, wall_source_count, wall_matched_count = _matched_source_faces(
-        faces, wall_paths, transform, tree, triangles,
-    )
+    unreadable_sources = []
+    if object_paths:
+        object_mask, object_source_count, object_matched_count = _matched_source_faces(
+            faces, object_paths, transform, tree, triangles, unreadable_sources,
+        )
+    else:
+        logging.getLogger(__name__).warning(
+            "No Phase 05 object instance PLYs for %s in %s; using empty object ownership mask",
+            scan_id, segmentation_dir,
+        )
+        object_mask = np.zeros(len(faces), dtype=bool)
+        object_source_count = 0
+        object_matched_count = 0
+    if wall_paths:
+        wall_mask, wall_source_count, wall_matched_count = _matched_source_faces(
+            faces, wall_paths, transform, tree, triangles, unreadable_sources,
+        )
+    else:
+        logging.getLogger(__name__).warning(
+            "No Phase 05 wall instance PLYs for %s in %s; using empty wall ownership mask",
+            scan_id, segmentation_dir,
+        )
+        wall_mask = np.zeros(len(faces), dtype=bool)
+        wall_source_count = 0
+        wall_matched_count = 0
     return object_mask, wall_mask, {
         "object_source_triangles": object_source_count,
         "object_source_triangles_matched": object_matched_count,
@@ -196,6 +222,7 @@ def _ceiling_ownership_masks(
         "wall_source_triangles": wall_source_count,
         "wall_source_triangles_matched": wall_matched_count,
         "wall_mesh_faces_matched": int(wall_mask.sum()),
+        "unreadable_sources": unreadable_sources,
     }
 
 
@@ -488,7 +515,7 @@ def _clip_and_color(
             crossing_faces.append([base, base + index, base + index + 1])
             crossing_gray_flags.append(gray_faces[face_id])
 
-    if crossing_vertices:
+    if crossing_faces:
         out_vertices = np.concatenate((out_vertices, np.asarray(crossing_vertices, dtype=np.float32)), axis=0)
         out_colors = np.concatenate((out_colors, np.asarray(crossing_colors, dtype=np.uint8)), axis=0)
         out_faces = np.concatenate((out_faces, np.asarray(crossing_faces, dtype=np.int32)), axis=0)
@@ -531,6 +558,17 @@ def _clip_and_color(
         "max_signed_distance_to_ceiling_m": max_cut_distance,
         "protected_near_ceiling_triangles": int(protected.sum()) if ceiling_plane is not None else 0,
     }
+
+
+def _clip_for_floor(vertices, faces, colors, remove_faces, ceiling_plane, floor_plane,
+                    preserve_faces=None, *, filter_elongated=True):
+    result = _clip_and_color(vertices, faces, colors, remove_faces, ceiling_plane, floor_plane,
+                             preserve_faces, filter_elongated)
+    if not len(result[1]):
+        result = _clip_and_color(vertices, faces, colors, np.zeros(len(faces), dtype=bool),
+                                 None, floor_plane, filter_elongated=False)
+        result[3]["cut_fallback"] = "empty_cut_retained_unclipped_scan"
+    return result
 
 
 def _merge_parts(parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -621,10 +659,7 @@ def generate_floor_level_meshes(
                               for item in group), name),
     )
     floor_scan_ids = {scan_id for scans in grouped_floors.values() for scan_id in scans}
-    aligned_scan_ids = {path.parent.name for path in (alignment_dir / "scans").glob("scan_*/mesh.ply")}
-    missing_floor_scans = aligned_scan_ids - floor_scan_ids
-    if missing_floor_scans:
-        raise ValueError(f"Aligned sealed scans have no classified floor plane: {sorted(missing_floor_scans)}")
+    aligned_scan_ids = {path.name for path in (alignment_dir / "scans").glob("scan_*") if path.is_dir()}
     scan_order = sorted(
         aligned_scan_ids,
         key=lambda scan_id: (
@@ -642,6 +677,8 @@ def generate_floor_level_meshes(
         "max_triangle_aspect_ratio": MAX_TRIANGLE_ASPECT_RATIO,
         "near_ceiling_triangle_filter_depth_m": NEAR_CEILING_TRIANGLE_DEPTH_M,
         "max_near_ceiling_triangle_aspect_ratio": MAX_NEAR_CEILING_TRIANGLE_ASPECT_RATIO,
+        "omitted_scans": {scan_id: "No classified floor plane"
+                          for scan_id in scan_order if scan_id not in floor_scan_ids},
         "levels": [],
     }
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -661,6 +698,8 @@ def generate_floor_level_meshes(
             grouped_floors[level_name].items(),
             key=lambda item: (int(item[0].split("_")[-1]) if item[0].split("_")[-1].isdigit() else 10**9, item[0]),
         ):
+            if scan_id in manifest["omitted_scans"]:
+                continue
             floor_normal, floor_offset, floor_elevation = _plane_group(floor_records)
             ceilings = [item for item in grouped_ceilings.get((scan_id, level_name), [])
                         if item["mean_elevation_m"] > floor_elevation]
@@ -670,11 +709,13 @@ def generate_floor_level_meshes(
 
             regularized_path = alignment_dir / "scans" / scan_id / "mesh_elaboration" / "complete.ply"
             sealed_path = alignment_dir / "scans" / scan_id / "mesh.ply"
-            if not regularized_path.is_file() or not sealed_path.is_file():
-                raise FileNotFoundError(f"Missing aligned mesh for {scan_id}: {regularized_path} or {sealed_path}")
-
-            reg_vertices, reg_faces, reg_colors = _read_mesh(regularized_path)
-            sealed_vertices, sealed_faces, sealed_colors = _read_mesh(sealed_path)
+            try:
+                reg_vertices, reg_faces, reg_colors = _read_mesh(regularized_path)
+                sealed_vertices, sealed_faces, sealed_colors = _read_mesh(sealed_path)
+            except (OSError, ValueError) as error:
+                logging.getLogger(__name__).warning("Omitting %s from floor slices: %s", scan_id, error)
+                manifest["omitted_scans"][scan_id] = str(error)
+                continue
             reg_ceiling_mask = np.zeros(len(reg_faces), dtype=bool)
             sealed_ceiling_mask = np.zeros(len(sealed_faces), dtype=bool)
             reg_ceiling_info = {"source_triangles": 0, "matched_triangles": 0, "unmatched_triangles": 0}
@@ -700,6 +741,11 @@ def generate_floor_level_meshes(
                     sealed_vertices, sealed_faces, ceiling_plane, object_mask, wall_mask,
                 )
                 ownership_info.update(ownership_source_info)
+                if ownership_source_info.get("unreadable_sources") or not (object_mask | wall_mask).any():
+                    # The ceiling plane still supplies a cut. Missing ownership is not evidence for extra removal.
+                    ownership_remove[:] = False
+                    ownership_info["unassigned_non_border_triangles_removed"] = 0
+                    ownership_info["unassigned_removal_skipped"] = "missing_or_incomplete_ownership_support"
                 sealed_remove_mask = sealed_ceiling_mask | ownership_remove
                 sealed_remove_mask &= ~preserve_faces
             else:
@@ -712,11 +758,11 @@ def generate_floor_level_meshes(
                 }
                 sealed_remove_mask = sealed_ceiling_mask
 
-            reg_result = _clip_and_color(
+            reg_result = _clip_for_floor(
                 reg_vertices, reg_faces, reg_colors, reg_ceiling_mask,
                 ceiling_plane, level_floor_plane, filter_elongated=False,
             )
-            sealed_result = _clip_and_color(
+            sealed_result = _clip_for_floor(
                 sealed_vertices, sealed_faces, sealed_colors, sealed_remove_mask,
                 ceiling_plane, level_floor_plane, preserve_faces,
             )
@@ -746,10 +792,18 @@ def generate_floor_level_meshes(
                 },
             }
 
+        if not current_scan_records:
+            continue
+        generated_scan_ids = set(current_scan_records)
         for scan_id in scan_order:
             if scan_id not in current_scan_records:
                 if scan_id not in regularized_parts_by_scan or scan_id not in sealed_parts_by_scan:
-                    raise ValueError(f"No earlier floor output is available to carry forward {scan_id}")
+                    # Scan starts on a higher floor level (e.g., +1) and is not yet present on this level.
+                    current_scan_records[scan_id] = {
+                        "scan_id": scan_id,
+                        "output_status": "not_present_on_floor_level",
+                    }
+                    continue
                 carried = latest_scan_records[scan_id].copy()
                 recolored_regularized = _clip_and_color(
                     *regularized_parts_by_scan[scan_id],
@@ -770,6 +824,7 @@ def generate_floor_level_meshes(
                     np.zeros(len(carried_mesh[1]), dtype=bool),
                     None,
                     level_floor_plane,
+                    filter_elongated=False,
                     gray_all=True,
                 )
                 sealed_parts_by_scan[scan_id] = recolored[:3]
@@ -781,9 +836,10 @@ def generate_floor_level_meshes(
                 carried["carried_forward_from_floor_level"] = previous_level_name
                 current_scan_records[scan_id] = carried
         scan_records = [current_scan_records[scan_id] for scan_id in scan_order]
-        sealed_parts = [sealed_parts_by_scan[scan_id] for scan_id in scan_order]
+        sealed_parts = [sealed_parts_by_scan[scan_id] for scan_id in scan_order if scan_id in sealed_parts_by_scan]
+        regularized_parts = [regularized_parts_by_scan[scan_id] for scan_id in scan_order if scan_id in regularized_parts_by_scan]
 
-        regularized_mesh = _merge_parts([regularized_parts_by_scan[scan_id] for scan_id in scan_order])
+        regularized_mesh = _merge_parts(regularized_parts)
         sealed_mesh = _merge_parts(sealed_parts)
         name = _safe_name(level_name)
         regularized_output = output_dir / f"floor_{name}_regularized.ply"
@@ -804,7 +860,7 @@ def generate_floor_level_meshes(
                 ),
             ),
             "generated_regularized_scan_ids": [
-                scan_id for scan_id in scan_order if scan_id in grouped_floors[level_name]
+                scan_id for scan_id in scan_order if scan_id in generated_scan_ids
             ],
             "regularized_mesh": _path_label(regularized_output, alignment_dir),
             "regularized_vertex_count": int(len(regularized_mesh[0])),
@@ -814,9 +870,13 @@ def generate_floor_level_meshes(
             "sealed_triangle_count": int(len(sealed_mesh[1])),
             "scans": scan_records,
         })
-        latest_scan_records.update(current_scan_records)
+        for scan_id, rec in current_scan_records.items():
+            if rec.get("output_status") != "not_present_on_floor_level":
+                latest_scan_records[scan_id] = rec
         previous_level_name = level_name
 
+    if not manifest["levels"]:
+        raise ValueError(f"No usable floor slices: {manifest['omitted_scans']}")
     manifest_path = output_dir / "floor_level_meshes_manifest.json"
     temporary_manifest = manifest_path.with_suffix(".json.tmp")
     temporary_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

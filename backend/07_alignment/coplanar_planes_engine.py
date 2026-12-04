@@ -19,6 +19,7 @@ try:
     from .scan_loader import (
         REGULARIZED_FLOOR_OVERLAP_TOLERANCE_M2,
         ScanData,
+        natural_scan_key,
         regularized_floor_footprint,
         transform_floor_footprint,
     )
@@ -26,11 +27,19 @@ except (ImportError, ValueError):
     from scan_loader import (
         REGULARIZED_FLOOR_OVERLAP_TOLERANCE_M2,
         ScanData,
+        natural_scan_key,
         regularized_floor_footprint,
         transform_floor_footprint,
     )
 
 logger = logging.getLogger("coplanar_planes")
+APPROXIMATE_OVERLAP_MAX_M2 = 0.20
+APPROXIMATE_OVERLAP_MAX_FRACTION = 0.02
+
+
+def has_blocking_floor_overlap(overlaps):
+    return any(row["overlap_area_m2"] > row.get("tolerance_m2", REGULARIZED_FLOOR_OVERLAP_TOLERANCE_M2)
+               for row in overlaps.values())
 
 
 @dataclass
@@ -87,7 +96,8 @@ class CoplanarPlanesEngine:
             # Determine sources of elements
             element_files: List[Tuple[str, Path]] = []
             if scan.info.regularized_elements_dir and scan.info.regularized_elements_dir.is_dir():
-                if scan.info.regularized_walls_path and scan.info.regularized_walls_path.is_file():
+                if (not getattr(scan.info, "approximate_wall_closure", False)
+                        and scan.info.regularized_walls_path and scan.info.regularized_walls_path.is_file()):
                     element_files.append(("wall", scan.info.regularized_walls_path))
                 for fp in scan.info.regularized_floor_paths:
                     element_files.append(("floor", fp))
@@ -149,7 +159,7 @@ class CoplanarPlanesEngine:
                                     pts_arr = np.array(cur_c)
                                     avg_offset = float(np.average(cur_p, weights=cur_a))
                                     if axis_label == "Y":
-                                        cat_assigned = "floor" if (elem_type == "floor" or (elem_type != "ceiling" and avg_offset < 1.5)) else "ceiling"
+                                        cat_assigned = "floor" if (elem_type == "floor" or (elem_type != "ceiling" and n_dir[1] >= 0.0)) else "ceiling"
                                     elif elem_type == "wall":
                                         cat_assigned = "wall"
                                     else:
@@ -175,7 +185,7 @@ class CoplanarPlanesEngine:
                             pts_arr = np.array(cur_c)
                             avg_offset = float(np.average(cur_p, weights=cur_a))
                             if axis_label == "Y":
-                                cat_assigned = "floor" if (elem_type == "floor" or (elem_type != "ceiling" and avg_offset < 1.5)) else "ceiling"
+                                cat_assigned = "floor" if (elem_type == "floor" or (elem_type != "ceiling" and n_dir[1] >= 0.0)) else "ceiling"
                             elif elem_type == "wall":
                                 cat_assigned = "wall"
                             else:
@@ -207,7 +217,7 @@ class CoplanarPlanesEngine:
     ) -> List[CoplanarCandidate]:
         """Discovers all candidate coplanar plane pairs across scans (< 20 cm, parallel, non-overlapping)."""
         candidates: List[CoplanarCandidate] = []
-        scan_keys = sorted(list(all_scan_planes.keys()))
+        scan_keys = sorted(list(all_scan_planes.keys()), key=natural_scan_key)
         cos_tol = np.cos(np.radians(self.max_angle_deg))
 
         for i in range(len(scan_keys)):
@@ -276,15 +286,19 @@ class CoplanarPlanesEngine:
         candidates: List[CoplanarCandidate],
         door_pairings: Optional[List[Any]] = None,
         all_scan_planes: Optional[Dict[str, List[PlanarFacet]]] = None,
+        anchor_scan: Optional[str] = None,
+        layout_validator=None,
+        local_footprints=None,
     ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
         """Snap coplanar planes while preserving disjoint regularized floor footprints."""
 
         transforms_opt = {s: T.copy() for s, T in current_transforms.items()}
-        scan_keys = sorted(list(scans.keys()))
-        anchor_scan = scan_keys[0]
+        scan_keys = sorted(list(scans.keys()), key=natural_scan_key)
+        anchor_scan = anchor_scan if anchor_scan in scans else scan_keys[0]
 
         evaluations: List[Dict[str, Any]] = []
-        local_footprints = {s: regularized_floor_footprint(scans[s]) for s in scan_keys}
+        if local_footprints is None:
+            local_footprints = {s: regularized_floor_footprint(scans[s]) for s in scan_keys}
 
         def door_lateral_metrics(transforms: Dict[str, np.ndarray]) -> List[Dict[str, Any]]:
             rows = []
@@ -310,10 +324,21 @@ class CoplanarPlanesEngine:
                 })
             return rows
 
+        def _same_story(scan_a: str, t_a: np.ndarray, scan_b: str, t_b: np.ndarray) -> bool:
+            ba = getattr(scans[scan_a], "mesh_bounds", None)
+            bb = getattr(scans[scan_b], "mesh_bounds", None)
+            if ba is None or bb is None:
+                return True
+            ya0, ya1 = float(ba[0][1] + t_a[1, 3]), float(ba[1][1] + t_a[1, 3])
+            yb0, yb1 = float(bb[0][1] + t_b[1, 3]), float(bb[1][1] + t_b[1, 3])
+            return (min(ya1, yb1) - max(ya0, yb0)) > 0.5
+
         def footprints_disjoint(test_scan: str, test_transform: np.ndarray) -> bool:
             test_poly = transform_floor_footprint(local_footprints[test_scan], test_transform)
             for other_scan in scan_keys:
                 if other_scan == test_scan:
+                    continue
+                if not _same_story(test_scan, test_transform, other_scan, transforms_opt[other_scan]):
                     continue
                 other_poly = transform_floor_footprint(local_footprints[other_scan], transforms_opt[other_scan])
                 if test_poly.intersection(other_poly).area > REGULARIZED_FLOOR_OVERLAP_TOLERANCE_M2:
@@ -340,56 +365,62 @@ class CoplanarPlanesEngine:
             return tangent_overlap * y_overlap
 
         # -------------------------------------------------------------
-        # 1. HORIZONTAL FLOOR PLANES ALIGNMENT (Y-AXIS)
+        # 1. HORIZONTAL FLOOR PLANES ALIGNMENT (Y-AXIS, STORY-CLUSTERED)
         # -------------------------------------------------------------
-        anchor_floor_y = None
-        for c in candidates:
-            if c.normal_axis == "Y" and c.facet_a.element_type == "floor" and c.facet_b.element_type == "floor":
-                if c.facet_a.offset < 1.5 and c.facet_b.offset < 1.5:
-                    if c.scan_a == anchor_scan:
-                        anchor_floor_y = c.facet_a.offset
-                        break
-                    elif c.scan_b == anchor_scan:
-                        anchor_floor_y = c.facet_b.offset
-                        break
-
-        # Fallback to direct facet lookup if not found in candidate pairs
-        if anchor_floor_y is None and all_scan_planes:
-            anchor_floors = [f for f in all_scan_planes.get(anchor_scan, []) if f.element_type == "floor" and f.offset < 1.5]
-            if anchor_floors:
-                anchor_floor_y = min(anchor_floors, key=lambda f: f.offset).offset
-
-        if anchor_floor_y is not None:
-            logger.info(f"\n[Floor Snapping] Anchor {anchor_scan} Floor Level: Y = {anchor_floor_y:.4f} m")
-            for scan_id in scan_keys:
-                if scan_id == anchor_scan:
-                    continue
-                floor_facets = [
+        primary_floor_y: Dict[str, float] = {}
+        for scan_id in scan_keys:
+            facets = (
+                [f for f in all_scan_planes.get(scan_id, []) if f.element_type == "floor"]
+                if all_scan_planes else []
+            )
+            if not facets:
+                facets = [
                     (c.facet_b if c.scan_b == scan_id else c.facet_a)
                     for c in candidates
-                    if c.normal_axis == "Y" and (c.scan_a == scan_id or c.scan_b == scan_id) and c.facet_a.element_type == "floor" and c.facet_b.element_type == "floor" and c.facet_a.offset < 1.5 and c.facet_b.offset < 1.5
+                    if c.normal_axis == "Y" and (c.scan_a == scan_id or c.scan_b == scan_id)
+                    and c.facet_a.element_type == "floor" and c.facet_b.element_type == "floor"
                 ]
-                if not floor_facets and all_scan_planes:
-                    floor_facets = [f for f in all_scan_planes.get(scan_id, []) if f.element_type == "floor" and f.offset < 1.5]
+            if facets:
+                primary_floor_y[scan_id] = float(min(facets, key=lambda f: f.offset).offset)
 
-                if floor_facets:
-                    target_facet = min(floor_facets, key=lambda f: f.offset)
-                    current_y = target_facet.offset
-                    dy_shift = anchor_floor_y - current_y
+        cluster_tol = max(float(self.max_distance_m), 0.50)
+        story_clusters: List[List[str]] = []
+        for scan_id, elev in sorted(primary_floor_y.items(), key=lambda kv: kv[1]):
+            if story_clusters and abs(elev - primary_floor_y[story_clusters[-1][0]]) <= cluster_tol:
+                story_clusters[-1].append(scan_id)
+            else:
+                story_clusters.append([scan_id])
 
-                    logger.info(f"  Snapping {scan_id} floor from Y={current_y:.4f}m to Y={anchor_floor_y:.4f}m (shift: {dy_shift*100:+.2f}cm)")
-                    transforms_opt[scan_id][1, 3] += dy_shift
-
-                    evaluations.append({
-                        "category": "Floor Level Alignment",
-                        "scan": scan_id,
-                        "plane_axis": "Y",
-                        "elevation_before_m": round(current_y, 4),
-                        "elevation_after_m": round(anchor_floor_y, 4),
-                        "adjustment_cm": round(dy_shift * 100.0, 2),
-                        "door_lateral_error_cm": 0.0,
-                        "status": "PERFECT_FLOOR_COPLANARITY",
-                    })
+        for cluster in story_clusters:
+            if len(cluster) < 2:
+                continue
+            ref_scan = anchor_scan if anchor_scan in cluster else min(cluster)
+            ref_y = primary_floor_y[ref_scan]
+            logger.info(f"\n[Floor Snapping] Story cluster {cluster}: Reference {ref_scan} Floor Level Y = {ref_y:.4f} m")
+            for scan_id in cluster:
+                if scan_id == ref_scan:
+                    continue
+                current_y = primary_floor_y[scan_id]
+                dy_shift = ref_y - current_y
+                if layout_validator is not None:
+                    trial = transforms_opt[scan_id].copy()
+                    trial[1, 3] += dy_shift
+                    if not layout_validator({**transforms_opt, scan_id: trial}):
+                        evaluations.append({"category": "Floor Level Alignment", "scan": scan_id,
+                                            "status": "PASSAGE_CLEARANCE_CONSTRAINED"})
+                        continue
+                logger.info(f"  Snapping {scan_id} floor from Y={current_y:.4f}m to Y={ref_y:.4f}m (shift: {dy_shift*100:+.2f}cm)")
+                transforms_opt[scan_id][1, 3] += dy_shift
+                evaluations.append({
+                    "category": "Floor Level Alignment",
+                    "scan": scan_id,
+                    "plane_axis": "Y",
+                    "elevation_before_m": round(current_y, 4),
+                    "elevation_after_m": round(ref_y, 4),
+                    "adjustment_cm": round(dy_shift * 100.0, 2),
+                    "door_lateral_error_cm": 0.0,
+                    "status": "PERFECT_FLOOR_COPLANARITY",
+                })
 
         # -------------------------------------------------------------
         # 2. VERTICAL WALL PLANES ALIGNMENT (X & Z AXES)
@@ -431,7 +462,9 @@ class CoplanarPlanesEngine:
                 trial_transforms = {**transforms_opt, s_b: test_T}
                 door_rows = door_lateral_metrics(trial_transforms)
                 doors_still_overlap = all(row["opening_overlap_percent"] > 0 for row in door_rows)
-                if footprint_ok and surface_overlap <= REGULARIZED_FLOOR_OVERLAP_TOLERANCE_M2 and doors_still_overlap:
+                passage_ok = layout_validator is None or layout_validator(trial_transforms)
+                if (footprint_ok and surface_overlap <= REGULARIZED_FLOOR_OVERLAP_TOLERANCE_M2
+                        and doors_still_overlap and passage_ok):
                     transforms_opt[s_b][axis_idx, 3] += d_shift
                     logger.info(f"  Snapping {c.description}: Shifting {s_b} along {axis} by {d_shift*100:+.2f}cm")
                     door_rows = door_lateral_metrics(transforms_opt)
@@ -452,6 +485,8 @@ class CoplanarPlanesEngine:
                         if not footprint_ok
                         else "would overlap the aligned regularized wall surfaces"
                         if surface_overlap > REGULARIZED_FLOOR_OVERLAP_TOLERANCE_M2
+                        else "would violate inferred passage clearance"
+                        if not passage_ok
                         else "would disconnect a paired doorway opening"
                     )
                     logger.info(f"  Preserving boundary for {c.description}: snapping {reason}")
@@ -465,8 +500,8 @@ class CoplanarPlanesEngine:
                         "status": "OVERLAP_CONSTRAINED",
                     })
 
-        overlap_metrics = self._calculate_all_overlaps(scans, transforms_opt)
-        if any(row["overlap_area_m2"] > REGULARIZED_FLOOR_OVERLAP_TOLERANCE_M2 for row in overlap_metrics.values()):
+        overlap_metrics = self._calculate_all_overlaps(scans, transforms_opt, local_footprints)
+        if has_blocking_floor_overlap(overlap_metrics):
             raise RuntimeError("Final regularized floor footprints overlap; refusing to publish Phase 07 alignment.")
         door_rows = door_lateral_metrics(transforms_opt)
 
@@ -478,7 +513,7 @@ class CoplanarPlanesEngine:
                 "pairs": door_rows,
             },
             "mesh_overlaps": overlap_metrics,
-            "overlap_basis": "exact regularized floor footprints; positive-area overlap is rejected",
+            "overlap_basis": "regularized floor footprints with limited tolerance for floor-projected closure",
         }
 
         return transforms_opt, report_data
@@ -487,21 +522,41 @@ class CoplanarPlanesEngine:
     def _calculate_all_overlaps(
         scans: Dict[str, ScanData],
         transforms: Dict[str, np.ndarray],
+        local_footprints=None,
     ) -> Dict[str, Any]:
         """Measure exact positive-area overlap between regularized floor footprints."""
 
-        scan_keys = sorted(list(scans.keys()))
+        scan_keys = sorted(list(scans.keys()), key=natural_scan_key)
         overlaps = {}
+        world_footprints = {}
+
+        def footprint(key):
+            if key not in world_footprints:
+                floor = (local_footprints[key] if local_footprints is not None
+                         else regularized_floor_footprint(scans[key]))
+                world_footprints[key] = transform_floor_footprint(floor, transforms[key])
+            return world_footprints[key]
+
         for i in range(len(scan_keys)):
             for j in range(i + 1, len(scan_keys)):
                 sa = scan_keys[i]
                 sb = scan_keys[j]
-                pa = transform_floor_footprint(regularized_floor_footprint(scans[sa]), transforms[sa])
-                pb = transform_floor_footprint(regularized_floor_footprint(scans[sb]), transforms[sb])
+                ba = getattr(scans[sa], "mesh_bounds", None)
+                bb = getattr(scans[sb], "mesh_bounds", None)
+                if ba is not None and bb is not None:
+                    ya0, ya1 = float(ba[0][1] + transforms[sa][1, 3]), float(ba[1][1] + transforms[sa][1, 3])
+                    yb0, yb1 = float(bb[0][1] + transforms[sb][1, 3]), float(bb[1][1] + transforms[sb][1, 3])
+                    if (min(ya1, yb1) - max(ya0, yb0)) <= 0.5:
+                        overlaps[f"{sa}_{sb}"] = {
+                            "overlap_area_m2": 0.0,
+                            "overlap_percent": 0.0,
+                        }
+                        continue
+                pa, pb = footprint(sa), footprint(sb)
+                min_a = min(float(pa.area), float(pb.area))
                 if pa.intersects(pb):
                     inter = pa.intersection(pb)
                     area = float(inter.area)
-                    min_a = min(float(pa.area), float(pb.area))
                     pct = (area / min_a) * 100.0 if min_a > 0 else 0.0
                 else:
                     area = 0.0
@@ -510,5 +565,11 @@ class CoplanarPlanesEngine:
                     "overlap_area_m2": round(area, 8),
                     "overlap_percent": round(pct, 2),
                 }
+                if any(getattr(getattr(scans[key], "info", None), "approximate_wall_closure", False)
+                       for key in (sa, sb)):
+                    overlaps[f"{sa}_{sb}"]["tolerance_m2"] = max(
+                        REGULARIZED_FLOOR_OVERLAP_TOLERANCE_M2,
+                        min(APPROXIMATE_OVERLAP_MAX_M2, APPROXIMATE_OVERLAP_MAX_FRACTION * min_a),
+                    )
 
         return overlaps

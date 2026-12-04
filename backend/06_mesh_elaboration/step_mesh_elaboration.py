@@ -59,6 +59,7 @@ def run_pipeline_for_scene(
     skip_texture: bool = False,
     enhance_textures: bool = False,
     only_step: Optional[str] = None,
+    wall_diagnostics_dir: Optional[Path] = None,
 ) -> int:
     source = Path(__file__).resolve().parent
     output = output_dir.absolute()
@@ -73,17 +74,17 @@ def run_pipeline_for_scene(
         extraction_flags.extend(["--segmentation-output", str(segmentation_output.absolute())])
     wall_fit_flags = ["--instances-dir", str(output),
                       "--output", str(output / "wall_enclosing_shell.ply"),
-                      "--manifest-out", str(output / "wall_planes_manifest.json"),
-                      # "--diagnostics-dir", str(
-                      #     Path(scene_mesh).resolve().parent / "mesh_elaboration_diagnostics" / "wall_enclosure"
-                      # )]
-                      ]
+                      "--manifest-out", str(output / "wall_planes_manifest.json")]
+    if wall_diagnostics_dir is not None:
+        wall_fit_flags.extend(["--diagnostics-dir", str(wall_diagnostics_dir.absolute())])
+    if scene_size_file is not None:
+        wall_fit_flags.extend(["--allow-floor-closure", "--scene-size-file", str(scene_size_file.absolute())])
 
     stages = [
         ("extract_structural_meshes", [("extract_structural_meshes", extraction_flags)]),
         ("fit_enclosing_walls", [("enclose_wall_instances", wall_fit_flags)]),
     ]
-    group_floor_flags = ["--instances-dir", str(output)]
+    group_floor_flags = ["--instances-dir", str(output), "--allow-fewer-instances"]
     if scene_size_file is not None:
         group_floor_flags.extend(["--scene-size-file", str(scene_size_file.absolute())])
     floor_substeps = [
@@ -148,6 +149,7 @@ def run_pipeline_for_scene(
         code = 0
         for script_name, flags in substeps:
             previous_argv = sys.argv
+            previous_sys_path = list(sys.path)
             sys.argv = [str(source / f"{script_name}.py"), *flags]
             substep_start = time.perf_counter()
             try:
@@ -159,6 +161,7 @@ def run_pipeline_for_scene(
                 code = 1
             finally:
                 sys.argv = previous_argv
+                sys.path[:] = previous_sys_path
             substep_timings.append({"stage": script_name, "wall_seconds": time.perf_counter() - substep_start, "exit_code": code})
             if code:
                 break
@@ -168,6 +171,8 @@ def run_pipeline_for_scene(
         if output.exists():
             (output / "step06_timings.json").write_text(json.dumps(timings, indent=2) + "\n")
         if code:
+            print(f"Phase 06 substep {substep_timings[-1]['stage']} failed (exit code {code})",
+                  file=sys.stderr)
             return code
     return 0
 
@@ -249,6 +254,10 @@ def main(argv: list[str] | None = None) -> int:
                 only_step=args.only_step,
             )
             elapsed = time.perf_counter() - t0
+            if rc != 0:
+                print(f"Error: Step mesh elaboration failed for scan {scan.name} with exit code {rc}")
+                return rc
+
             if update_pipeline_stats is not None:
                 try:
                     update_pipeline_stats(
@@ -260,10 +269,6 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except Exception:
                     pass
-
-            if rc != 0:
-                print(f"Error: Step mesh elaboration failed for scan {scan.name} with exit code {rc}")
-                return rc
         return 0
 
     # Mode 2: Explicit paths mode (strict requirement check for backward compatibility)

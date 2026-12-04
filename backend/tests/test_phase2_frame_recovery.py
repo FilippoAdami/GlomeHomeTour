@@ -98,6 +98,29 @@ def test_recovery_cache_signature_tracks_phase1_metric_calibration(tmp_path):
     assert before != after
 
 
+def test_recovery_cache_signature_ignores_cloud_completion_metadata(tmp_path):
+    workspace, names, *_ = _write_scan(tmp_path)
+    model = SimpleNamespace(_commit_hash="mock-model")
+    frame_order = {"ordered_frames": [{
+        "image_name": names[4], "status": "colmap_unregistered",
+    }]}
+    manifest_path = workspace / "depth" / "phase2_manifest.json"
+    manifest_path.write_text(json.dumps({
+        "run_signature": "stable-depth-inputs", "cloud_complete": False,
+    }))
+    before = _recovery_signature(
+        workspace, frame_order, workspace / "images", RecoveryConfig(), model,
+    )
+    manifest_path.write_text(json.dumps({
+        "run_signature": "stable-depth-inputs", "cloud_complete": True,
+    }))
+    after = _recovery_signature(
+        workspace, frame_order, workspace / "images", RecoveryConfig(), model,
+    )
+
+    assert before == after
+
+
 def _write_scan(tmp_path):
     workspace = tmp_path / "scan_0"
     image_dir = workspace / "images"
@@ -131,6 +154,14 @@ def _write_scan(tmp_path):
     for name in registered_names:
         pose = camera_poses[name]
         np.save(maps_dir / f"{name[:-4]}.npy", _render_depth(target_depth, K, pose).astype(np.float16))
+    v, u = np.mgrid[:height, :width]
+    target_points = np.column_stack((
+        (u.ravel() - K[0, 2]) * target_depth.ravel() / K[0, 0],
+        (v.ravel() - K[1, 2]) * target_depth.ravel() / K[1, 1],
+        target_depth.ravel(),
+    ))
+    np.savez_compressed(depth_dir / "recovery_view_cloud.npz",
+                        points_world=target_points.astype(np.float32))
 
     (workspace / "transforms.json").write_text(json.dumps({
         "fl_x": K[0, 0], "fl_y": K[1, 1], "cx": K[0, 2], "cy": K[1, 2],
@@ -149,9 +180,11 @@ def test_scan_recovery_reuses_pose_free_prediction_and_writes_only_validated_sid
 
         def __init__(self):
             self.calls = 0
+            self.input_paths = []
 
         def inference(self, paths, **kwargs):
             self.calls += 1
+            self.input_paths.append(list(paths))
             poses = np.stack([np.linalg.inv(camera_poses[path.rsplit("/", 1)[-1]]) for path in paths])
             return SimpleNamespace(
                 extrinsics=poses,
@@ -178,14 +211,20 @@ def test_scan_recovery_reuses_pose_free_prediction_and_writes_only_validated_sid
     )
 
     assert model.calls == 1
+    assert len(model.input_paths[0]) == 5
     assert report["model_reused_from_phase2"] is True
-    assert report["schema_version"] == 2
+    assert report["schema_version"] == 3
     assert report["initial_counts"]["colmap_unregistered_frames"] == 1
     assert report["recovery_status_counts"]["recovered"] == 1
     assert report["attempts"][0]["decision"] == "ACCEPTED"
     assert report["attempts"][0]["pose_valid"] and report["attempts"][0]["depth_valid"]
     assert report["attempts"][0]["lightglue_matches"]["verified_match_count"] == 0
     assert report["metrics"]["da3_inference_calls"] == 1
+    assert len(report["attempts"][0]["selected_anchors"]) == 4
+    assert report["attempts"][0]["window_size"] == 5
+    assert {Path(path).name for path in model.input_paths[0]} == {
+        names[4], *(row["image_name"] for row in report["attempts"][0]["selected_anchors"]),
+    }
     assert report["metrics"]["frame_eligibility"]["dense_cloud_eligible"] == 9
     assert report["metrics"]["runtime"]["attempt_wall_s"]["p95"] > 0
     assert report["attempts"][0]["stage_timings_s"]["validation_and_refinement"] >= 0
@@ -201,6 +240,118 @@ def test_scan_recovery_reuses_pose_free_prediction_and_writes_only_validated_sid
         assert np.allclose(recovered["depth"], target_depth, atol=0.03)
     assert (workspace / "depth" / "poses_da3.npz").is_file()
     assert (workspace / "depth" / "depth_maps" / "frame_00000.npy").is_file()
+
+
+def test_recovery_retries_a_different_four_anchor_batch_after_depth_rejection(tmp_path):
+    workspace, names, camera_poses, target_depth, K = _write_scan(tmp_path)
+
+    class FirstBatchHasBadDepth:
+        _commit_hash = "mock-model"
+        device = "cpu"
+
+        def __init__(self):
+            self.calls = []
+
+        def inference(self, paths, **kwargs):
+            self.calls.append(list(paths))
+            poses = np.stack([
+                np.linalg.inv(camera_poses[path.rsplit("/", 1)[-1]]) for path in paths
+            ])
+            depths = np.repeat(target_depth[None], len(paths), axis=0)
+            if len(self.calls) == 1:
+                target_index = [path.rsplit("/", 1)[-1] for path in paths].index(names[4])
+                depths[target_index, :, :64] *= 0.55
+                depths[target_index, :, 64:] *= 1.45
+            return SimpleNamespace(
+                extrinsics=poses,
+                intrinsics=np.repeat(K[None], len(paths), axis=0),
+                depth=depths,
+                conf=np.full((len(paths), *target_depth.shape), 0.9, dtype=np.float32),
+            )
+
+    model = FirstBatchHasBadDepth()
+    report = run_scan_frame_recovery(
+        workspace,
+        {"scan": "scan_0", "ordered_frames": [{
+            "image_name": names[4], "status": "colmap_unregistered", "rank": 1,
+        }]},
+        model,
+        config=RecoveryConfig(
+            validation=DepthValidationPolicy(
+                sample_stride=4, min_inliers_per_view=100,
+                min_inlier_ratio_per_view=0.6, min_occupied_cells_per_view=8,
+                min_total_inliers=200,
+            ),
+        ),
+        image_sizes={name: (target_depth.shape[1], target_depth.shape[0]) for name in names},
+    )
+
+    assert len(model.calls) == 2
+    assert [len(paths) for paths in model.calls] == [5, 5]
+    assert report["attempt_count"] == 2
+    first, second = report["attempts"]
+    first_anchors = {row["image_name"] for row in first["selected_anchors"]}
+    second_anchors = {row["image_name"] for row in second["selected_anchors"]}
+    assert len(first_anchors) == len(second_anchors) == 4
+    assert first_anchors != second_anchors
+    assert first["retry_scheduled"] is True
+    for call, attempt in zip(model.calls, (first, second)):
+        assert {Path(path).name for path in call} == {
+            names[4], *(row["image_name"] for row in attempt["selected_anchors"]),
+        }
+    assert report["recovery_status_counts"]["recovered"] == 1
+
+
+def test_recovery_rejects_candidate_when_both_four_anchor_batches_fail_depth(tmp_path):
+    workspace, names, camera_poses, target_depth, K = _write_scan(tmp_path)
+
+    class AlwaysBadTargetDepth:
+        _commit_hash = "mock-model"
+        device = "cpu"
+
+        def __init__(self):
+            self.calls = []
+
+        def inference(self, paths, **kwargs):
+            self.calls.append(list(paths))
+            poses = np.stack([
+                np.linalg.inv(camera_poses[path.rsplit("/", 1)[-1]]) for path in paths
+            ])
+            depths = np.repeat(target_depth[None], len(paths), axis=0)
+            target_index = [path.rsplit("/", 1)[-1] for path in paths].index(names[4])
+            depths[target_index, :, :64] *= 0.55
+            depths[target_index, :, 64:] *= 1.45
+            return SimpleNamespace(
+                extrinsics=poses,
+                intrinsics=np.repeat(K[None], len(paths), axis=0),
+                depth=depths,
+                conf=np.full((len(paths), *target_depth.shape), 0.9, dtype=np.float32),
+            )
+
+    model = AlwaysBadTargetDepth()
+    report = run_scan_frame_recovery(
+        workspace,
+        {"scan": "scan_0", "ordered_frames": [{
+            "image_name": names[4], "status": "colmap_unregistered", "rank": 1,
+        }]},
+        model,
+        config=RecoveryConfig(
+            validation=DepthValidationPolicy(
+                sample_stride=4, min_inliers_per_view=100,
+                min_inlier_ratio_per_view=0.6, min_occupied_cells_per_view=8,
+                min_total_inliers=200,
+            ),
+        ),
+        image_sizes={name: (target_depth.shape[1], target_depth.shape[0]) for name in names},
+    )
+
+    assert len(model.calls) == 2
+    assert all(len(paths) == 5 for paths in model.calls)
+    assert report["recovery_status_counts"]["permanently_rejected"] == 1
+    assert report["metrics"]["frame_eligibility"]["dense_cloud_eligible"] == 8
+    assert not (workspace / "depth" / report["frames"][4].get("recovered_data", "missing")).exists()
+    assert not (workspace / "depth" / "frame_recovery" / report["input_signature"][:16]
+                / "recovered_frames" / f"{Path(names[4]).stem}.npz").exists()
 
 
 def test_scan_recovery_defers_without_enough_anchors_without_running_model(tmp_path):
@@ -229,9 +380,9 @@ def test_scan_recovery_defers_without_enough_anchors_without_running_model(tmp_p
 
     assert report["attempt_count"] == 1
     assert report["recovery_status_counts"]["permanently_rejected"] == 1
-    assert report["finalized_without_retry_count"] == 1
+    assert report["finalized_without_retry_count"] == 0
     assert report["attempts"][0]["recovery_status"] == "permanently_rejected"
-    assert "no new eligible anchor evidence" in report["attempts"][0]["final_reason"]
+    assert "no geometrically valid four-anchor set" in report["attempts"][0]["reason"]
     assert report["attempts"][0]["da3_inference_calls"] == 0
 
 

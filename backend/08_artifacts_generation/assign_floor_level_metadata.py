@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -16,6 +17,7 @@ HEIGHT_GAP_M = 0.5
 HORIZONTAL_TOLERANCE_DEG = 5.0
 COPLANAR_TOLERANCE_M = 0.05
 DEFAULT_ALIGNMENT_DIR = Path(__file__).resolve().parents[1] / "current_scene" / "multi_room_alignment"
+LOGGER = logging.getLogger(__name__)
 
 
 def _scan_key(path: Path) -> tuple[int, int | str]:
@@ -111,6 +113,21 @@ def _floor_from_mesh(path: Path, scan_id: str, alignment_dir: Path, plane_id: st
     return _plane_record(scan_id, path, alignment_dir, triangles[selected], areas[selected], "floor", plane_id)
 
 
+def _floor_from_complete_mesh(path: Path, scan_id: str, alignment_dir: Path) -> dict:
+    triangles, normals, areas = _mesh_triangles(path)
+    # Only use observed horizontal surfaces near the base, where a ceiling cannot win by area.
+    bottom = triangles[:, :, 1].min()
+    low = _horizontal_mask(normals) & (triangles[:, :, 1].max(axis=1) <= bottom + 0.30)
+    upward = low & (normals[:, 1] > 0)
+    selected = _largest_coplanar_set(triangles, normals, areas, upward if upward.any() else low)
+    if not selected.any():
+        raise ValueError(f"No horizontal support near the mesh base: {path}")
+    record = _plane_record(scan_id, path, alignment_dir, triangles[selected], areas[selected],
+                           "floor", f"{scan_id}:mesh_base_floor")
+    record["source_method"] = "approximate_floor_from_regularized_mesh_base"
+    return record
+
+
 def _slab_planes(path: Path, scan_id: str, alignment_dir: Path, index: int) -> tuple[dict | None, dict | None]:
     triangles, normals, areas = _mesh_triangles(path)
     horizontal = _horizontal_mask(normals)
@@ -177,39 +194,62 @@ def build_floor_level_metadata(alignment_dir: Path) -> dict:
 
     floors: list[dict] = []
     ceilings: list[dict] = []
+    warnings = []
+    omitted_scans = []
+
+    def warn(scan_id, path, reason):
+        LOGGER.warning("%s: %s (%s)", scan_id, reason, path)
+        warnings.append({"scan_id": scan_id, "source": str(path.relative_to(alignment_dir)),
+                         "reason": str(reason)})
+
     for scan_dir in scan_dirs:
         scan_id = scan_dir.name
         elements_dir = scan_dir / "mesh_elaboration" / "elements"
-        if not elements_dir.is_dir():
-            raise FileNotFoundError(f"Aligned regularized elements are missing: {elements_dir}")
-
         scan_floors = []
         for path in sorted(elements_dir.glob("floor_level_*.ply")):
-            plane = _floor_from_mesh(path, scan_id, alignment_dir, f"{scan_id}:{path.stem}")
-            scan_floors.append(plane)
+            try:
+                scan_floors.append(_floor_from_mesh(path, scan_id, alignment_dir, f"{scan_id}:{path.stem}"))
+            except (OSError, ValueError, RuntimeError) as error:
+                warn(scan_id, path, error)
 
         for index, path in enumerate(sorted(elements_dir.glob("slab_level_*.ply"))):
-            floor, ceiling = _slab_planes(path, scan_id, alignment_dir, index)
+            try:
+                floor, ceiling = _slab_planes(path, scan_id, alignment_dir, index)
+            except (OSError, ValueError, RuntimeError) as error:
+                warn(scan_id, path, error)
+                continue
             if floor:
                 scan_floors.append(floor)
             if ceiling:
                 ceilings.append(ceiling)
 
         if not scan_floors:
-            raise ValueError(f"No aligned floor planes found for {scan_id}: {elements_dir}")
+            path = elements_dir.parent / "complete.ply"
+            try:
+                scan_floors.append(_floor_from_complete_mesh(path, scan_id, alignment_dir))
+                warn(scan_id, path, "Using a floor estimated from the regularized mesh base")
+            except (OSError, ValueError, RuntimeError) as error:
+                warn(scan_id, path, error)
+                omitted_scans.append(scan_id)
+                continue
         floors.extend(scan_floors)
 
         for index, path in enumerate(sorted(elements_dir.glob("ceiling_group_*.ply"))):
-            triangles, _, areas = _mesh_triangles(path)
-            ceilings.append(_plane_record(
-                scan_id, path, alignment_dir, triangles, areas, "ceiling",
-                f"{scan_id}:ceiling_group:{index}",
-            ))
+            try:
+                triangles, _, areas = _mesh_triangles(path)
+                ceilings.append(_plane_record(
+                    scan_id, path, alignment_dir, triangles, areas, "ceiling",
+                    f"{scan_id}:ceiling_group:{index}",
+                ))
+            except (OSError, ValueError, RuntimeError) as error:
+                warn(scan_id, path, error)
 
-    scan_baselines = []
-    for scan_dir in scan_dirs:
-        scan_floors = [plane for plane in floors if plane["scan_id"] == scan_dir.name]
-        scan_baselines.append(min(scan_floors, key=lambda item: item["mean_elevation_m"]))
+    floors_by_scan = {}
+    for floor in floors:
+        floors_by_scan.setdefault(floor["scan_id"], []).append(floor)
+    if not floors_by_scan:
+        raise ValueError(f"No usable aligned floor geometry in {scans_dir}")
+    scan_baselines = [min(group, key=lambda item: item["mean_elevation_m"]) for group in floors_by_scan.values()]
     scan_level_groups = _height_groups(scan_baselines)
     scan_level_by_scan = {}
     scan_levels = []
@@ -225,9 +265,7 @@ def build_floor_level_metadata(alignment_dir: Path) -> dict:
             "scan_ids": scan_ids,
         })
 
-    for scan_dir in scan_dirs:
-        scan_id = scan_dir.name
-        scan_floors = [plane for plane in floors if plane["scan_id"] == scan_id]
+    for scan_id, scan_floors in floors_by_scan.items():
         groups = _height_groups(scan_floors)
         for level_index, group in enumerate(groups):
             name = scan_level_by_scan[scan_id]
@@ -272,6 +310,8 @@ def build_floor_level_metadata(alignment_dir: Path) -> dict:
         ],
         "floor_planes": floors,
         "ceiling_planes": ceilings,
+        "geometry_warnings": warnings,
+        "omitted_scans": omitted_scans,
     }
 
 

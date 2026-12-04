@@ -247,6 +247,17 @@ class DynamicRecoveryOrder:
             self.recovery_status[name] = "deferred"
         return self.recovery_status[name]
 
+    def retry_deferred(self, name: str) -> bool:
+        """Requeue a deferred candidate when another valid anchor set is available."""
+        if name not in self.attempts:
+            raise ValueError(f"Frame is not a recovery candidate: {name}")
+        if (self.recovery_status[name] != "deferred"
+                or self.attempts[name] >= self.max_attempts):
+            return False
+        self.recovery_status[name] = "pending"
+        self._push(name)
+        return True
+
     def reject(self, name: str, reason: str) -> None:
         self._require_in_progress(name)
         self.recovery_status[name] = "permanently_rejected"

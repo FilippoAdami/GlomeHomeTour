@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+import pytest
 
 STAGE = Path(__file__).resolve().parents[1] / "08_artifacts_generation"
 sys.path.insert(0, str(STAGE))
@@ -146,7 +147,8 @@ def test_measurements_can_consume_staged_overlay_manifest_without_publishing_it(
     assert not (artifacts / "floorplan_instance_overlays/floorplan_instance_overlays_manifest.json").exists()
 
 
-def test_measurements_publish_overlay_and_remove_old_composites(tmp_path, monkeypatch):
+@pytest.mark.parametrize("browser_available", [True, False])
+def test_measurements_publish_overlay_and_remove_old_composites(tmp_path, monkeypatch, browser_available):
     from PIL import Image
 
     artifacts = tmp_path / "artifacts"
@@ -159,14 +161,23 @@ def test_measurements_publish_overlay_and_remove_old_composites(tmp_path, monkey
     obsolete = artifacts / "floorplan_measurements/floor_BASE_regularized_instances_with_measures.svg"
     obsolete.parent.mkdir()
     obsolete.write_text("old measured output")
-    monkeypatch.setattr(generate_floorplan_measurements, "_render_svg_png", lambda *_: np.zeros((64, 64, 3), np.uint8))
+    projection = tmp_path / "plan.png"
+    Image.new("RGB", (64, 64)).save(projection)
+
+    def render(*args):
+        if not browser_available:
+            raise RuntimeError("Browser unavailable")
+        return np.zeros((64, 64, 3), np.uint8)
+
+    monkeypatch.setattr(generate_floorplan_measurements, "_render_svg_png", render)
     monkeypatch.setattr(generate_floorplan_measurements, "_read_mesh", lambda *_: (None, None, None))
     monkeypatch.setattr(generate_floorplan_measurements, "_projection_grid", lambda *_: {"pixel_size": 1, "x_min": 0, "z_max": 64})
     monkeypatch.setattr(generate_floorplan_measurements, "_wall_contours", lambda *_: (None, None, None))
     monkeypatch.setattr(generate_floorplan_measurements, "_measurement_clutter_mask", lambda *_: None)
     monkeypatch.setattr(generate_floorplan_measurements, "_wall_segment_measurements", lambda *_: [])
-    result = generate_floorplan_measurements.generate_floorplan_measurements(artifacts, overlay_manifest={"floor_levels": [{"floor_level_name": "BASE", "output_svg": str(source), "source_projection": "plan.png", "projection_resolution_px": [64, 64]}]})
+    result = generate_floorplan_measurements.generate_floorplan_measurements(artifacts, overlay_manifest={"floor_levels": [{"floor_level_name": "BASE", "output_svg": str(source), "source_projection": str(projection), "projection_resolution_px": [64, 64]}]})
     floor = result["floor_levels"][0]
+    assert floor["label_placement_source"] == ("furnished_plan" if browser_available else "regularized_projection")
     with Image.open(floor["overlay_png"]) as overlay:
         assert overlay.mode == "RGBA" and overlay.size == (64, 64)
     assert source.read_text().startswith("<svg")
@@ -194,3 +205,100 @@ def test_measurement_overlay_contains_rasterized_labels_and_transparency(tmp_pat
     small = np.asarray(Image.open(path))
     assert small[:35, 0, 3].max() == small[:35, -1, 3].max() == 0
     assert small[:35, :, 3].max() == 255
+
+
+def test_floorplan_and_viewer_keep_usable_outputs_after_local_failures(tmp_path, monkeypatch):
+    import hashlib
+
+    from PIL import Image
+    import trimesh
+    import generate_interactive_viewer as viewer
+
+    scene = tmp_path / "scene"
+    alignment = scene / "multi_room_alignment"
+    elements = alignment / "scans/scan_1/mesh_elaboration/elements"
+    elements.mkdir(parents=True)
+    (elements / "floor_level_000.ply").write_text("unreadable floor element")
+    box = trimesh.creation.box(extents=[4, 3, 4])
+    box.apply_translation([0, 1.5, 0])
+    box.export(elements.parent / "complete.ply")
+    box.export(elements.parent.parent / "mesh.ply")
+    box.submesh([np.flatnonzero(box.face_normals[:, 1] > 0.9)], append=True).export(
+        elements / "ceiling_group_000.ply"
+    )
+    # The lower-numbered scan also has a sealed mesh, but no recoverable floor.
+    missing = alignment / "scans/scan_0"
+    missing.mkdir()
+    box.export(missing / "mesh.ply")
+    transforms = alignment / "stats/aligned_scans_transforms.json"
+    transforms.parent.mkdir()
+    transforms.write_text(json.dumps({"scans": {
+        scan_id: {"transform_matrix": np.eye(4).tolist()} for scan_id in ("scan_0", "scan_1")
+    }}))
+
+    def fail_semantic_work(*args):
+        raise ValueError("isolated corrupt semantic input")
+
+    monkeypatch.setattr(generate_floor_plans, "generate_classified_object_slices", fail_semantic_work)
+    plans = generate_floor_plans.generate_floor_plans(alignment, resolution=64)
+    assert plans["macro_step_status"] == "partial"
+    assert plans["counts"]["floor_plan_images"] == 2
+    assert "scan_0" in plans["omitted_scans"]
+    assert "final_instance_associations" not in plans
+    assert "floorplan_measurements_manifest" not in plans
+    stages = {row["step"]: row["status"] for row in plans["timings"]}
+    assert stages["classified_object_floor_slices"] == "failed"
+    assert stages["instance_floor_distance_check"] == "skipped"
+    metadata = json.loads(Path(plans["floor_level_metadata"]).read_text())
+    assert metadata["floor_planes"][0]["source_method"] == "approximate_floor_from_regularized_mesh_base"
+    assert metadata["floor_planes"][0]["mean_elevation_m"] == 0.0
+    slices = json.loads(Path(plans["floor_level_mesh_manifest"]).read_text())
+    assert slices["levels"][0]["generated_regularized_scan_ids"] == ["scan_1"]
+    assert [row["output_status"] for row in slices["levels"][0]["scans"]] == [
+        "not_present_on_floor_level", "generated_for_floor_level",
+    ]
+    assert slices["levels"][0]["scans"][1]["sealed"]["ownership_cut"]["unassigned_removal_skipped"]
+
+    # A plans-only tour remains publishable before either media step succeeds.
+    first = viewer.generate(scene)
+    assert first["macro_step_status"] == "partial" and first["camera_count"] == 0
+    target = scene / "artifacts/Generate Interactive Viewer"
+    assert (target / "static/plans/BASE/regularized.png").is_file()
+
+    # Publish a partial photo report containing a valid image and a broken sibling.
+    photos = scene / "artifacts/Extract Best Views"
+    selection = photos / "scan_1/selected_images.json"
+    selection.parent.mkdir(parents=True)
+    Image.new("RGB", (100, 80)).save(selection.parent / "good.jpg")
+    (selection.parent / "truncated.jpg").write_bytes((selection.parent / "good.jpg").read_bytes()[:-30])
+    camera_to_world = np.eye(4)
+    camera_to_world[1, 3] = 1.5
+    photo = {"camera_to_world": camera_to_world.tolist(), "width": 100, "height": 80,
+             "intrinsics": [[50, 0, 50], [0, 50, 40], [0, 0, 1]]}
+    selection.write_text(json.dumps({"scan_id": "scan_1", "coordinate_frame": "phase07_aligned_world",
+                                    "images": [{**photo, "image_id": i, "image": name}
+                                               for i, name in enumerate(("good.jpg", "missing.jpg", "truncated.jpg"), 1)]}))
+    (photos / "extract_best_views_manifest.json").write_text(json.dumps({
+        "macro_step_status": "partial", "alignment_dir": str(alignment),
+        "source_transforms_sha256": hashlib.sha256(transforms.read_bytes()).hexdigest(),
+        "scans": [{"scan_id": "scan_0", "status": "failed"},
+                  {"scan_id": "scan_1", "status": "complete", "selected_images": str(selection)}],
+    }))
+    result = viewer.generate(scene)
+    assert result["macro_step_status"] == "partial"
+    assert result["camera_count"] == 1
+    assert any(row["product"] == "scan_1/photo 2" for row in result["omitted_products"])
+    assert any(row["product"] == "scan_1/photo 3" for row in result["omitted_products"])
+    tour = (target / "tour.json").read_bytes()
+    assert json.loads(tour)["styles"] == ["realistic", "regularized"]
+    assert (target / "static/scan_1/001_photo/standard.jpg").is_file()
+
+    # A failure during rendering must leave the published viewer readable.
+    def fail_render(*args):
+        raise OSError("isolated publication failure")
+
+    monkeypatch.setattr(viewer, "marked_plan", fail_render)
+    with pytest.raises(OSError, match="isolated publication failure"):
+        viewer.generate(scene)
+    assert (target / "tour.json").read_bytes() == tour
+    assert (target / "assets/scan_1_001.jpg").is_file()

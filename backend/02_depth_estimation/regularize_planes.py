@@ -198,26 +198,64 @@ def rotation_between(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.eye(3) + K + K @ K * ((1 - c) / (s * s))
 
 
-def detect_up(normals: np.ndarray, tol_deg: float = 10.0, samples: int = 40000) -> np.ndarray:
+def detect_up(
+    normals: np.ndarray,
+    tol_deg: float = 10.0,
+    samples: int = 40000,
+    prior: np.ndarray | None = AXES[1],
+    max_tilt_deg: float = 30.0,
+) -> np.ndarray:
     """Gravity by hemisphere vote: the direction most surfel normals are either parallel or
     perpendicular to (floors/ceilings + walls). Not restricted to a coordinate axis -- voting
-    over the 3 axes alone picks the wrong one when the cloud is even slightly off-frame."""
+    over the 3 axes alone picks the wrong one when the cloud is even slightly off-frame.
+    When `prior` is given, restricts candidates to a cone within `max_tilt_deg` of `prior`
+    so wall-dominated indoor scans cannot flip 90 deg onto a horizontal wall axis."""
+    if len(normals) == 0:
+        if prior is None:
+            return AXES[1].copy()
+        prior_u = np.asarray(prior, dtype=np.float64)
+        norm = float(np.linalg.norm(prior_u))
+        return prior_u / norm if norm > 1e-12 else AXES[1].copy()
+
     rng = np.random.default_rng(0)
     s = normals[rng.choice(len(normals), min(samples, len(normals)), replace=False)]
     k = np.arange(8000) + 0.5
     phi, theta = np.arccos(1 - k / 8000), np.pi * (1 + 5**0.5) * k
     dirs = np.stack([np.cos(theta) * np.sin(phi), np.sin(theta) * np.sin(phi), np.cos(phi)], axis=1)
+
+    prior_u = None
+    cos_max = None
+    if prior is not None:
+        prior_u = np.asarray(prior, dtype=np.float64)
+        p_norm = float(np.linalg.norm(prior_u))
+        if p_norm > 1e-12:
+            prior_u = prior_u / p_norm
+            cos_max = float(np.cos(np.radians(max_tilt_deg)))
+            dirs = dirs[np.abs(dirs @ prior_u) >= cos_max]
+            if len(dirs) == 0:
+                dirs = prior_u[None, :]
+        else:
+            prior_u = None
+
     par, perp = np.cos(np.radians(tol_deg)), np.sin(np.radians(tol_deg))
     scores = np.empty(len(dirs))
     for i in range(0, len(dirs), 1000):  # chunked: the full (40k, 8k) dot product is 2.5 GB
         d = np.abs(s @ dirs[i:i + 1000].T)
         scores[i:i + 1000] = (d > par).sum(axis=0) + (d < perp).sum(axis=0)
-    up = dirs[int(np.argmax(scores))]
+    up_coarse = dirs[int(np.argmax(scores))]
+    up_coarse = up_coarse / max(float(np.linalg.norm(up_coarse)), 1e-12)
+    up = up_coarse
     # refine on the floor/ceiling normals only (symmetric moment: they point both ways)
-    flat = normals[np.abs(normals @ up) > par]
+    flat = normals[np.abs(normals @ up_coarse) > par]
     if len(flat) > 100:
         up = np.linalg.eigh(flat.T @ flat)[1][:, -1]
-    up = up / np.linalg.norm(up)
+    up = up / max(float(np.linalg.norm(up)), 1e-12)
+    if prior_u is not None and cos_max is not None:
+        if abs(float(np.dot(up, prior_u))) < cos_max:
+            up = up_coarse
+        if float(np.dot(up, prior_u)) < 0:
+            up = -up
+        return up
     # the eigenvector's sign is arbitrary; pin it so heights don't flip between runs
     return up * np.sign(up[int(np.argmax(np.abs(up)))])
 
@@ -536,8 +574,8 @@ def extract_planes(xyz, normals, dist_thr, min_inliers, min_extent, normal_tol_d
     return planes
 
 
-def classify(planes, up, wall_tol_deg, floor_tol_deg):
-    """Tag each plane horizontal / vertical / sloped, with its tilt off that ideal in degrees."""
+def classify(planes, up, wall_tol_deg, floor_tol_deg, max_sloped_deg: float = 60.0):
+    """Tag each plane horizontal / vertical / sloped / other, with its tilt off that ideal in degrees."""
     for p in planes:
         d = abs(float(np.dot(p["normal"], up)))
         from_horizontal = np.degrees(np.arccos(min(d, 1.0)))  # normal vs up
@@ -548,8 +586,10 @@ def classify(planes, up, wall_tol_deg, floor_tol_deg):
             p["kind"] = "horizontal"
         elif from_vertical <= wall_tol_deg:
             p["kind"] = "vertical"
-        else:
+        elif from_horizontal <= max_sloped_deg:
             p["kind"] = "sloped"
+        else:
+            p["kind"] = "other"
     return planes
 
 
@@ -572,6 +612,8 @@ def merge_groups(planes, merge_angle, merge_k, max_gap):
     for i in range(len(planes)):
         for j in range(i + 1, len(planes)):
             a, b = planes[i], planes[j]
+            if a["kind"] == "other" or b["kind"] == "other":
+                continue
             kind_a = "sloped" if a["kind"] in ("free", "sloped") else a["kind"]
             kind_b = "sloped" if b["kind"] in ("free", "sloped") else b["kind"]
             if kind_a != kind_b:
@@ -622,16 +664,29 @@ def fit_groups(xyz, planes, groups, up, e1, e2, min_bbox_area=4.0):
         local = (pts - c) @ basis.T
         w_obb, h_obb, area_obb, center_obb, uv_obb = fit_2d_oriented_bbox(local)
 
+        kind = planes[members[0]]["kind"]
         keep = area_obb >= min_bbox_area
-        out.append(dict(members=members, normal=n, centroid=c, area=float(w.sum()),
-                        bbox_dims=(round(float(w_obb), 2), round(float(h_obb), 2)),
-                        bbox_area=round(float(area_obb), 2),
-                        keep=keep,
-                        kind=planes[members[0]]["kind"]))
+        entry = dict(members=members, normal=n, centroid=c, area=float(w.sum()),
+                     bbox_dims=(round(float(w_obb), 2), round(float(h_obb), 2)),
+                     bbox_area=round(float(area_obb), 2),
+                     keep=keep,
+                     kind=kind)
+        if kind == "other":
+            entry["keep"] = False
+            entry["reason"] = (
+                f"steep non-structural surface (pitch "
+                f"{planes[members[0]]['tilt_from_horizontal']:.1f} deg)"
+            )
+        out.append(entry)
     return out
 
 
-def filter_furniture_planes(fitted: list[dict], xyz: np.ndarray, max_furniture_gap: float = 0.70) -> None:
+def filter_furniture_planes(
+    fitted: list[dict],
+    xyz: np.ndarray,
+    max_furniture_gap: float = 0.70,
+    up: np.ndarray | None = None,
+) -> None:
     """Identify and exclude vertical planes that are furniture (e.g. wardrobes, cabinets).
 
     If two parallel vertical planes face outward along the same direction, the one sitting
@@ -639,13 +694,23 @@ def filter_furniture_planes(fitted: list[dict], xyz: np.ndarray, max_furniture_g
     perimeter wall is tagged as furniture. Real corridors and alcoves (gap > 0.70m) remain walls.
     """
     c_room = xyz.mean(axis=0)
+    up_vec = AXES[1] if up is None else np.asarray(up, dtype=np.float64)
+    up_norm = float(np.linalg.norm(up_vec))
+    up_vec = up_vec / up_norm if up_norm > 1e-12 else AXES[1]
 
-    # Reject sloped planes sitting in the lower half of the room (e.g. bed blankets, pillows, chair backs)
+    h_all = xyz @ up_vec
+    h_floor = float(np.percentile(h_all, 2))
+    h_ceil = float(np.percentile(h_all, 98))
+    h_span = max(h_ceil - h_floor, 1e-3)
+    sloped_floor_margin = min(1.0, 0.35 * h_span)
+
+    # Reject sloped planes sitting in the lower region of the room (e.g. bed blankets, pillows, chair backs)
     for g in fitted:
-        if g["kind"] == "sloped" and g["centroid"][1] < 0.5:
+        h_rel = float(np.dot(g["centroid"], up_vec)) - h_floor
+        if g["kind"] == "sloped" and h_rel < sloped_floor_margin:
             g["kind"] = "furniture"
             g["keep"] = False
-            g["reason"] = f"furniture/bed: sloped plane at Y={g['centroid'][1]:.2f}m < 0.5m"
+            g["reason"] = f"furniture/bed: sloped plane {h_rel:.2f}m above floor (< {sloped_floor_margin:.2f}m)"
 
     verticals = [g for g in fitted if g["kind"] == "vertical" and g.get("keep", True)]
     for i in range(len(verticals)):
@@ -681,7 +746,7 @@ def snap_planes(xyz, normals, planes, up, e1, e2, args):
     min_bbox_area = getattr(args, "min_bbox_area", 4.0)
     max_furniture_gap = getattr(args, "max_furniture_gap", 0.70)
     fitted = fit_groups(xyz, planes, groups, up, e1, e2, min_bbox_area=min_bbox_area)
-    filter_furniture_planes(fitted, xyz, max_furniture_gap=max_furniture_gap)
+    filter_furniture_planes(fitted, xyz, max_furniture_gap=max_furniture_gap, up=up)
 
     # global Manhattan frame from the vertical groups, weighted by area
     verticals = [g for g in fitted if g["kind"] == "vertical" and g.get("keep", True)]
@@ -1114,7 +1179,7 @@ def regularize(src: Path, dst: Path, args, *, write_diagnostics: bool = True) ->
         xyz, normals, args.dist_thr, min_inliers, args.min_extent, args.normal_tol,
         args.max_planes, args.cluster_eps
     )
-    classify(planes, up, args.wall_tol, args.floor_tol)
+    classify(planes, up, args.wall_tol, args.floor_tol, max_sloped_deg=getattr(args, "max_sloped_deg", 60.0))
     snapped, members = snap_planes(xyz, normals, planes, up, e1, e2, args)
 
     report = dict(
@@ -1437,8 +1502,8 @@ def build_parser():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("source", nargs="?", type=Path)
     ap.add_argument("-o", "--output", type=Path)
-    ap.add_argument("--up", type=int, choices=[0, 1, 2], default=1,
-                    help="up axis index (default: 1, +Y axis)")
+    ap.add_argument("--up", type=int, choices=[0, 1, 2], default=None,
+                    help="pinned up axis index (default: None = guided auto-detect within 30 deg of +Y)")
     ap.add_argument("--dist-thr", type=float, default=0.05, help="RANSAC inlier distance, m (default: 0.05 = 5cm)")
     ap.add_argument("--cluster-eps", type=float, help="connectivity radius, m (default: auto)")
     ap.add_argument("--min-inliers", type=int, default=500)
@@ -1452,6 +1517,8 @@ def build_parser():
     ap.add_argument("--max-planes", type=int, default=40)
     ap.add_argument("--wall-tol", type=float, default=10.0, help="snap to vertical below this tilt, deg (default: 10.0 deg)")
     ap.add_argument("--floor-tol", type=float, default=8.0, help="snap to horizontal below this tilt, deg (default: 8.0 deg)")
+    ap.add_argument("--max-sloped-deg", type=float, default=60.0,
+                    help="max pitch from horizontal to treat a non-vertical surface as sloped roof, deg (default: 60.0 deg)")
     ap.add_argument("--merge-angle", type=float, default=15.0, help="fragments parallel within, deg (default: 15.0 deg)")
     ap.add_argument("--merge-k", type=float, default=0.5, help="gap budget per sqrt(area), m")
     ap.add_argument("--max-gap", type=float, default=0.25, help="absolute cap on the merge gap, m (default: 0.25 m)")

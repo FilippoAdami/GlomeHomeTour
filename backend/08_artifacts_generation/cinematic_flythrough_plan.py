@@ -10,10 +10,14 @@ import numpy as np
 import open3d as o3d
 from plyfile import PlyData
 
-from cinematic_flythrough_preflight import ordered_checkpoints, full_turns, photo_poses
+from cinematic_flythrough_preflight import ordered_checkpoints, full_turns, photo_poses, read_photo_manifest
 from cinematic_path_planning import LocalNavigator, clearance_and_support, local_refined_route, rounded_path, segment_clear, validate_door_crossing
 from generate_floor_level_meshes import _read_mesh
 from generate_interactive_viewer import floor_geometry
+
+
+class DoorSearchLimit(RuntimeError):
+    """The planner exhausted its bounded door candidate search."""
 
 
 class DoorSurfaceAttributor:
@@ -66,17 +70,25 @@ class DoorSurfaceAttributor:
         return matches
 
 
-def match_pair_panels(pairs, panels):
+def match_pair_panels(pairs, panels, *, unmatched=None):
     result = []
     for pair in pairs:
         ids = {(pair['scan_from'], pair['door_from']['source_class_id'], pair['door_from']['source_instance_id']),
                (pair['scan_to'], pair['door_to']['source_class_id'], pair['door_to']['source_instance_id'])}
         if len(ids) != 2 or any(item[1] is None or item[2] is None for item in ids):
-            raise ValueError(f'Missing source instance identities for {pair}')
+            message = f'Missing source instance identities for {pair["scan_from"]} -> {pair["scan_to"]}'
+            if unmatched is None:
+                raise ValueError(message)
+            unmatched.append(message)
+            continue
         matches = [panel for panel in panels if ids <= {(x['scan_id'], x['class_id'], x['instance_id'])
                                                         for x in panel['source_instances']}]
         if len(matches) != 1:
-            raise ValueError(f'Expected one aligned panel for {pair["scan_from"]} -> {pair["scan_to"]}; found {len(matches)}')
+            message = f'Expected one aligned panel for {pair["scan_from"]} -> {pair["scan_to"]}; found {len(matches)}'
+            if unmatched is None:
+                raise ValueError(message)
+            unmatched.append(message)
+            continue
         result.append((pair['scan_from'], pair['scan_to'], matches[0]))
     return result
 
@@ -111,6 +123,30 @@ def scan_route(start, end, pairs):
     if route is not None:
         return route
     raise ValueError(f'No trajectory-paired door route from {start} to {end}')
+
+
+def checkpoint_connections(cameras, pairs, panels):
+    """Find measured routes and the legs that require an edit between shots."""
+    unmatched = []
+    matched = match_pair_panels(pairs, panels, unmatched=unmatched)
+    blocked = {}
+    for first, last in zip(cameras, cameras[1:]):
+        if first['scan'] == last['scan']:
+            continue
+        try:
+            scan_route(first['scan'], last['scan'], matched)
+        except ValueError as error:
+            blocked[first['number'], last['number']] = str(error)
+    return matched, blocked, unmatched
+
+
+def checkpoint_scan_routes(cameras, pairs, panels):
+    """Require a continuous route for callers performing strict route preflight."""
+    matched, blocked, unmatched = checkpoint_connections(cameras, pairs, panels)
+    if blocked:
+        detail = '. '.join([f'checkpoints {a} -> {b}: {reason}' for (a, b), reason in blocked.items()] + unmatched)
+        raise ValueError(f'Cinematic checkpoint route unavailable. {detail}.')
+    return matched
 
 
 def choose_scan_route(start, end, pairs, build, score=None, candidates=None):
@@ -188,17 +224,21 @@ def panel_axes(panel):
     return center, normal / norm
 
 
-def build_plan(scene_dir: Path, pairs):
+def build_plan(scene_dir: Path, pairs, *, allow_cuts=False):
     started = time.perf_counter()
     scene_dir = Path(scene_dir)
     alignment = scene_dir / 'multi_room_alignment'
     tour = json.loads((scene_dir / 'artifacts/Generate Interactive Viewer/tour.json').read_text())
     cameras = ordered_checkpoints(tour)
-    manifest = json.loads((scene_dir / 'artifacts/Extract Best Views/extract_best_views_manifest.json').read_text())
-    poses = photo_poses(cameras, manifest)
+    poses = photo_poses(cameras, read_photo_manifest(scene_dir, cameras))
     turns = full_turns(cameras)
-    panels = json.loads((alignment / 'stats/aligned_door_panels.json').read_text())['panels']
-    pairs = match_pair_panels(pairs, panels)
+    door_panels_path = alignment / 'stats/aligned_door_panels.json'
+    panels = json.loads(door_panels_path.read_text())['panels'] if door_panels_path.is_file() else []
+    if allow_cuts:
+        pairs, blocked, unmatched = checkpoint_connections(cameras, pairs, panels)
+    else:
+        pairs = checkpoint_scan_routes(cameras, pairs, panels)
+        blocked, unmatched = {}, []
     attributor = DoorSurfaceAttributor(scene_dir)
     floor_records = json.loads((scene_dir / 'artifacts/Generate Floor Plans/floor_level_metadata.json').read_text())['floor_planes']
     vertices, faces, colors = _read_mesh(alignment / 'aligned_sealed_meshes.ply')
@@ -269,6 +309,12 @@ def build_plan(scene_dir: Path, pairs):
     last_door_exit = None
     last_door_normal = None
     for first, last in zip(cameras, cameras[1:]):
+        leg = (first['number'], last['number'])
+        if leg in blocked:
+            edges.append({'from_checkpoint': leg[0], 'to_checkpoint': leg[1],
+                          'pieces': [], 'cut_reason': blocked[leg]})
+            last_door_exit = last_door_normal = None
+            continue
         scan = first['scan']
         current = np.asarray(first['position'])
         exit_guide = None
@@ -291,9 +337,9 @@ def build_plan(scene_dir: Path, pairs):
             tangent /= np.linalg.norm(tangent)
             desired_offset = 0.
             if crossing_index == len(crossings) - 1:
-                margin = panel['panel_dimensions_m']['height'] / 2 - .15
+                margin = max(0.0, panel['panel_dimensions_m']['height'] / 2 - .15)
                 desired_height = np.clip(last['position'][1], panel_center[1] - margin, panel_center[1] + margin)
-                margin = panel['panel_dimensions_m']['width'] / 2 - .15
+                margin = max(0.0, panel['panel_dimensions_m']['width'] / 2 - .15)
                 desired_offset = np.clip(np.dot(np.asarray(last['position']) - panel_center, tangent), -margin, margin)
             candidates = ((offset, height) for offset in dict.fromkeys(np.linspace(desired_offset * 0.5, 0, 6))
                           for height in dict.fromkeys(np.linspace(desired_height, panel_center[1], 11)))
@@ -301,7 +347,7 @@ def build_plan(scene_dir: Path, pairs):
             for offset, height in candidates:
                 attempts[0] += 1
                 if attempts[0] > 256:
-                    raise RuntimeError('Door candidate search limit reached (256 attempts)')
+                    raise DoorSearchLimit('Door candidate search limit reached (256 attempts)')
                 center = panel_center + offset * tangent
                 center[1] = height
                 try:
@@ -329,7 +375,14 @@ def build_plan(scene_dir: Path, pairs):
                 scan, last['scan'], pairs, lambda route: try_crossings(route, 0, current, scan, exit_guide),
                 lambda candidate: route_quality(candidate[0], scene), candidates)
             pieces, last_door_exit, last_door_normal = result
-        except (ValueError, RuntimeError) as error:
+        except (ValueError, DoorSearchLimit) as error:
+            if allow_cuts:
+                edges.append({'from_checkpoint': leg[0], 'to_checkpoint': leg[1],
+                              'pieces': [], 'cut_reason': str(error)})
+                last_door_exit = last_door_normal = None
+                continue
+            raise ValueError(f"Cannot connect checkpoint {leg[0]} -> {leg[1]}: {error}") from error
+        except RuntimeError as error:
             raise ValueError(f"Cannot connect checkpoint {first['number']} -> {last['number']}: {error}") from error
         edges.append({'from_checkpoint': first['number'], 'to_checkpoint': last['number'], 'pieces': pieces,
                       'door_candidates_tested': attempts[0], 'rejected_candidates': errors[-10:],
@@ -345,4 +398,5 @@ def build_plan(scene_dir: Path, pairs):
             'sparse_floor_rule': 'Each panorama requires at least a half-turn during continuous flight.',
             'checkpoints': [{**camera, **({'camera_to_world': poses[camera['number']]} if camera['kind'] == 'photo'
                                           else {'minimum_turn_degrees': turns[camera['number']]})} for camera in cameras],
-            'edges': edges, 'planning_seconds': time.perf_counter() - started}
+            'edges': edges, 'unmatched_door_pairs': unmatched,
+            'planning_seconds': time.perf_counter() - started}

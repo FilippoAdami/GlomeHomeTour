@@ -18,7 +18,7 @@ from shapely.ops import unary_union
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from planar_pattern_regularization import regularize_planar_patches
 from structural_geometry import polygon_triangles
-from surface_footprints import regularize_orthogonal_footprint
+from surface_footprints import regularize_orthogonal_footprint, validate_orthogonal_footprint
 from mesh_elaboration_inputs import resolve_elaboration_output_dir
 
 OUTPUT_NAME = "wall_enclosing_planes_fitted_to_regularized_contours.ply"
@@ -72,9 +72,15 @@ def _load_floors(elaboration_dir: Path) -> list[dict]:
             contour = np.asarray(area.get("regularized_wall_contour_world_xz_m", []), dtype=float)
             if contour.ndim != 2 or contour.shape[1] != 2 or len(contour) < 3 or not np.isfinite(contour).all():
                 raise ValueError(f"Invalid regularized wall contour in {path}, area {area.get('area_id')}")
-            footprint = regularize_orthogonal_footprint(
-                Polygon(contour), min_edge=0.10, tolerance=0.02
-            )
+            footprint = Polygon(contour)
+            try:
+                validate_orthogonal_footprint(footprint)
+            except ValueError:
+                # Older standalone exports can still need fitting.
+                try:
+                    footprint = regularize_orthogonal_footprint(footprint)
+                except ValueError as error:
+                    raise ValueError(f"{path.name}, floor {level}, area {area.get('area_id')}: {error}") from error
             if footprint.geom_type != "Polygon" or footprint.interiors:
                 raise ValueError(f"Wall contour in {path}, area {area.get('area_id')} is not one simple polygon")
             contour = np.asarray(footprint.exterior.coords[:-1], dtype=float)
@@ -196,12 +202,61 @@ def _fit_panels(
     source_mesh: o3d.geometry.TriangleMesh,
     floors: list[dict],
     bands: list[tuple[float, float]],
+    *, apply_patterns: bool = True,
 ) -> tuple[o3d.geometry.TriangleMesh, list[dict]]:
-    if len(floors) != len(bands):
-        raise ValueError(
-            f"Found {len(bands)} enclosing-wall height bands for {len(floors)} floors; "
-            "each band must contain one floor contour"
-        )
+    floors = sorted(floors, key=lambda floor: (float(floor["floor_y_m"]), int(floor["level"])))
+    if not floors:
+        raise ValueError("No fitted floors available for wall fitting")
+    if not bands:
+        raise ValueError("No enclosing-wall height bands available for wall fitting")
+
+    band_floor_pairs: list[tuple[tuple[float, float], dict]] = []
+    if len(floors) == len(bands):
+        for band_index, (y0, y1) in enumerate(bands):
+            if y1 - y0 <= HEIGHT_TOLERANCE_M:
+                raise ValueError(f"Invalid enclosing-wall height band: [{y0}, {y1}]")
+            if band_index + 1 < len(bands):
+                candidates = [floor for floor in floors
+                              if y0 - FLOOR_TO_WALL_BOUNDARY_TOLERANCE_M <= floor["floor_y_m"]
+                              < y1 - HEIGHT_TOLERANCE_M / 2]
+            else:
+                candidates = [floor for floor in floors
+                              if y0 - FLOOR_TO_WALL_BOUNDARY_TOLERANCE_M <= floor["floor_y_m"]
+                              <= y1 + HEIGHT_TOLERANCE_M]
+            if len(candidates) != 1:
+                band_floor_pairs.clear()
+                break
+            band_floor_pairs.append(((y0, y1), candidates[0]))
+
+    if not band_floor_pairs:
+        if len(floors) > len(bands):
+            y_min = float(bands[0][0])
+            y_max = float(bands[-1][1])
+            cuts = [y_min]
+            for floor in floors[1:]:
+                fy = float(floor["floor_y_m"])
+                if fy <= cuts[-1] + HEIGHT_TOLERANCE_M or fy >= y_max - HEIGHT_TOLERANCE_M:
+                    raise ValueError(
+                        f"Floor elevation {fy:.4f} cannot split wall span [{y_min:.4f}, {y_max:.4f}]"
+                    )
+                cuts.append(fy)
+            cuts.append(y_max)
+            effective_bands = [(cuts[i], cuts[i + 1]) for i in range(len(floors))]
+            band_floor_pairs = list(zip(effective_bands, floors))
+        else:
+            effective_bands = list(bands)
+            for y0, y1 in effective_bands:
+                if y1 - y0 <= HEIGHT_TOLERANCE_M:
+                    raise ValueError(f"Invalid enclosing-wall height band: [{y0}, {y1}]")
+                eligible = [
+                    floor for floor in floors
+                    if float(floor["floor_y_m"]) <= y0 + FLOOR_TO_WALL_BOUNDARY_TOLERANCE_M
+                ]
+                chosen = eligible[-1] if eligible else floors[0]
+                band_floor_pairs.append(((y0, y1), chosen))
+    else:
+        effective_bands = [pair[0] for pair in band_floor_pairs]
+
     source_vertices = np.asarray(source_mesh.vertices)
     source_colors = np.asarray(source_mesh.vertex_colors)
     use_colors = len(source_colors) == len(source_vertices)
@@ -218,20 +273,7 @@ def _fit_panels(
     patches, assignments = [], []
     footprints = []
     assigned_levels = set()
-    for band_index, (y0, y1) in enumerate(bands):
-        if y1 - y0 <= HEIGHT_TOLERANCE_M:
-            raise ValueError(f"Invalid enclosing-wall height band: [{y0}, {y1}]")
-        if band_index + 1 < len(bands):
-            candidates = [floor for floor in floors
-                          if y0 - FLOOR_TO_WALL_BOUNDARY_TOLERANCE_M <= floor["floor_y_m"]
-                          < y1 - HEIGHT_TOLERANCE_M / 2]
-        else:
-            candidates = [floor for floor in floors
-                          if y0 - FLOOR_TO_WALL_BOUNDARY_TOLERANCE_M <= floor["floor_y_m"]
-                          <= y1 + HEIGHT_TOLERANCE_M]
-        if len(candidates) != 1:
-            raise ValueError(f"Height band [{y0:.4f}, {y1:.4f}] contains {len(candidates)} fitted floors")
-        floor = candidates[0]
+    for (y0, y1), floor in band_floor_pairs:
         assigned_levels.add(floor["level"])
         footprints.append(unary_union([Polygon(area["contour"]) for area in floor["areas"]]))
         edge_count = 0
@@ -293,7 +335,7 @@ def _fit_panels(
         & valid_source
     )
     transitions = []
-    for index, y in enumerate(bands[:-1]):
+    for index, y in enumerate(effective_bands[:-1]):
         transition_y = y[1]
         source_at_height = horizontal_source & (np.abs(source_centers[:, 1] - transition_y) <= HEIGHT_TOLERANCE_M)
         transitions.extend(_horizontal_transition_patches(
@@ -301,7 +343,8 @@ def _fit_panels(
             source_centers, source_support_colors, source_at_height,
         ))
 
-    regularize_planar_patches(patches)
+    if apply_patterns:
+        regularize_planar_patches(patches)
     vertices, triangles, colors = [], [], []
     colored_meshes = [
         (patch["mesh"], np.asarray(patch["mesh"].visual.face_colors)[:, :3] / 255.0)
@@ -316,7 +359,7 @@ def _fit_panels(
         colors.extend(np.repeat(face_colors, 3, axis=0))
     vertices, triangles, colors = _conform_transition_edges(
         np.asarray(vertices, dtype=float), np.asarray(triangles, dtype=np.int32),
-        np.asarray(colors, dtype=float), [band[1] for band in bands[:-1]],
+        np.asarray(colors, dtype=float), [band[1] for band in effective_bands[:-1]],
     )
     result = o3d.geometry.TriangleMesh()
     result.vertices = o3d.utility.Vector3dVector(vertices)

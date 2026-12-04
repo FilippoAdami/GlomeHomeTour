@@ -171,12 +171,52 @@ def estimate_alignment(vertices: np.ndarray, triangles: np.ndarray, images_path:
 
 
 def transform_mesh_ply(path: Path, transform: np.ndarray) -> None:
+    from fill_mesh_holes import _PLY_SCALAR_DTYPES, _parse_binary_le_ply_layout
+
+    rotation, translation = transform[:3, :3], transform[:3, 3]
+    layout = _parse_binary_le_ply_layout(path)
+    if layout is not None and layout["elements"] and layout["elements"][0]["name"] == "vertex":
+        v_elem = layout["elements"][0]
+        v_fields = []
+        for prop in v_elem["props"]:
+            if prop[0] != "scalar" or prop[1] not in _PLY_SCALAR_DTYPES:
+                v_fields = None
+                break
+            v_fields.append((prop[2], _PLY_SCALAR_DTYPES[prop[1]]))
+        if v_fields is not None:
+            v_dtype = np.dtype(v_fields)
+            names = set(v_dtype.names or ())
+            if not {"x", "y", "z"}.issubset(names):
+                raise ValueError(f"PLY has no x/y/z vertex properties: {path}")
+            temporary = path.with_name(path.name + ".aligned.tmp")
+            try:
+                with open(path, "rb") as src:
+                    src.seek(layout["header_end"])
+                    vertex = np.fromfile(src, dtype=v_dtype, count=v_elem["count"])
+                    if len(vertex) != v_elem["count"]:
+                        raise EOFError(f"Truncated binary vertex table in {path}")
+                    xyz = np.column_stack([vertex[name] for name in ("x", "y", "z")]).astype(np.float64)
+                    moved = xyz @ rotation.T + translation
+                    for i, name in enumerate(("x", "y", "z")):
+                        vertex[name] = moved[:, i].astype(vertex[name].dtype)
+                    if {"nx", "ny", "nz"}.issubset(names):
+                        normals = np.column_stack([vertex[name] for name in ("nx", "ny", "nz")]).astype(np.float64) @ rotation.T
+                        for i, name in enumerate(("nx", "ny", "nz")):
+                            vertex[name] = normals[:, i].astype(vertex[name].dtype)
+                    with open(temporary, "wb") as dst:
+                        dst.write(layout["header_bytes"])
+                        vertex.tofile(dst)
+                        shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+                temporary.replace(path)
+                return
+            finally:
+                temporary.unlink(missing_ok=True)
+
     ply = PlyData.read(str(path))
     vertex = ply["vertex"].data
     names = set(vertex.dtype.names or ())
     if not {"x", "y", "z"}.issubset(names):
         raise ValueError(f"PLY has no x/y/z vertex properties: {path}")
-    rotation, translation = transform[:3, :3], transform[:3, 3]
     xyz = np.column_stack([vertex[name] for name in ("x", "y", "z")])
     moved = xyz @ rotation.T + translation
     vertex["x"], vertex["y"], vertex["z"] = moved.T
@@ -184,8 +224,11 @@ def transform_mesh_ply(path: Path, transform: np.ndarray) -> None:
         normals = np.column_stack([vertex[name] for name in ("nx", "ny", "nz")]) @ rotation.T
         vertex["nx"], vertex["ny"], vertex["nz"] = normals.T
     temporary = path.with_name(path.name + ".aligned.tmp")
-    ply.write(str(temporary))
-    temporary.replace(path)
+    try:
+        ply.write(str(temporary))
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _rotate_sh(sh0, shn, rotation: np.ndarray):
